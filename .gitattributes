@@ -1,0 +1,4 @@
+# Keep POSIX launchers LF so Linux/macOS CI can execute them.
+gradlew text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
