@@ -58,7 +58,7 @@ refresh:
   quiet-reset-seconds: 60        # 安静多少秒后恢复冷态
 
 far-players:
-  enabled: true                  # 远景玩家可见性（原版客户端兼容，三档距离分频 + 相对位移省流）
+  enabled: true                  # 远景玩家可见性
   max-per-viewer: 16             # 单玩家最多显示的远景玩家数（1~64）
   max-distance: 512              # 最大显示距离（格，受玩家远景视距限制）
   equipment-distance: 200        # 超过此距离不再同步装备外观（格，0=始终关闭）
