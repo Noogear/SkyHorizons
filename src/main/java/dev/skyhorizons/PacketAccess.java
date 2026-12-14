@@ -2,6 +2,7 @@ package dev.skyhorizons;
 
 import io.netty.channel.Channel;
 import io.papermc.paper.connection.PaperCommonConnection;
+import net.minecraft.core.SectionPos;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
@@ -14,26 +15,35 @@ import java.util.BitSet;
 import java.util.List;
 
 final class PacketAccess {
-    private static final Class<ClientboundLevelChunkWithLightPacket> CHUNK = ClientboundLevelChunkWithLightPacket.class;
-    private static final MethodHandle X = getter("x", "getX"), Z = getter("z", "getZ");
-    static final boolean MODERN = CHUNK.isRecord();
+    static final boolean MODERN = ClientboundLevelChunkWithLightPacket.class.isRecord();
     private static final boolean MODERN_LIGHT = ClientboundLightUpdatePacketData.class.isRecord();
     private static final VarHandle LISTENER = listener();
+    private static final VarHandle SECTION_POS = sectionPosHandle();
+    private static final VarHandle SECTION_POSITIONS = sectionPositionsHandle();
+    private static final MethodHandle CHUNK_X = chunkCoordGetter("x", "getX");
+    private static final MethodHandle CHUNK_Z = chunkCoordGetter("z", "getZ");
     private static final MethodHandle LOGIN = loginConstructor();
 
-    private static MethodHandle getter(String current, String legacy) {
-        try {
-            return MethodHandles.publicLookup().unreflect(CHUNK.getMethod(CHUNK.isRecord() ? current : legacy));
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException(e);
+    private static MethodHandle chunkCoordGetter(String modernName, String legacyName) {
+        var lookup = MethodHandles.publicLookup();
+        var type = MethodType.methodType(int.class);
+        for (String name : new String[]{modernName, legacyName}) {
+            try {
+                return lookup.findVirtual(ClientboundLevelChunkWithLightPacket.class, name, type);
+            } catch (NoSuchMethodException | IllegalAccessException ignored) {}
         }
+        throw new IllegalStateException("Cannot resolve ClientboundLevelChunkWithLightPacket." + modernName);
     }
 
     static long key(ClientboundLevelChunkWithLightPacket packet) {
         try {
-            return HorizonPacer.key((int) X.invokeExact(packet), (int) Z.invokeExact(packet));
-        } catch (Throwable e) {
-            throw new IllegalStateException(e);
+            int x = (int) CHUNK_X.invokeExact(packet);
+            int z = (int) CHUNK_Z.invokeExact(packet);
+            return HorizonPacer.key(x, z);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException("Cannot read chunk coordinates", t);
         }
     }
 
@@ -45,6 +55,34 @@ final class PacketAccess {
         } catch (ReflectiveOperationException | RuntimeException e) {
             return null;
         }
+    }
+
+    private static VarHandle sectionPosHandle() {
+        try {
+            var type = ClientboundSectionBlocksUpdatePacket.class;
+            return MethodHandles.privateLookupIn(type, MethodHandles.lookup())
+                .findVarHandle(type, "sectionPos", SectionPos.class);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static VarHandle sectionPositionsHandle() {
+        try {
+            var type = ClientboundSectionBlocksUpdatePacket.class;
+            return MethodHandles.privateLookupIn(type, MethodHandles.lookup())
+                .findVarHandle(type, "positions", short[].class);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    static SectionPos sectionPos(ClientboundSectionBlocksUpdatePacket packet) {
+        return SECTION_POS == null ? null : (SectionPos) SECTION_POS.get(packet);
+    }
+
+    static short[] sectionPositions(ClientboundSectionBlocksUpdatePacket packet) {
+        return SECTION_POSITIONS == null ? null : (short[]) SECTION_POSITIONS.get(packet);
     }
 
     static Channel channel(PaperCommonConnection<?> connection) throws ReflectiveOperationException {
@@ -89,11 +127,14 @@ final class PacketAccess {
             ClientboundLightUpdatePacketData.STREAM_CODEC.encode(out,
                 new ClientboundLightUpdatePacketData(sky, block, darkSky, darkBlock, skyLayers, blockLayers));
         } else {
-            for (BitSet mask : List.of(sky, block, darkSky, darkBlock)) out.writeBitSet(mask);
-            for (List<byte[]> layers : List.of(skyLayers, blockLayers)) {
-                out.writeVarInt(layers.size());
-                for (byte[] layer : layers) out.writeByteArray(layer);
-            }
+            out.writeBitSet(sky);
+            out.writeBitSet(block);
+            out.writeBitSet(darkSky);
+            out.writeBitSet(darkBlock);
+            out.writeVarInt(skyLayers.size());
+            for (byte[] layer : skyLayers) out.writeByteArray(layer);
+            out.writeVarInt(blockLayers.size());
+            for (byte[] layer : blockLayers) out.writeByteArray(layer);
         }
     }
 

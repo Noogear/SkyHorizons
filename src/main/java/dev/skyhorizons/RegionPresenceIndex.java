@@ -7,6 +7,7 @@ import java.nio.file.*;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.concurrent.Executor;
+import java.util.function.LongConsumer;
 
 final class RegionPresenceIndex {
     enum State { UNKNOWN, EMPTY, PRESENT }
@@ -29,6 +30,20 @@ final class RegionPresenceIndex {
             long bit = 1L << slot;
             if ((known[slot >> 6] & bit) == 0) return State.UNKNOWN;
             return (present[slot >> 6] & bit) == 0 ? State.EMPTY : State.PRESENT;
+        }
+
+        // Emits packed chunk coordinates whose known presence bit flipped between two region headers.
+        void diff(Mask next, int rx, int rz, LongConsumer onChange) {
+            int baseX = rx << 5, baseZ = rz << 5;
+            for (int w = 0; w < 16; w++) {
+                long changed = (known[w] & next.known[w]) & (present[w] ^ next.present[w]);
+                while (changed != 0L) {
+                    int bit = Long.numberOfTrailingZeros(changed);
+                    changed &= changed - 1;
+                    int slot = (w << 6) | bit;
+                    onChange.accept(HorizonPacer.key(baseX + (slot & 31), baseZ + (slot >> 5)));
+                }
+            }
         }
     }
 
@@ -54,11 +69,17 @@ final class RegionPresenceIndex {
     private final LinkedHashMap<Long, Entry> regions = new LinkedHashMap<>(64, .75f, true);
     private final Path directory;
     private final Executor io;
+    private final LongConsumer onChange;
     private int pending;
 
     RegionPresenceIndex(Path directory, Executor io) {
+        this(directory, io, null);
+    }
+
+    RegionPresenceIndex(Path directory, Executor io, LongConsumer onChange) {
         this.directory = directory;
         this.io = io;
+        this.onChange = onChange;
     }
 
     private Entry entry(int x, int z) {
@@ -93,19 +114,25 @@ final class RegionPresenceIndex {
         if (directory != null && !entry.pending && (!entry.probed || now - entry.expires >= 0) && pending < 32) {
             pending++;
             entry.pending = true;
+            int rx = x >> 5, rz = z >> 5;
             io.execute(() -> {
                 Mask result;
                 try {
-                    result = read(directory, x >> 5, z >> 5);
+                    result = read(directory, rx, rz);
                 } catch (IOException | RuntimeException e) {
                     result = null; // An unreadable header must go through the server's storage layer.
                 }
+                Mask prev;
                 synchronized (this) {
+                    prev = entry.mask;
                     entry.mask = result;
                     entry.probed = true;
                     entry.pending = false;
                     pending--;
                     entry.expires = System.nanoTime() + TTL;
+                }
+                if (onChange != null && prev != null && result != null && prev != result) {
+                    prev.diff(result, rx, rz, onChange);
                 }
             });
         }

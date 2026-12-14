@@ -2,6 +2,7 @@ package dev.skyhorizons;
 
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.socket.SocketChannel;
 import net.minecraft.network.CompressionEncoder;
 import net.minecraft.network.Connection;
@@ -15,6 +16,8 @@ import java.util.ArrayList;
 final class DirectPath {
     private static final VarHandle PREVIOUS = previous();
     private final ChannelHandlerContext[] chain;
+    private final ChannelHandlerContext downstream;
+    private final boolean compressed;
 
     private static VarHandle previous() {
         try {
@@ -25,8 +28,10 @@ final class DirectPath {
         }
     }
 
-    private DirectPath(ChannelHandlerContext[] chain) {
+    private DirectPath(ChannelHandlerContext[] chain, ChannelHandlerContext downstream, boolean compressed) {
         this.chain = chain;
+        this.downstream = downstream;
+        this.compressed = compressed;
     }
 
     static DirectPath bind(ChannelHandlerContext bridge) {
@@ -34,22 +39,39 @@ final class DirectPath {
             || bridge.executor() != bridge.channel().eventLoop()) return null;
         var pipeline = bridge.pipeline();
         var compressor = pipeline.context("compress");
-        if (compressor == null || compressor.handler().getClass() != CompressionEncoder.class
-            || compressor.executor() != bridge.executor()) return null;
+        if (compressor != null) {
+            if (compressor.handler().getClass() != CompressionEncoder.class
+                || compressor.executor() != bridge.executor()) return null;
+            return bindFrom(pipeline, bridge, compressor, null, true);
+        }
+        // Uncompressed backend (e.g. Velocity with network-compression-threshold=-1): bypass PacketEncoder directly.
+        var encoder = pipeline.context("encoder");
+        var prepender = pipeline.context("prepender");
+        if (encoder == null || prepender == null
+            || encoder.handler().getClass() != PacketEncoder.class
+            || encoder.executor() != bridge.executor()
+            || prepender.executor() != bridge.executor()
+            || PREVIOUS.getVolatile(encoder) != prepender) return null;
+        return bindFrom(pipeline, bridge, encoder, prepender, false);
+    }
+
+    private static DirectPath bindFrom(ChannelPipeline pipeline, ChannelHandlerContext bridge,
+                                       ChannelHandlerContext anchor, ChannelHandlerContext downstream,
+                                       boolean compressed) {
         var contexts = new ArrayList<ChannelHandlerContext>();
         for (var entry : pipeline) {
             if (contexts.isEmpty()) {
-                if (entry.getValue() == compressor.handler()) contexts.add(compressor);
+                if (entry.getValue() == anchor.handler()) contexts.add(anchor);
                 continue;
             }
             var ctx = pipeline.context(entry.getKey());
             if (ctx == null || ctx.executor() != bridge.executor()) return null;
             var type = ctx.handler().getClass();
-            if (contexts.size() == 1) {
+            if (compressed && contexts.size() == 1) {
                 if (type != PacketEncoder.class || !ctx.name().equals("encoder")) return null;
             } else if (ctx == bridge) {
                 contexts.add(ctx);
-                return new DirectPath(contexts.toArray(ChannelHandlerContext[]::new));
+                return new DirectPath(contexts.toArray(ChannelHandlerContext[]::new), downstream, compressed);
             } else if (type != PacketBundleUnpacker.class && !(ctx.name().equals("hackfix")
                 && type.getEnclosingClass() == Connection.class && type.getSuperclass() == ChannelOutboundHandlerAdapter.class)) {
                 return null;
@@ -68,8 +90,17 @@ final class DirectPath {
         return !chain[0].isRemoved();
     }
 
-    ChannelHandlerContext compressor(int threshold) {
-        if (threshold < 0 || ((CompressionEncoder) chain[0].handler()).getThreshold() != threshold) return null;
+    boolean isCompressed() {
+        return compressed;
+    }
+
+    ChannelHandlerContext target(int threshold) {
+        if (compressed) {
+            if (threshold < 0 || ((CompressionEncoder) chain[0].handler()).getThreshold() != threshold) return null;
+        } else {
+            if (threshold >= 0 || downstream == null || downstream.isRemoved()
+                || PREVIOUS.getVolatile(chain[0]) != downstream) return null;
+        }
         return intact(chain) ? chain[0] : null;
     }
 }

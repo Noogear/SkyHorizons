@@ -1,0 +1,63 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支/PR 的新提交会取消旧任务，避免堆积
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Test (JDK 25)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          problem-matcher: true
+
+      # 缓存 ~/.gradle/caches（含 Paperweight dev bundle 与依赖）和 wrapper 发行版，
+      # 默认分支写入缓存、其他分支只读复用，二次构建基本无需重新下载。
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-cleanup: on-success
+          validate-wrappers: true
+
+      - name: Build, test and package
+        run: ./gradlew build --parallel --build-cache --console=plain
+
+      - name: Upload plugin jar
+        uses: actions/upload-artifact@v7
+        with:
+          name: SkyHorizons-${{ github.sha }}
+          path: build/libs/*.jar
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Job summary
+        if: success()
+        run: |
+          echo "### Build artifacts" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ls -lh build/libs/*.jar >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

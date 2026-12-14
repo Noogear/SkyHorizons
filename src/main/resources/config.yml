@@ -1,21 +1,38 @@
-horizon-distance: 32             # 默认最大视距（支持权限 skyhorizons.distance.<N> 覆写）
-workers: 2                       # 异步编码平台线程数（空岛服 1~2 即可）
-disabled-worlds:                 # 禁用超视距的世界（如普通生存资源世界）
+horizon-distance: 32             # 最大远景视距（2~96，支持权限 skyhorizons.distance.<N>）
+workers: 2                       # 异步编码线程数（1~16）
+disabled-worlds:                 # 禁用的世界
   - resource_world
 
 strip:
-  non-rendered-containers: true  # 无损剥离漏斗/木桶/熔炉/红石等不可见 BE
-  far-be-nbt: true               # 远景剥离告示牌文本、讲台书本、刷怪笼 NBT（保留头颅与旗帜）
+  non-rendered-containers: true  # 剥离不可见容器/红石方块实体
+  far-be-nbt: true               # 剥离远景告示牌/讲台/刷怪笼 NBT
+
+compression:
+  chunk-level: default           # default（复用 paper-global.yml）| -1~9
+  air-level: 9                   # 纯空气模板压缩等级：default | -1~9
 
 cache:
-  max-mib: 128                   # 堆内 byte[] 预压缩缓存全局上限（不缓存纯空气模板）
-  ttl-seconds: 1200              # 缓存存活时间（20 分钟）
-  dirty-cooldown-seconds: 30     # 刷石机/高频修改防抖冷却
+  max-mib: 128                   # 缓存上限（MiB）
+  ttl-seconds: 1200              # 缓存过期时间（秒）
+
+refresh:
+  delta-interval-ticks: 20       # 冷态方块增量转发周期（tick；0=禁用）
+  delta-max-blocks: 64           # 单周期单区块熔断阈值（方块数）
+  hot-refresh-seconds: 15        # 热态/熔断后整块刷新间隔（秒）
+  quiet-reset-seconds: 60        # 安静多少秒后恢复冷态
+
+far-players:
+  enabled: true                  # 远景玩家可见性（原版客户端兼容，三档距离分频 + 相对位移省流）
+  max-per-viewer: 16             # 单玩家最多显示的远景玩家数（1~64）
+  max-distance: 512              # 最大显示距离（格，受玩家远景视距限制）
+  equipment-distance: 200        # 超过此距离不再同步装备外观（格，0=始终关闭）
 
 pacing:
-  real-chunks-per-tick: 6        # 非空岛屿区块每 tick 上限
-  empty-chunks-per-tick: 32      # 纯空气模板每 tick 上限
-  player-mib-per-second: 4       # 单玩家带宽上限
-  global-mib-per-second: 128     # 全服带宽上限
+  real-chunks-per-tick: 6        # 实区块每 tick 发送上限
+  empty-chunks-per-tick: 32      # 空区块每 tick 发送上限
+  player-mib-per-second: 4       # 单玩家限速（压缩，MiB/s）
+  global-mib-per-second: 128     # 全服限速（压缩，MiB/s）
+  raw-player-mib-per-second: auto # 单玩家限速（直通，auto 或 1~8192）
+  raw-global-mib-per-second: auto # 全服限速（直通，auto 或 1~8192）
 
 bedrock-skip: true               # 跳过 Geyser/Floodgate 基岩版玩家

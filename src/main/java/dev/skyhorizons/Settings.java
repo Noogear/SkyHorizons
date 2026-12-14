@@ -1,13 +1,29 @@
 package dev.skyhorizons;
 
+import io.papermc.paper.configuration.GlobalConfiguration;
 import org.bukkit.configuration.file.FileConfiguration;
+import org.spigotmc.SpigotConfig;
+
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.zip.Deflater;
 
 record Settings(int distance, int workers, Set<String> disabled, boolean stripLogic, boolean stripFar,
-                long maxBytes, long ttl, long cooldown, int real, int air, long playerRate, long globalRate,
+                int chunkCompressionLevel, int airCompressionLevel,
+                long maxBytes, long ttl, DirtyPolicy.Config refresh,
+                int deltaIntervalTicks, int deltaMaxBlocks,
+                FarPlayers farPlayers,
+                int real, int air,
+                long playerRate, long globalRate, long rawPlayerRate, long rawGlobalRate,
                 boolean bedrockSkip) {
+    static final int PAPER_COMPRESSION = Integer.MIN_VALUE;
+
+    record FarPlayers(boolean enabled, int maxPerViewer, int maxDistance, int equipmentDistance) {
+        static final FarPlayers DEFAULT = new FarPlayers(true, 16, 512, 200);
+    }
+
     private static final Map<String, Integer> DISTANCES = new HashMap<>();
     static {
         for (int i = 2; i <= 96; i++) DISTANCES.put("skyhorizons.distance." + i, i);
@@ -17,15 +33,134 @@ record Settings(int distance, int workers, Set<String> disabled, boolean stripLo
         return DISTANCES.getOrDefault(permission, 0);
     }
 
+    int resolveChunkCompressionLevel() {
+        return chunkCompressionLevel == PAPER_COMPRESSION ? readPaperCompressionLevel() : chunkCompressionLevel;
+    }
+
+    long effectivePlayerRate(boolean raw) {
+        return raw ? rawPlayerRate : playerRate;
+    }
+
+    long effectiveGlobalRate(boolean raw) {
+        return raw ? rawGlobalRate : globalRate;
+    }
+
+    static int readPaperCompressionLevel() {
+        try {
+            var global = GlobalConfiguration.get();
+            if (global != null && global.misc != null && global.misc.compressionLevel != null) {
+                int level = global.misc.compressionLevel.value().orElse(Deflater.DEFAULT_COMPRESSION);
+                if (level >= -1 && level <= 9) return level;
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return Deflater.DEFAULT_COMPRESSION;
+    }
+
+    static boolean isVelocityProxy() {
+        try {
+            var global = GlobalConfiguration.get();
+            return global != null && global.proxies != null && global.proxies.velocity != null
+                && global.proxies.velocity.enabled;
+        } catch (RuntimeException | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    static boolean isBungeeProxy() {
+        try {
+            return SpigotConfig.bungee;
+        } catch (RuntimeException | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    static String proxyLabel() {
+        if (isVelocityProxy()) return "velocity";
+        if (isBungeeProxy()) return "bungee";
+        return "";
+    }
+
     static Settings read(FileConfiguration c) {
-        return new Settings(number(c, "horizon-distance", 2, 96), number(c, "workers", 1, 16),
-            Set.copyOf(c.getStringList("disabled-worlds")), c.getBoolean("strip.non-rendered-containers"),
-            c.getBoolean("strip.far-be-nbt"), (long) number(c, "cache.max-mib", 1, 8192) << 20,
+        long playerRate = (long) number(c, "pacing.player-mib-per-second", 1, 8192) << 20;
+        long globalRate = (long) number(c, "pacing.global-mib-per-second", 1, 8192) << 20;
+        long rawPlayerRate = rawRate(c, "pacing.raw-player-mib-per-second", Math.max(playerRate * 8L, 32L << 20));
+        long rawGlobalRate = rawRate(c, "pacing.raw-global-mib-per-second", Math.max(globalRate * 2L, 256L << 20));
+        long hotRefreshNs = number(c, "refresh.hot-refresh-seconds", 0, 3600) * 1_000_000_000L;
+        long coldRefreshNs = Math.min(DirtyPolicy.DEFAULT_COLD_REFRESH_NS, hotRefreshNs);
+        long quietResetNs = number(c, "refresh.quiet-reset-seconds", 0, 86400) * 1_000_000_000L;
+        int deltaIntervalTicks = number(c, "refresh.delta-interval-ticks", 0, 200);
+        int deltaMaxBlocks = number(c, "refresh.delta-max-blocks", 1, 4096);
+        var farPlayers = new FarPlayers(
+            c.getBoolean("far-players.enabled", FarPlayers.DEFAULT.enabled()),
+            optionalNumber(c, "far-players.max-per-viewer", 1, 64, FarPlayers.DEFAULT.maxPerViewer()),
+            optionalNumber(c, "far-players.max-distance", 32, 2048, FarPlayers.DEFAULT.maxDistance()),
+            optionalNumber(c, "far-players.equipment-distance", 0, 2048, FarPlayers.DEFAULT.equipmentDistance())
+        );
+        return new Settings(
+            number(c, "horizon-distance", 2, 96),
+            number(c, "workers", 1, 16),
+            Set.copyOf(c.getStringList("disabled-worlds")),
+            c.getBoolean("strip.non-rendered-containers"),
+            c.getBoolean("strip.far-be-nbt"),
+            compressionLevel(c, "compression.chunk-level", true, PAPER_COMPRESSION),
+            compressionLevel(c, "compression.air-level", false, Deflater.BEST_COMPRESSION),
+            (long) number(c, "cache.max-mib", 1, 8192) << 20,
             number(c, "cache.ttl-seconds", 1, 86400) * 1_000_000_000L,
-            number(c, "cache.dirty-cooldown-seconds", 0, 3600) * 1_000_000_000L,
-            number(c, "pacing.real-chunks-per-tick", 1, 128), number(c, "pacing.empty-chunks-per-tick", 1, 512),
-            (long) number(c, "pacing.player-mib-per-second", 1, 8192) << 20,
-            (long) number(c, "pacing.global-mib-per-second", 1, 8192) << 20, c.getBoolean("bedrock-skip"));
+            new DirtyPolicy.Config(coldRefreshNs, hotRefreshNs, quietResetNs),
+            deltaIntervalTicks,
+            deltaMaxBlocks,
+            farPlayers,
+            number(c, "pacing.real-chunks-per-tick", 1, 128),
+            number(c, "pacing.empty-chunks-per-tick", 1, 512),
+            playerRate,
+            globalRate,
+            rawPlayerRate,
+            rawGlobalRate,
+            c.getBoolean("bedrock-skip"));
+    }
+
+    private static long rawRate(FileConfiguration c, String key, long autoBytes) {
+        Object value = c.get(key);
+        if (value == null) return autoBytes;
+        if (value instanceof Number n) {
+            int mib = n.intValue();
+            if (mib < 1 || mib > 8192) throw new IllegalArgumentException(key + " must be auto or 1..8192");
+            return (long) mib << 20;
+        }
+        String raw = value.toString().trim().toLowerCase(Locale.ROOT);
+        if (raw.isEmpty() || raw.equals("auto")) return autoBytes;
+        try {
+            int mib = Integer.parseInt(raw);
+            if (mib >= 1 && mib <= 8192) return (long) mib << 20;
+        } catch (NumberFormatException ignored) {
+        }
+        throw new IllegalArgumentException(key + " must be auto or 1..8192");
+    }
+
+    private static int compressionLevel(FileConfiguration c, String key, boolean reusePaperOnDefault, int fallback) {
+        Object value = c.get(key);
+        if (value == null) return fallback;
+        if (value instanceof Number n) {
+            int level = n.intValue();
+            if (level < -1 || level > 9) throw new IllegalArgumentException(key + " must be -1..9");
+            return level;
+        }
+        String raw = value.toString().trim().toLowerCase(Locale.ROOT);
+        if (raw.isEmpty()) return fallback;
+        if (raw.equals("default")) return reusePaperOnDefault ? PAPER_COMPRESSION : Deflater.DEFAULT_COMPRESSION;
+        if (reusePaperOnDefault && raw.equals("paper")) return PAPER_COMPRESSION;
+        try {
+            int level = Integer.parseInt(raw);
+            if (level >= -1 && level <= 9) return level;
+        } catch (NumberFormatException ignored) {
+        }
+        throw new IllegalArgumentException(key + " must be default or -1..9");
+    }
+
+    private static int optionalNumber(FileConfiguration c, String key, int min, int max, int fallback) {
+        if (!c.contains(key)) return fallback;
+        return number(c, key, min, max);
     }
 
     private static int number(FileConfiguration c, String key, int min, int max) {

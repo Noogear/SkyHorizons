@@ -2,28 +2,50 @@ package dev.skyhorizons;
 
 import ca.spottedleaf.concurrentutil.util.Priority;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
+import it.unimi.dsi.fastutil.longs.Long2LongLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.server.level.ServerLevel;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.CraftWorld;
 
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
 final class ChunkSource {
     static final long RETRY = 30_000_000_000L;
-    private final HashSet<ChunkView> watchers = new HashSet<>();
+    static final long INVALIDATE_WINDOW_NS = 50_000_000L;
+    static final long DIRTY_THROTTLE_NS = 250_000_000L;
+    private final ObjectOpenHashSet<ChunkView> watchers = new ObjectOpenHashSet<>();
     final ServerLevel level;
     final SkyChunkEncoder encoder;
     private final SkyHorizons plugin;
     private final RegionPresenceIndex index;
     private final SlimeStorage slime;
-    private final HashMap<Long, CompletableFuture<ChunkFrame>> jobs = new HashMap<>();
-    private final HashMap<Long, Long> dirtySince = new HashMap<>();
-    private final LinkedHashMap<Long, Long> retry = new LinkedHashMap<>();
+    private final DirtyPolicy dirtyPolicy;
+    private final BlockDeltaBuffer deltaBuffer;
+    private final boolean deltaEnabled;
+    private final Long2ObjectOpenHashMap<CompletableFuture<ChunkFrame>> jobs = new Long2ObjectOpenHashMap<>();
+    private final Long2LongOpenHashMap inFlightDirtyDeadline = new Long2LongOpenHashMap();
+    private final Long2LongLinkedOpenHashMap retry = new Long2LongLinkedOpenHashMap();
+    private final Long2LongOpenHashMap recentInvalidate = new Long2LongOpenHashMap();
+    private final Long2LongOpenHashMap recentDirty = new Long2LongOpenHashMap();
+    {
+        inFlightDirtyDeadline.defaultReturnValue(Long.MIN_VALUE);
+        retry.defaultReturnValue(Long.MIN_VALUE);
+        recentInvalidate.defaultReturnValue(Long.MIN_VALUE);
+        recentDirty.defaultReturnValue(Long.MIN_VALUE);
+    }
     private static final CompletableFuture<ChunkFrame> SKIP = CompletableFuture.completedFuture(null);
     private final CompletableFuture<ChunkFrame> air;
     private long lastWarning;
@@ -34,17 +56,34 @@ final class ChunkSource {
         this.plugin = plugin;
         level = world.getHandle();
         encoder = new SkyChunkEncoder(level, plugin.settings);
+        dirtyPolicy = new DirtyPolicy(plugin.settings.refresh());
+        deltaEnabled = plugin.settings.deltaIntervalTicks() > 0 && !encoder.hasAntiXray();
+        deltaBuffer = new BlockDeltaBuffer(plugin.settings.deltaMaxBlocks(), DirtyPolicy.DELTA_MAX_WINDOWS);
         air = CompletableFuture.completedFuture(encoder.empty);
         slime = SlimeStorage.find(world.getName());
-        index = new RegionPresenceIndex(slime == null ? world.getWorldPath().resolve("region") : null, plugin.io);
+        index = new RegionPresenceIndex(slime == null ? world.getWorldPath().resolve("region") : null, plugin.io,
+            pos -> invalidateFromDisk((int) pos, (int) (pos >> 32)));
     }
 
     synchronized void watch(ChunkView view) { if (!closed) watchers.add(view); }
     synchronized void unwatch(ChunkView view) { watchers.remove(view); }
 
-    private void schedule(long pos, long firstEdit) {
-        long deadline = firstEdit + plugin.settings.cooldown();
+    private boolean hasHorizonWatcher(long pos) {
+        for (var view : watchers) {
+            if (view.watchesHorizon(pos)) return true;
+        }
+        return false;
+    }
+
+    private void scheduleWatchers(long pos, long deadline) {
         for (var view : watchers) view.schedule(pos, deadline);
+    }
+
+    private void tripCircuitBreaker(long pos, long now) {
+        long deadline = dirtyPolicy.trip(pos, now);
+        if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, deadline);
+        plugin.cache.expireAt(this, pos, deadline);
+        scheduleWatchers(pos, deadline);
     }
 
     synchronized void changed(int x, int z, boolean immediate, boolean present) {
@@ -52,35 +91,220 @@ final class ChunkSource {
         long pos = HorizonPacer.key(x, z);
         retry.remove(pos);
         long now = System.nanoTime();
-        var key = new FrameCache.Key(this, pos);
         index.observe(x, z, present, now);
         if (immediate) {
             for (var view : watchers) view.calibrate(pos, present);
-            dirtySince.remove(pos);
+            dirtyPolicy.clear(pos);
+            deltaBuffer.clear(pos);
+            inFlightDirtyDeadline.remove(pos);
             var job = jobs.remove(pos);
             if (job != null) job.complete(null);
-            plugin.cache.remove(key);
+            plugin.cache.remove(this, pos);
+        } else if (!hasHorizonWatcher(pos)) {
+            // No player is currently viewing this chunk in horizon range: lazily drop cache with zero rebuild cost.
+            dirtyPolicy.clear(pos);
+            deltaBuffer.discard(pos);
+            if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, now);
+            plugin.cache.remove(this, pos);
         } else {
-            // Continuous edits must not cancel every snapshot before it can finish.
-            if (jobs.containsKey(pos)) dirtySince.putIfAbsent(pos, now);
-            plugin.cache.dirty(key, now);
-            schedule(pos, now);
+            // Two-state fixed refresh interval (cold / hot); continuous edits do not cancel in-flight jobs.
+            long deadline = dirtyPolicy.onDirty(pos, now);
+            if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, deadline);
+            plugin.cache.expireAt(this, pos, deadline);
+            scheduleWatchers(pos, deadline);
         }
+    }
+
+    synchronized void blockChangedFromNetwork(int cx, int cz, int sectionY, short localPos) {
+        if (closed) return;
+        long pos = HorizonPacer.key(cx, cz);
+        long now = System.nanoTime();
+        if (deltaEnabled && hasHorizonWatcher(pos) && !dirtyPolicy.isHot(pos, now)) {
+            if (deltaBuffer.record(pos, sectionY, localPos) == BlockDeltaBuffer.Result.TRIPPED) {
+                index.observe(cx, cz, true, now);
+                tripCircuitBreaker(pos, now);
+                return;
+            }
+        }
+        dirtyFromNetwork(cx, cz);
+    }
+
+    synchronized void sectionChangedFromNetwork(int cx, int cz, int sectionY, short[] positions) {
+        if (closed) return;
+        long pos = HorizonPacer.key(cx, cz);
+        long now = System.nanoTime();
+        if (deltaEnabled && positions != null && hasHorizonWatcher(pos) && !dirtyPolicy.isHot(pos, now)) {
+            if (deltaBuffer.recordSection(pos, sectionY, positions) == BlockDeltaBuffer.Result.TRIPPED) {
+                index.observe(cx, cz, true, now);
+                tripCircuitBreaker(pos, now);
+                return;
+            }
+        }
+        dirtyFromNetwork(cx, cz);
+    }
+
+    private record Dispatch(BlockDeltaBuffer.Batch batch, List<ChunkView> targets) {}
+
+    void flushDeltas() {
+        if (closed || !deltaEnabled) return;
+        List<Dispatch> dispatches;
+        long now = System.nanoTime();
+        synchronized (this) {
+            if (closed) return;
+            LongArrayList tripped = new LongArrayList(4);
+            List<BlockDeltaBuffer.Batch> batches = deltaBuffer.drain(tripped);
+            for (int i = 0, n = tripped.size(); i < n; i++) {
+                long pos = tripped.getLong(i);
+                if (hasHorizonWatcher(pos)) tripCircuitBreaker(pos, now);
+            }
+            if (batches.isEmpty()) return;
+            dispatches = new ArrayList<>(batches.size());
+            for (var batch : batches) {
+                long pos = batch.chunkPos();
+                if (!hasHorizonWatcher(pos)) continue;
+                if (dirtyPolicy.isHot(pos, now)) {
+                    tripCircuitBreaker(pos, now);
+                    continue;
+                }
+                List<ChunkView> targets = new ArrayList<>(watchers.size());
+                for (var view : watchers) {
+                    if (view.deltaSink != null && view.hasDeliveredHorizon(pos)) targets.add(view);
+                }
+                if (!targets.isEmpty()) dispatches.add(new Dispatch(batch, targets));
+            }
+        }
+        for (var dispatch : dispatches) {
+            var batch = dispatch.batch();
+            var targets = dispatch.targets();
+            long pos = batch.chunkPos();
+            int cx = (int) pos, cz = (int) (pos >> 32);
+            Bukkit.getRegionScheduler().execute(plugin, level.getWorld(), cx, cz, () -> {
+                if (closed) return;
+                var chunk = level.moonrise$getFullChunkIfLoaded(cx, cz);
+                if (chunk == null) return;
+                int minSectionY = level.getMinSectionY();
+                int sectionsCount = level.getSectionsCount();
+                List<Packet<?>> packets = new ArrayList<>(batch.sections().size());
+                for (var it = batch.sections().int2ObjectEntrySet().fastIterator(); it.hasNext();) {
+                    var e = it.next();
+                    int sy = e.getIntKey();
+                    int idx = sy - minSectionY;
+                    if (idx < 0 || idx >= sectionsCount) continue;
+                    var set = e.getValue();
+                    if (set.isEmpty()) continue;
+                    var sectionPos = SectionPos.of(cx, sy, cz);
+                    var section = chunk.getSection(idx);
+                    if (set.size() == 1) {
+                        short rel = set.iterator().nextShort();
+                        BlockPos bp = sectionPos.relativeToBlockPos(rel);
+                        var state = section.getBlockState(rel >>> 8 & 15, rel & 15, rel >>> 4 & 15);
+                        packets.add(new ClientboundBlockUpdatePacket(bp, state));
+                    } else {
+                        packets.add(new ClientboundSectionBlocksUpdatePacket(sectionPos, set, section));
+                    }
+                }
+                if (packets.isEmpty()) return;
+                for (var view : targets) {
+                    var sink = view.deltaSink;
+                    if (sink != null && view.hasDeliveredHorizon(pos)) sink.send(pos, packets);
+                }
+            });
+        }
+    }
+
+    // Coalesces burst per-player chunk resend packets within 1 server tick (50ms).
+    synchronized boolean invalidateFromNetwork(int x, int z) {
+        if (closed) return false;
+        long pos = HorizonPacer.key(x, z);
+        long now = System.nanoTime();
+        long prev = recentInvalidate.get(pos);
+        if (prev != Long.MIN_VALUE && now - prev < INVALIDATE_WINDOW_NS) {
+            plugin.dedupedInvalidates.increment();
+            return false;
+        }
+        if (recentInvalidate.size() > 4096) prune(recentInvalidate, now, INVALIDATE_WINDOW_NS * 20);
+        recentInvalidate.put(pos, now);
+        invalidate(x, z);
+        return true;
+    }
+
+    // Coalesces burst per-player, per-section block update packets within 250ms.
+    synchronized boolean dirtyFromNetwork(int x, int z) {
+        if (closed) return false;
+        long pos = HorizonPacer.key(x, z);
+        long now = System.nanoTime();
+        long prev = recentDirty.get(pos);
+        if (prev != Long.MIN_VALUE && now - prev < DIRTY_THROTTLE_NS) {
+            plugin.dedupedInvalidates.increment();
+            return false;
+        }
+        if (recentDirty.size() > 4096) prune(recentDirty, now, DIRTY_THROTTLE_NS * 20);
+        recentDirty.put(pos, now);
+        changed(x, z, false, true);
+        return true;
+    }
+
+    private static void prune(Long2LongOpenHashMap map, long now, long maxAge) {
+        map.long2LongEntrySet().removeIf(e -> now - e.getLongValue() > maxAge);
+    }
+
+    // Immediate thread-safe invalidation for bulk/external edits (island paste/reset, chunk resends, explosions, API).
+    synchronized void invalidate(int x, int z) {
+        if (closed) return;
+        long pos = HorizonPacer.key(x, z);
+        retry.remove(pos);
+        dirtyPolicy.clear(pos);
+        deltaBuffer.clear(pos);
+        inFlightDirtyDeadline.remove(pos);
+        var job = jobs.remove(pos);
+        if (job != null) job.complete(null);
+        long now = System.nanoTime();
+        plugin.cache.remove(this, pos);
+        index.observe(x, z, true, now);
+        for (var view : watchers) view.schedule(pos, now);
+    }
+
+    // Triggered by RegionPresenceIndex when an offline .mca header changes (does not overwrite fresh mask).
+    synchronized void invalidateFromDisk(int x, int z) {
+        if (closed) return;
+        long pos = HorizonPacer.key(x, z);
+        retry.remove(pos);
+        dirtyPolicy.clear(pos);
+        deltaBuffer.clear(pos);
+        inFlightDirtyDeadline.remove(pos);
+        var job = jobs.remove(pos);
+        if (job != null) job.complete(null);
+        long now = System.nanoTime();
+        plugin.cache.remove(this, pos);
+        for (var view : watchers) view.schedule(pos, now);
+    }
+
+    synchronized void invalidateAll() {
+        if (closed) return;
+        retry.clear();
+        dirtyPolicy.clearAll();
+        deltaBuffer.clearAll();
+        inFlightDirtyDeadline.clear();
+        recentInvalidate.clear();
+        recentDirty.clear();
+        var pending = jobs.values().toArray(CompletableFuture[]::new);
+        jobs.clear();
+        for (var job : pending) job.complete(null);
+        plugin.cache.clear(this);
     }
 
     synchronized CompletableFuture<ChunkFrame> request(long pos, long now) {
         if (closed) return null;
         var job = jobs.get(pos);
         if (job != null) return job;
-        var after = retry.get(pos);
-        if (after != null) {
+        long after = retry.get(pos);
+        if (after != Long.MIN_VALUE) {
             if (now - after < 0) return SKIP;
             retry.remove(pos);
         }
-        int x = (int) pos, z = (int) (pos >> 32);
-        var key = new FrameCache.Key(this, pos);
-        var cached = plugin.cache.get(key, now);
+        var cached = plugin.cache.get(this, pos, now);
         if (cached != null) return cached;
+        int x = (int) pos, z = (int) (pos >> 32);
         boolean loaded = loaded(x, z);
         if (!loaded) {
             var state = index.get(x, z, now);
@@ -88,31 +312,35 @@ final class ChunkSource {
             if (state == RegionPresenceIndex.State.UNKNOWN && index.probing(x, z)) return null;
         }
         if (!plugin.slots.tryAcquire()) return null;
+        dirtyPolicy.onRebuildStart(pos, now);
         var future = new CompletableFuture<ChunkFrame>();
         jobs.put(pos, future);
         future.orTimeout(10, TimeUnit.SECONDS).whenComplete((frame, error) -> {
             plugin.slots.release();
             synchronized (this) {
-                if (!jobs.remove(pos, future) || closed) return;
-                Long dirty = dirtySince.remove(pos);
-                // The deadline may have passed while this older snapshot was still in flight.
-                if (dirty != null) schedule(pos, dirty);
-                if (frame == null && dirty == null) {
+                if (jobs.get(pos) != future || closed) return;
+                jobs.remove(pos);
+                long completionNow = System.nanoTime();
+                long pendingDeadline = inFlightDirtyDeadline.remove(pos);
+                boolean dirtyDuringFlight = pendingDeadline != Long.MIN_VALUE;
+                boolean watched = dirtyDuringFlight && hasHorizonWatcher(pos);
+                if (watched) scheduleWatchers(pos, pendingDeadline);
+                if (frame == null && !dirtyDuringFlight) {
                     // Incomplete generation and transient I/O failures are neither air nor renderable.
-                    retry.put(pos, System.nanoTime() + RETRY);
-                    if (retry.size() > 8192) retry.pollFirstEntry();
+                    retry.put(pos, completionNow + RETRY);
+                    if (retry.size() > 8192) retry.removeFirstLong();
                 }
                 if (error != null) {
-                    if (!warned || System.nanoTime() - lastWarning > 10_000_000_000L) {
+                    if (!warned || completionNow - lastWarning > 10_000_000_000L) {
                         warned = true;
-                        lastWarning = System.nanoTime();
+                        lastWarning = completionNow;
                         plugin.getLogger().log(Level.WARNING, "Skipping chunk " + x + "," + z, error);
                     }
                 } else if (frame != null) {
-                    if (dirty == null) index.observe(x, z, frame != encoder.empty, System.nanoTime());
-                    if (frame != encoder.empty) {
-                        plugin.cache.put(key, frame, System.nanoTime());
-                        if (dirty != null) plugin.cache.dirty(key, dirty);
+                    if (!dirtyDuringFlight) index.observe(x, z, frame != encoder.empty, completionNow);
+                    if (frame != encoder.empty && (!dirtyDuringFlight || watched)) {
+                        plugin.cache.put(this, pos, frame, completionNow);
+                        if (dirtyDuringFlight) plugin.cache.expireAt(this, pos, pendingDeadline);
                     }
                 }
             }
@@ -122,7 +350,7 @@ final class ChunkSource {
                 Bukkit.getRegionScheduler().execute(plugin, level.getWorld(), x, z, () -> {
                     if (future.isDone()) return;
                     try {
-                        var chunk = level.getChunkSource().getChunkAtIfLoadedImmediately(x, z);
+                        var chunk = level.moonrise$getFullChunkIfLoaded(x, z);
                         if (chunk == null) future.complete(null);
                         else if (SkyChunkEncoder.allAir(chunk)) future.complete(encoder.empty);
                         else {
@@ -161,7 +389,7 @@ final class ChunkSource {
     }
 
     private boolean loaded(int x, int z) {
-        return level.getChunkSource().getChunkAtIfLoadedImmediately(x, z) != null;
+        return level.moonrise$getFullChunkIfLoaded(x, z) != null;
     }
 
     private void encode(CompletableFuture<ChunkFrame> future, Supplier<ChunkFrame> work) {
@@ -178,7 +406,11 @@ final class ChunkSource {
         watchers.clear();
         var pending = jobs.values().toArray(CompletableFuture[]::new);
         jobs.clear();
-        dirtySince.clear();
+        dirtyPolicy.clearAll();
+        deltaBuffer.clearAll();
+        inFlightDirtyDeadline.clear();
+        recentInvalidate.clear();
+        recentDirty.clear();
         for (var job : pending) job.cancel(false);
         plugin.cache.clear(this);
     }

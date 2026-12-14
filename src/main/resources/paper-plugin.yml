@@ -1,0 +1,19 @@
+name: SkyHorizons
+version: '${version}'
+main: dev.skyhorizons.SkyHorizons
+api-version: '26.1'
+folia-supported: true
+dependencies:
+  server:
+    floodgate:
+      load: BEFORE
+      required: false
+      join-classpath: true
+    Geyser-Spigot:
+      load: BEFORE
+      required: false
+      join-classpath: true
+    LuckPerms:
+      load: BEFORE
+      required: false
+      join-classpath: true

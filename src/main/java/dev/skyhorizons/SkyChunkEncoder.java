@@ -1,28 +1,40 @@
 package dev.skyhorizons;
 
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
-import ca.spottedleaf.moonrise.patches.starlight.storage.StarlightSectionData;
 import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
+import com.mojang.serialization.Codec;
 import io.netty.buffer.Unpooled;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.SectionPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderGetter;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.ByteArrayTag;
+import net.minecraft.nbt.ByteTag;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.LongArrayTag;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import net.minecraft.world.level.levelgen.Heightmap.Types;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.*;
 
 final class SkyChunkEncoder {
@@ -31,57 +43,119 @@ final class SkyChunkEncoder {
         "sculk_sensor", "sculk_catalyst", "sculk_shrieker", "beehive", "bee_nest", "command_block", "jigsaw");
     private static final Set<String> FAR = Set.of("sign", "hanging_sign", "lectern", "mob_spawner", "spawner");
     private static final Set<String> NO_TAG = Set.of("chest", "trapped_chest", "shulker_box");
+    private static final String BLOCK_ENTITIES_TAG = "block_entities";
+    private static final Types[] KEPT_HEIGHTMAPS = {Types.WORLD_SURFACE, Types.MOTION_BLOCKING};
     private static final byte[] FULL = new byte[2048];
     static { Arrays.fill(FULL, (byte) 0xff); }
 
+    // Cross-version BlockEntity handles: MC 26.4 uses HolderGetter.Provider, MC 26.3 uses HolderLookup.Provider.
+    private static final MethodHandle BLOCK_ENTITY_LOAD = resolveBlockEntityHandle("loadStatic",
+        MethodType.methodType(BlockEntity.class, BlockPos.class, BlockState.class, CompoundTag.class, RegistryAccess.class), true);
+    private static final MethodHandle BLOCK_ENTITY_UPDATE = resolveBlockEntityHandle("getUpdateTag",
+        MethodType.methodType(CompoundTag.class, RegistryAccess.class), false);
+
+    private static MethodHandle resolveBlockEntityHandle(String name, MethodType type, boolean isStatic) {
+        var lookup = MethodHandles.publicLookup();
+        for (Class<?> provider : new Class<?>[]{HolderGetter.Provider.class, HolderLookup.Provider.class}) {
+            MethodType sig = type.changeParameterType(type.parameterCount() - 1, provider);
+            try {
+                return isStatic
+                    ? lookup.findStatic(BlockEntity.class, name, sig).asType(type)
+                    : lookup.findVirtual(BlockEntity.class, name, sig).asType(type.insertParameterTypes(0, BlockEntity.class));
+            } catch (NoSuchMethodException | IllegalAccessException ignored) {}
+        }
+        throw new IllegalStateException("Cannot resolve BlockEntity." + name);
+    }
+
+    private static BlockEntity loadBlockEntity(BlockPos pos, BlockState state, CompoundTag tag, RegistryAccess registries) {
+        try {
+            return (BlockEntity) BLOCK_ENTITY_LOAD.invokeExact(pos, state, tag, registries);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException("Cannot load block entity", t);
+        }
+    }
+
+    private static CompoundTag blockEntityUpdateTag(BlockEntity entity, RegistryAccess registries) {
+        try {
+            return (CompoundTag) BLOCK_ENTITY_UPDATE.invokeExact(entity, registries);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException("Cannot read block entity update tag", t);
+        }
+    }
+
     private record Entity(BlockPos pos, BlockEntityType<?> type, CompoundTag tag) {}
-    record Snapshot(LevelChunkSection[] sections, Map<Types, long[]> heights, List<Entity> entities,
-                    DataLayer[] sky, DataLayer[] block) {
+    static final class Snapshot {
+        final LevelChunkSection[] sections;
+        final Map<Types, long[]> heights = new EnumMap<>(Types.class);
+        final List<Entity> entities = new ArrayList<>();
+        final DataLayer[] sky, block;
+        boolean stripped;
         Snapshot(int n) {
-            this(new LevelChunkSection[n], new EnumMap<>(Types.class), new ArrayList<>(),
-                new DataLayer[n + 2], new DataLayer[n + 2]);
+            sections = new LevelChunkSection[n];
+            sky = new DataLayer[n + 2];
+            block = new DataLayer[n + 2];
         }
     }
 
     private final ServerLevel level;
+    private final PalettedContainerFactory containerFactory;
+    private final Codec<PalettedContainer<BlockState>> blockStatesCodec;
+    private final Codec<PalettedContainer<Holder<Biome>>> biomesCodec;
+    private final HorizonAntiXray antiXray;
     private final Map<String, BlockEntityType<?>> byName = new HashMap<>();
     private final Set<BlockEntityType<?>> skipped = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<BlockEntityType<?>> skippedLossy = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<BlockEntityType<?>> noTag = Collections.newSetFromMap(new IdentityHashMap<>());
     private final int version = SharedConstants.getCurrentVersion().dataVersion().version();
     private final int lightVersion = SaveUtil.getLightVersion();
     private final net.minecraft.network.codec.StreamCodec<RegistryFriendlyByteBuf, BlockEntityType<?>> entityCodec =
         ByteBufCodecs.registry(Registries.BLOCK_ENTITY_TYPE);
     private byte[] legacyAir;
-    private final int count, min, threshold;
+    private final int count, min, threshold, chunkCompressionLevel, airCompressionLevel;
     private final boolean hasSky;
     private final LevelChunkSection air;
     private int packetId = -1;
     final ChunkFrame empty;
-    EmptyTemplate compressedAir;
+    EmptyTemplate airTemplate;
 
     SkyChunkEncoder(ServerLevel level, Settings config) {
         this.level = level;
+        this.containerFactory = level.palettedContainerFactory();
+        this.blockStatesCodec = containerFactory.blockStatesContainerCodec();
+        this.biomesCodec = containerFactory.biomeContainerRWCodec();
+        this.antiXray = HorizonAntiXray.fromLevel(level);
         for (var type : BuiltInRegistries.BLOCK_ENTITY_TYPE) {
             var id = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type);
             byName.put(id.toString(), type);
             if (!id.getNamespace().equals("minecraft")) continue;
             String name = id.getPath();
             byName.put(name, type);
-            if (strip(name, config.stripLogic(), config.stripFar())) skipped.add(type);
+            if (strip(name, config.stripLogic(), config.stripFar())) {
+                skipped.add(type);
+                if (config.stripFar() && FAR.contains(name)) skippedLossy.add(type);
+            }
             if (NO_TAG.contains(name)) noTag.add(type);
         }
         min = level.getMinSectionY();
         count = level.getSectionsCount();
         threshold = level.getServer().getCompressionThreshold();
+        chunkCompressionLevel = config.resolveChunkCompressionLevel();
+        airCompressionLevel = config.airCompressionLevel();
         hasSky = level.dimensionType().hasSkyLight();
-        air = new LevelChunkSection(level.palettedContainerFactory());
         var biome = switch (level.getWorld().getEnvironment()) {
             case NETHER -> Biomes.NETHER_WASTES;
             case THE_END -> Biomes.THE_END;
             default -> Biomes.PLAINS;
         };
         var holder = level.registryAccess().lookupOrThrow(Registries.BIOME).getOrThrow(biome);
-        for (int i = 0; i < 64; i++) air.setNoiseBiome(i & 3, i >> 4, i >> 2 & 3, holder);
+        air = new LevelChunkSection(
+            containerFactory.createForBlockStates(),
+            new PalettedContainer<>(holder, containerFactory.biomeStrategy())
+        );
         GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> {
             if (type.equals(GamePacketTypes.CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT)) packetId = id;
         });
@@ -92,13 +166,17 @@ final class SkyChunkEncoder {
         empty = pack(0, 0, snapshot, true);
     }
 
+    boolean hasAntiXray() {
+        return antiXray != null;
+    }
+
     ChunkFrame legacyEmpty(int x, int z) {
         var buf = new RegistryFriendlyByteBuf(Unpooled.wrappedBuffer(legacyAir.clone()), level.registryAccess());
         try {
             buf.setInt(0, x).setInt(4, z);
             var packet = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(buf);
             packet.setReady(true);
-            return new ChunkFrame(packet, empty.bytes(), empty.threshold(), null, ChunkFrame.AIR);
+            return new ChunkFrame(packet, empty.bytes(), empty.threshold(), null, ChunkFrame.AIR, true);
         } finally {
             buf.release();
         }
@@ -109,15 +187,54 @@ final class SkyChunkEncoder {
         return chunk.getBlockEntities().isEmpty();
     }
 
+    // Accepts matching Starlight version or Paper v10 full chunks on Leaf v11, requiring a valid ByteTag isLightOn.
+    static boolean hasValidDiskLight(CompoundTag tag, int runtimeVersion, boolean fullChunk) {
+        if (tag.contains(SaveUtil.STARLIGHT_VERSION_TAG)) {
+            int saved = tag.getIntOr(SaveUtil.STARLIGHT_VERSION_TAG, -1);
+            boolean compatible = saved == runtimeVersion || (saved == 10 && runtimeVersion == 11 && fullChunk);
+            return compatible && tag.get(SerializableChunkData.IS_LIGHT_ON_TAG) instanceof ByteTag;
+        }
+        return tag.getBooleanOr(SerializableChunkData.IS_LIGHT_ON_TAG, false);
+    }
+
+    // MC 26.4 biome-only retrogen of previously FULL terrain (status=minecraft:noise_biomes, target=minecraft:full).
+    static boolean isBiomeOnlyRetrogen(CompoundTag tag) {
+        String status = tag.getStringOr("status", "");
+        if (!status.equals("minecraft:noise_biomes") && !status.equals("noise_biomes")) return false;
+        if (!(tag.get("retrogen") instanceof CompoundTag retrogen)) return false;
+        if (retrogen.getBooleanOr("has_below_zero_retrogen", false)) return false;
+        String target = retrogen.getStringOr("target_status", "");
+        if (!target.equals("minecraft:full") && !target.equals("full")) return false;
+        ListTag rerun = retrogen.getListOrEmpty("statuses_to_rerun");
+        if (rerun.size() != 1) return false;
+        String only = rerun.getStringOr(0, "");
+        return only.equals("minecraft:biomes") || only.equals("biomes");
+    }
+
     static boolean strip(String name, boolean logic, boolean far) {
         return logic && LOGIC.contains(name) || far && FAR.contains(name);
     }
 
+    // Remove per-tick volatile NBT counters (e.g. Spawner Delay) so unchanged chunks keep a stable fingerprint even when strip=off.
+    static CompoundTag normalizeVolatileNbt(CompoundTag tag) {
+        tag.remove("Delay");
+        return tag;
+    }
+
     private void add(Snapshot snap, BlockEntity entity) {
         var type = entity.getType();
-        if (skipped.contains(type)) return;
-        var tag = noTag.contains(type) ? null : entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
-        snap.entities.add(new Entity(entity.getBlockPos().immutable(), type, tag == null || tag.isEmpty() ? null : tag.copy()));
+        if (skipped.contains(type)) {
+            if (skippedLossy.contains(type)) snap.stripped = true;
+            return;
+        }
+        CompoundTag tag = null;
+        if (!noTag.contains(type)) {
+            var raw = entity.sanitizeSentNbt(blockEntityUpdateTag(entity, level.registryAccess()));
+            if (raw != null && !raw.isEmpty()) {
+                tag = normalizeVolatileNbt(raw.copy());
+            }
+        }
+        snap.entities.add(new Entity(entity.getBlockPos().immutable(), type, tag == null || tag.isEmpty() ? null : tag));
     }
 
     Snapshot capture(LevelChunk chunk, int x, int z) {
@@ -131,70 +248,116 @@ final class SkyChunkEncoder {
             if (keep(e.getKey())) snap.heights.put(e.getKey(), e.getValue().getRawData().clone());
         });
         for (var entity : chunk.getBlockEntities().values()) add(snap, entity);
-        var light = level.getChunkSource().getLightEngine();
+        SWMRNibbleArray[] skyNibbles = hasSky ? chunk.starlight$getSkyNibbles() : null;
+        SWMRNibbleArray[] blockNibbles = chunk.starlight$getBlockNibbles();
         for (int i = 0; i < count + 2; i++) {
-            var pos = SectionPos.of(x, min + i - 1, z);
-            if (hasSky) snap.sky[i] = copy(light.getLayerListener(LightLayer.SKY).getDataLayerData(pos));
-            snap.block[i] = copy(light.getLayerListener(LightLayer.BLOCK).getDataLayerData(pos));
+            if (skyNibbles != null && i < skyNibbles.length && skyNibbles[i] != null)
+                snap.sky[i] = skyNibbles[i].toVanillaNibble();
+            if (blockNibbles != null && i < blockNibbles.length && blockNibbles[i] != null)
+                snap.block[i] = blockNibbles[i].toVanillaNibble();
         }
         return snap;
     }
 
-    private static DataLayer copy(DataLayer data) { return data == null ? null : data.copy(); }
-
     private static boolean keep(Types type) { return type == Types.WORLD_SURFACE || type == Types.MOTION_BLOCKING; }
 
+    // Direct NBT extraction bypassing SerializableChunkData.parse() to skip entities, ticks, structures,
+    // carving masks, blending data, and unused heightmaps on offline chunk reads.
     ChunkFrame disk(int x, int z, CompoundTag tag) {
         int v = tag.getIntOr("DataVersion", -1);
         if (v < 0 || v > version) throw new IllegalArgumentException("Unsupported chunk data version " + v);
         if (v != version) tag = level.getChunkSource().chunkMap.upgradeChunkTag(tag.copy());
-        if (tag.getIntOr("xPos", Integer.MIN_VALUE) != x || tag.getIntOr("zPos", Integer.MIN_VALUE) != z)
+        if (tag.getIntOr(SerializableChunkData.X_POS_TAG, Integer.MIN_VALUE) != x
+            || tag.getIntOr(SerializableChunkData.Z_POS_TAG, Integer.MIN_VALUE) != z)
             throw new IllegalArgumentException("Chunk coordinate mismatch");
-        var data = SerializableChunkData.parse(level, level.palettedContainerFactory(), tag);
-        if (data == null || !data.chunkStatus().isOrAfter(ChunkStatus.LIGHT)) return null;
+
+        boolean biomeRetrogen = isBiomeOnlyRetrogen(tag);
+        ChunkStatus status = SerializableChunkData.getChunkStatusFromTag(tag);
+        if (status == null || (!biomeRetrogen && !status.isOrAfter(ChunkStatus.LIGHT))) return null;
+
+        boolean fullChunk = biomeRetrogen || status == ChunkStatus.FULL;
+        if (!hasValidDiskLight(tag, lightVersion, fullChunk)) return null;
         boolean starlight = tag.contains(SaveUtil.STARLIGHT_VERSION_TAG);
-        if (starlight) {
-            int saved = tag.getIntOr(SaveUtil.STARLIGHT_VERSION_TAG, -1);
-            if (saved != lightVersion && !(saved == 10 && lightVersion == 11
-                && data.chunkStatus() == ChunkStatus.FULL)) return null;
-        } else if (!data.lightCorrect() && !tag.getBooleanOr("isLightOn", false)) return null;
 
         var snap = new Snapshot(count);
-        boolean nonEmpty = false;
-        for (var section : data.sectionData()) {
-            int i = section.y() - min;
-            if (i >= 0 && i < count && section.chunkSection() != null) {
-                snap.sections[i] = section.chunkSection();
-                nonEmpty |= !snap.sections[i].hasOnlyAir();
-            }
-            if (i < -1 || i > count) continue;
-            if (starlight) {
-                var state = (StarlightSectionData) (Object) section;
-                if (hasSky) snap.sky[i + 1] = layer(section.skyLight(), state.starlight$getSkyLightState());
-                snap.block[i + 1] = layer(section.blockLight(), state.starlight$getBlockLightState());
-            } else {
-                if (hasSky) snap.sky[i + 1] = section.skyLight();
-                snap.block[i + 1] = section.blockLight();
-            }
-        }
-        if (!nonEmpty && data.blockEntities().isEmpty()) return empty;
-        data.heightmaps().forEach((type, heights) -> { if (keep(type)) snap.heights.put(type, heights); });
-        for (var be : data.blockEntities()) {
+        boolean nonEmpty = extractSectionsDirect(tag, snap, starlight, min, count, hasSky,
+            containerFactory, blockStatesCodec, biomesCodec);
+        ListTag blockEntities = tag.getListOrEmpty(BLOCK_ENTITIES_TAG);
+        if (!nonEmpty && blockEntities.isEmpty()) return empty;
+
+        extractHeightmapsDirect(tag, snap.heights);
+        for (int idx = 0, len = blockEntities.size(); idx < len; idx++) {
+            var opt = blockEntities.getCompound(idx);
+            if (opt.isEmpty()) continue;
+            CompoundTag be = opt.get();
             var type = byName.get(be.getStringOr("id", ""));
-            if (type == null || skipped.contains(type)) continue;
+            if (type == null) continue;
+            if (skipped.contains(type)) { if (skippedLossy.contains(type)) snap.stripped = true; continue; }
             var pos = new BlockPos(be.getIntOr("x", Integer.MIN_VALUE), be.getIntOr("y", Integer.MIN_VALUE),
                 be.getIntOr("z", Integer.MIN_VALUE));
             int i = (pos.getY() >> 4) - min;
             if (pos.getX() >> 4 != x || pos.getZ() >> 4 != z || i < 0 || i >= count || snap.sections[i] == null) continue;
             var state = snap.sections[i].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
             if (!type.isValid(state)) continue;
-            if (noTag.contains(type)) snap.entities.add(new Entity(pos, type, null));
+            if (noTag.contains(type)) { snap.entities.add(new Entity(pos, type, null)); }
             else {
-                var entity = BlockEntity.loadStatic(pos, state, be, level.registryAccess());
+                var entity = loadBlockEntity(pos, state, be, level.registryAccess());
                 if (entity != null) add(snap, entity);
             }
         }
         return pack(x, z, snap, false);
+    }
+
+    static boolean extractSectionsDirect(
+        CompoundTag tag, Snapshot snap, boolean starlight, int min, int count, boolean hasSky,
+        PalettedContainerFactory factory,
+        Codec<PalettedContainer<BlockState>> blockStatesCodec,
+        Codec<PalettedContainer<Holder<Biome>>> biomesCodec
+    ) {
+        ListTag sectionTags = tag.getListOrEmpty(SerializableChunkData.SECTIONS_TAG);
+        boolean nonEmpty = false;
+        for (int idx = 0, len = sectionTags.size(); idx < len; idx++) {
+            var opt = sectionTags.getCompound(idx);
+            if (opt.isEmpty()) continue;
+            CompoundTag sectionTag = opt.get();
+            byte sectionY = sectionTag.getByteOr("Y", Byte.MIN_VALUE);
+            if (sectionY == Byte.MIN_VALUE && !sectionTag.contains("Y")) continue;
+            int i = sectionY - min;
+            if (i >= 0 && i < count) {
+                PalettedContainer<BlockState> blocks = sectionTag.get("block_states") instanceof CompoundTag blocksTag
+                    ? blockStatesCodec.parse(NbtOps.INSTANCE, blocksTag).getOrThrow()
+                    : factory.createForBlockStates();
+                PalettedContainer<Holder<Biome>> biomes = sectionTag.get("biomes") instanceof CompoundTag biomesTag
+                    ? biomesCodec.parse(NbtOps.INSTANCE, biomesTag).getOrThrow()
+                    : factory.createForBiomes();
+                LevelChunkSection section = new LevelChunkSection(blocks, biomes);
+                snap.sections[i] = section;
+                if (!section.hasOnlyAir()) nonEmpty = true;
+            }
+            if (i < -1 || i > count) continue;
+            DataLayer blockData = sectionTag.get(SerializableChunkData.BLOCK_LIGHT_TAG) instanceof ByteArrayTag bt
+                ? new DataLayer(bt.getAsByteArray()) : null;
+            DataLayer skyData = hasSky && sectionTag.get(SerializableChunkData.SKY_LIGHT_TAG) instanceof ByteArrayTag st
+                ? new DataLayer(st.getAsByteArray()) : null;
+            if (starlight) {
+                if (hasSky) snap.sky[i + 1] = layer(skyData, sectionTag.getIntOr(SaveUtil.SKYLIGHT_STATE_TAG, -1));
+                snap.block[i + 1] = layer(blockData, sectionTag.getIntOr(SaveUtil.BLOCKLIGHT_STATE_TAG, -1));
+            } else {
+                if (hasSky) snap.sky[i + 1] = skyData;
+                snap.block[i + 1] = blockData;
+            }
+        }
+        return nonEmpty;
+    }
+
+    static void extractHeightmapsDirect(CompoundTag tag, Map<Types, long[]> out) {
+        CompoundTag heightmaps = tag.getCompoundOrEmpty(SerializableChunkData.HEIGHTMAPS_TAG);
+        if (heightmaps.isEmpty()) return;
+        for (Types type : KEPT_HEIGHTMAPS) {
+            if (heightmaps.get(type.getSerializationKey()) instanceof LongArrayTag arr) {
+                out.put(type, arr.getAsLongArray());
+            }
+        }
     }
 
     static DataLayer layer(DataLayer data, int state) {
@@ -238,6 +401,8 @@ final class SkyChunkEncoder {
             int size = 0;
             for (int i = 0; i < count; i++) {
                 if (snap.sections[i] == null) snap.sections[i] = air;
+                else if (!template && SectionCompactor.compactAndObfuscate(snap.sections[i], min + i, antiXray))
+                    snap.stripped = true;
                 size += snap.sections[i].getSerializedSize();
             }
             buf.writeVarInt(size);
@@ -253,20 +418,30 @@ final class SkyChunkEncoder {
             PacketAccess.light(buf, sky, block, darkSky, darkBlock, lights(snap.sky, sky, darkSky),
                 lights(snap.block, block, darkBlock));
             int bytes = buf.writerIndex();
-            if (template && threshold >= 0 && bytes >= threshold) compressedAir = new EmptyTemplate(buf, start);
+            if (template) {
+                if (threshold < 0) airTemplate = EmptyTemplate.raw(buf, start);
+                else if (bytes >= threshold) airTemplate = new EmptyTemplate(buf, start, airCompressionLevel);
+            }
             long fingerprint = template ? ChunkFrame.AIR : ChunkFrame.fingerprint(buf);
-            byte[] compressed = template ? null : ChunkFrame.compress(buf, threshold);
+            byte[] wire = template ? null : ChunkFrame.encodeWire(buf, threshold, chunkCompressionLevel);
             if (template && !PacketAccess.MODERN) {
                 legacyAir = new byte[bytes - start];
                 buf.getBytes(start, legacyAir);
             }
-            buf.readerIndex(start);
-            var packet = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(buf);
-            if (buf.isReadable()) throw new IllegalStateException("Trailing chunk data");
-            packet.setReady(true);
-            return new ChunkFrame(packet, bytes, threshold, compressed, fingerprint);
+            ClientboundLevelChunkWithLightPacket packet = null;
+            if (template || threshold >= 0) {
+                buf.readerIndex(start);
+                packet = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(buf);
+                if (buf.isReadable()) throw new IllegalStateException("Trailing chunk data");
+                packet.setReady(true);
+            }
+            return new ChunkFrame(packet, bytes, threshold, start, wire, fingerprint, template || !snap.stripped);
         } finally {
             buf.release();
         }
+    }
+
+    net.minecraft.core.RegistryAccess registryAccess() {
+        return level.registryAccess();
     }
 }

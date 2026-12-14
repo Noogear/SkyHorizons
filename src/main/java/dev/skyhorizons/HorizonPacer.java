@@ -1,6 +1,7 @@
 package dev.skyhorizons;
 
 import io.netty.channel.ChannelHandlerContext;
+import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.world.level.ChunkPos;
 
@@ -29,15 +30,69 @@ final class HorizonPacer {
     }
 
     private final SkyHorizons plugin;
-    private final Budget personal;
+    private Budget personal;
+    final LinkPacer link = new LinkPacer();
     final ChunkView view = new ChunkView();
     DirectPath direct;
-    private ChunkSource source;
+    private volatile ChunkSource source;
+    private long[] order;
+    private int direction;
     private int cursor;
+    private volatile long sleepUntil;
+    private volatile int lastX, lastZ, lastDistance, lastVanilla;
+    private volatile int statSent, statQueue, statRefresh;
 
     HorizonPacer(SkyHorizons plugin) {
         this.plugin = plugin;
-        personal = new Budget(plugin.settings.playerRate());
+        personal = new Budget(plugin.settings.effectivePlayerRate(plugin.isRawMode()));
+    }
+
+    void updateRate(long rate) {
+        personal = new Budget(rate);
+    }
+
+    void wake() {
+        sleepUntil = 0;
+    }
+
+    boolean canSkipTick(ChunkSource world, int x, int z, int distance, int vanilla, long now) {
+        long until = sleepUntil;
+        if (until == 0 || view.woken) return false;
+        if (world != source || x != lastX || z != lastZ || distance != lastDistance || vanilla != lastVanilla) return false;
+        return until == Long.MAX_VALUE || now - until < 0;
+    }
+
+    void notifyRefresh(long pos, boolean immediate) {
+        var world = source;
+        if (world == null || world.closed) return;
+        int cx = (int) pos, cz = (int) (pos >> 32);
+        if (immediate) world.invalidateFromNetwork(cx, cz);
+        else world.dirtyFromNetwork(cx, cz);
+    }
+
+    void notifyBlockChange(int bx, int by, int bz) {
+        var world = source;
+        if (world == null || world.closed) return;
+        int cx = bx >> 4, cz = bz >> 4, sy = by >> 4;
+        short local = (short) (((bx & 15) << 8) | ((bz & 15) << 4) | (by & 15));
+        world.blockChangedFromNetwork(cx, cz, sy, local);
+    }
+
+    void notifySectionChange(int cx, int cz, int sy, short[] positions) {
+        var world = source;
+        if (world == null || world.closed) return;
+        world.sectionChangedFromNetwork(cx, cz, sy, positions);
+    }
+
+    void bindDeltaSink(io.netty.channel.ChannelHandlerContext ctx) {
+        view.deltaSink = (chunkPos, packets) -> {
+            if (ctx.isRemoved() || !ctx.channel().isActive()) return;
+            ctx.executor().execute(() -> {
+                if (ctx.isRemoved() || !ctx.channel().isWritable() || !view.hasDeliveredHorizon(chunkPos)) return;
+                for (Object packet : packets) ctx.write(packet);
+                ctx.flush();
+            });
+        };
     }
 
     static long key(int x, int z) { return (x & 0xffffffffL) | ((long) z << 32); }
@@ -59,45 +114,83 @@ final class HorizonPacer {
         if (source != null) source.unwatch(view);
         if (!dimension) for (var it = view.sent.keySet().iterator(); it.hasNext();) unload(ctx, it.nextLong());
         view.reset(dimension);
+        link.reset();
         source = null;
+        order = null;
+        direction = 0;
+        cursor = 0;
+        statSent = statQueue = statRefresh = 0;
+        sleepUntil = 0;
+    }
+
+    int statSent() { return statSent; }
+    int statQueue() { return statQueue; }
+    int statRefresh() { return statRefresh; }
+    String worldName() { var s = source; return s == null ? "none" : s.level.getWorld().getName(); }
+    String pathMode() {
+        var d = direct;
+        if (d == null) return "fallback";
+        return d.isCompressed() ? "direct(z)" : "direct(raw)";
     }
 
     private static void unload(ChannelHandlerContext ctx, long pos) {
         ctx.write(new ClientboundForgetLevelChunkPacket(new ChunkPos((int) pos, (int) (pos >> 32))));
     }
 
-    void tick(ChannelHandlerContext ctx, ChunkSource world, int x, int z, int distance, int vanilla) {
+    void tick(ChannelHandlerContext ctx, ChunkSource world, int x, int z, int distance, int vanilla, int dir) {
+        long now = System.nanoTime();
+        lastX = x;
+        lastZ = z;
+        lastDistance = distance;
+        lastVanilla = vanilla;
+
         if (world == null || world.closed || distance <= vanilla) {
             if (source != null) {
                 reset(ctx, false);
                 ctx.flush();
             }
+            sleepUntil = Long.MAX_VALUE;
             return;
         }
-        long now = System.nanoTime();
-        if (source != world || x != view.x || z != view.z || distance != view.radius || vanilla != view.inner) {
+
+        boolean needsFlush = false;
+        boolean moved = source != world || x != view.x || z != view.z || distance != view.radius || vanilla != view.inner;
+        if (moved) {
             if (source != null && source != world) reset(ctx, true);
             view.move(x, z, distance, vanilla);
             if (source == null) world.watch(view);
             source = world;
             for (var it = view.sent.keySet().iterator(); it.hasNext();) {
                 long pos = it.nextLong();
-                if (view.distance(pos) > distance) {
+                if (!view.inRadius(pos)) {
                     unload(ctx, pos);
+                    view.removeSent(pos);
                     it.remove();
+                    needsFlush = true;
                 }
             }
-            cursor = (vanilla * 2 + 1) * (vanilla * 2 + 1);
+            direction = dir;
+            order = ChunkOrder.offsets(distance, direction);
+            cursor = ChunkOrder.startCursor(order, vanilla);
+        } else if (order != null && cursor < order.length && dir != 0 && dir != direction) {
+            direction = dir;
+            order = ChunkOrder.offsets(distance, direction);
+            cursor = ChunkOrder.startCursor(order, vanilla);
         }
+
         if (!ctx.channel().isWritable()) {
             ctx.flush();
+            sleepUntil = 0;
             return;
         }
+
+        link.tick(now);
         view.collect(now);
         var queue = view.queue;
         var refresh = view.refresh;
-        int end = (2 * distance + 1) * (2 * distance + 1);
+        int end = order.length;
         int limit = Math.max(48, plugin.settings.real() + plugin.settings.air());
+
         while (!refresh.isEmpty() && queue.size() < limit) {
             long pos = refresh.firstLong();
             var result = source.request(pos, now);
@@ -106,25 +199,46 @@ final class HorizonPacer {
             refresh.removeFirstLong();
         }
         for (int i = 0; i < 256 && cursor < end && queue.size() < limit; i++) {
-            long pos = spiral(x, z, cursor);
-            if (view.missing(pos)) {
+            long offset = order[cursor];
+            long pos = key(x + (int) offset, z + (int) (offset >> 32));
+            if (!view.inInner(pos) && view.missing(pos)) {
                 var result = source.request(pos, now);
                 if (result == null) break;
                 queue.put(pos, result);
             }
             cursor++;
         }
-        if (!queue.isEmpty()) {
-            var path = direct == null ? null : direct.compressor(source.encoder.empty.threshold());
-            if (drain(ctx, path, false, plugin.settings.real(), now))
-                drain(ctx, source.encoder.compressedAir == null ? null : path, true, plugin.settings.air(), now);
+
+        if (!queue.isEmpty() && link.allows(now)) {
+            var path = direct == null ? null : direct.target(source.encoder.empty.threshold());
+            int sentReal = drain(ctx, path, false, plugin.settings.real(), now);
+            if (sentReal > 0) needsFlush = true;
+            if (sentReal >= 0 && link.allows(now)) {
+                int sentAir = drain(ctx, source.encoder.airTemplate == null ? null : path, true, plugin.settings.air(), now);
+                if (sentAir > 0) needsFlush = true;
+            }
         }
-        ctx.flush();
+
+        if (link.shouldProbe(now)) {
+            ctx.write(new ClientboundPingPacket(link.startProbe(now)));
+            needsFlush = true;
+        }
+
+        if (needsFlush) ctx.flush();
+
+        statSent = view.sent.size();
+        statQueue = queue.size();
+        statRefresh = refresh.size();
+        boolean idle = queue.isEmpty() && refresh.isEmpty() && cursor >= end
+            && link.outstanding() == 0 && !view.hasPendingEvents();
+        sleepUntil = idle ? view.nextDueNanos() : 0;
     }
 
-    private boolean drain(ChannelHandlerContext ctx, ChannelHandlerContext compressor, boolean air, int remaining, long now) {
+    // Returns count sent (>= 0), or -1 if throttled by bandwidth/congestion budget.
+    private int drain(ChannelHandlerContext ctx, ChannelHandlerContext target, boolean air, int remaining, long now) {
+        int sent = 0;
         var it = view.queue.long2ObjectEntrySet().fastIterator();
-        while (remaining > 0 && it.hasNext() && ctx.channel().isWritable()) {
+        while (remaining > 0 && it.hasNext() && ctx.channel().isWritable() && link.allows(now)) {
             var entry = it.next();
             var future = entry.getValue();
             if (!future.isDone()) continue;
@@ -140,30 +254,41 @@ final class HorizonPacer {
                 it.remove();
                 continue;
             }
-            var template = source.encoder.compressedAir;
-            if (air && compressor == null && !PacketAccess.MODERN && frame == source.encoder.empty) {
+            var template = source.encoder.airTemplate;
+            if (air && target == null && !PacketAccess.MODERN && frame == source.encoder.empty) {
                 var prepared = source.prepareLegacy(pos);
                 if (prepared == null) break;
                 entry.setValue(prepared);
                 remaining--;
                 continue;
             }
-            int bytes = compressor == null ? frame.bytes() : air ? template.bytes() : frame.compressed().length;
-            // Save up for a large island packet instead of consuming its budget on small air packets.
-            if (!personal.spend(bytes, now)) return false;
+            boolean raw = source.encoder.empty.threshold() < 0;
+            int bytes = target == null ? frame.bytes() : air ? template.bytes() : frame.wire().length;
+            if (!personal.spend(bytes, now)) return -1;
             if (!plugin.global.spend(bytes, now)) {
                 personal.tokens += bytes;
-                return false;
+                return -1;
             }
-            if (compressor != null) {
+            if (target != null) {
                 var buf = ctx.alloc().ioBuffer(bytes, bytes);
-                compressor.write(air ? template.write(buf, (int) pos, (int) (pos >> 32)) : buf.writeBytes(frame.compressed()));
-            } else ctx.write(air && PacketAccess.MODERN
-                ? PacketAccess.move(frame.packet(), (int) pos, (int) (pos >> 32)) : frame.packet());
-            view.sent.put(pos, frame.fingerprint());
+                target.write(air ? template.write(buf, (int) pos, (int) (pos >> 32)) : buf.writeBytes(frame.wire()));
+                plugin.directSends.increment();
+            } else {
+                var packet = frame.resolvePacket(source.encoder.registryAccess());
+                ctx.write(air && PacketAccess.MODERN
+                    ? PacketAccess.move(packet, (int) pos, (int) (pos >> 32)) : packet);
+                plugin.fallbackSends.increment();
+            }
+            int congestionBytes = raw ? (air ? 256 : Math.max(256, bytes >>> 3)) : bytes;
+            link.sent(congestionBytes, now);
+            plugin.wireBytes.add(bytes);
+            if (air) plugin.airSends.increment();
+            else plugin.realSends.increment();
+            view.markSent(pos, frame.fingerprint(), frame.exact());
             it.remove();
             remaining--;
+            sent++;
         }
-        return true;
+        return sent;
     }
 }
