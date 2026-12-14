@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.integration;
 
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
@@ -13,7 +13,7 @@ import java.util.function.Consumer;
 import java.util.logging.Level;
 
 // Zero-dependency reflective LuckPerms event-bus bridge with automatic polling fallback.
-final class PermissionTracker implements AutoCloseable {
+public final class PermissionTracker implements AutoCloseable {
     private static final String LP = "net.luckperms.api.";
     private final Plugin plugin;
     private final Consumer<UUID> onPlayerChanged;
@@ -21,17 +21,17 @@ final class PermissionTracker implements AutoCloseable {
     private final List<AutoCloseable> subscriptions = new ArrayList<>();
     private volatile boolean eventDriven;
 
-    PermissionTracker(Plugin plugin, Consumer<UUID> onPlayerChanged, Runnable onGroupsChanged) {
+    public PermissionTracker(Plugin plugin, Consumer<UUID> onPlayerChanged, Runnable onGroupsChanged) {
         this.plugin = plugin;
         this.onPlayerChanged = onPlayerChanged;
         this.onGroupsChanged = onGroupsChanged;
     }
 
-    boolean eventDriven() {
+    public boolean eventDriven() {
         return eventDriven;
     }
 
-    synchronized void refreshProvider(boolean available) {
+    public synchronized void refreshProvider(boolean available) {
         unsubscribeAll();
         if (!available) return;
         try {

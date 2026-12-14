@@ -1,17 +1,19 @@
-package dev.skyhorizons;
+package dev.skyhorizons.stream;
+
+import dev.skyhorizons.chunk.ChunkFrame;
 
 import it.unimi.dsi.fastutil.longs.*;
 
 import java.util.concurrent.CompletableFuture;
 
 // Region threads publish changes under the monitor. Only the EventLoop touches delivery state.
-final class ChunkView {
+public final class ChunkView {
     @FunctionalInterface
-    interface DeltaSink {
+    public interface DeltaSink {
         void send(long chunkPos, java.util.List<?> packets);
     }
 
-    volatile DeltaSink deltaSink;
+    public volatile DeltaSink deltaSink;
     static final int NATIVE_FORWARD = 0, NATIVE_REPLACED = 1, NATIVE_SUPPRESSED = 2;
 
     private final LongSet nativeChunks = new LongOpenHashSet();
@@ -39,18 +41,18 @@ final class ChunkView {
     }
 
     // True when this player is viewing pos as a horizon chunk (in horizon radius and not natively loaded).
-    synchronized boolean watchesHorizon(long pos) {
+    public synchronized boolean watchesHorizon(long pos) {
         return inRadius(pos) && !nativeChunks.contains(pos);
     }
 
     // True when the client already holds a horizon-delivered chunk frame (eligible for block deltas).
-    synchronized boolean hasDeliveredHorizon(long pos) {
+    public synchronized boolean hasDeliveredHorizon(long pos) {
         if (!inRadius(pos) || nativeChunks.contains(pos)) return false;
         long fp = sent.get(pos);
         return fp != Long.MIN_VALUE && fp != ChunkFrame.NATIVE;
     }
 
-    synchronized void move(int x, int z, int radius, int inner) {
+    public synchronized void move(int x, int z, int radius, int inner) {
         this.x = x;
         this.z = z;
         this.radius = radius;
@@ -76,7 +78,7 @@ final class ChunkView {
         woken = true;
     }
 
-    boolean missing(long pos) {
+    public boolean missing(long pos) {
         return !nativeChunks.contains(pos) && !sent.containsKey(pos) && !queue.containsKey(pos) && !refresh.contains(pos);
     }
 
@@ -84,7 +86,7 @@ final class ChunkView {
         return sent.get(pos) == fingerprint;
     }
 
-    synchronized void markSent(long pos, long fingerprint, boolean exact) {
+    public synchronized void markSent(long pos, long fingerprint, boolean exact) {
         sent.put(pos, fingerprint);
         if (exact) exactSent.add(pos);
         else exactSent.remove(pos);
@@ -124,7 +126,7 @@ final class ChunkView {
         return true;
     }
 
-    synchronized void calibrate(long pos, boolean present) {
+    public synchronized void calibrate(long pos, boolean present) {
         // Loading or unloading alone must not invalidate an exact retained chunk unless air/non-air state mismatched.
         long fp = sent.get(pos);
         if (fp != Long.MIN_VALUE && fp != ChunkFrame.NATIVE && (fp == ChunkFrame.AIR) == present) {
@@ -137,7 +139,7 @@ final class ChunkView {
     }
 
     // Earliest-wins scheduling for immediate invalidations and retries.
-    synchronized void schedule(long pos, long when) {
+    public synchronized void schedule(long pos, long when) {
         exactSent.remove(pos);
         if (!inRadius(pos)) return;
         if (due.isEmpty() || when - nextDue < 0) nextDue = when;

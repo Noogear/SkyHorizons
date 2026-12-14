@@ -1,4 +1,14 @@
-package dev.skyhorizons;
+package dev.skyhorizons.farplayer;
+
+import dev.skyhorizons.Settings;
+
+import dev.skyhorizons.chunk.*;
+import dev.skyhorizons.stream.*;
+import dev.skyhorizons.farplayer.*;
+import dev.skyhorizons.nms.*;
+import dev.skyhorizons.integration.*;
+import dev.skyhorizons.command.*;
+import dev.skyhorizons.listener.*;
 
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;

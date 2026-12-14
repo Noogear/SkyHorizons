@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.nms;
 
 import io.netty.channel.Channel;
 import io.papermc.paper.connection.PaperCommonConnection;
@@ -14,8 +14,8 @@ import java.lang.invoke.VarHandle;
 import java.util.BitSet;
 import java.util.List;
 
-final class PacketAccess {
-    static final boolean MODERN = ClientboundLevelChunkWithLightPacket.class.isRecord();
+public final class PacketAccess {
+    public static final boolean MODERN = ClientboundLevelChunkWithLightPacket.class.isRecord();
     private static final boolean MODERN_LIGHT = ClientboundLightUpdatePacketData.class.isRecord();
     private static final VarHandle LISTENER = listener();
     private static final VarHandle SECTION_POS = sectionPosHandle();
@@ -35,11 +35,11 @@ final class PacketAccess {
         throw new IllegalStateException("Cannot resolve ClientboundLevelChunkWithLightPacket." + modernName);
     }
 
-    static long key(ClientboundLevelChunkWithLightPacket packet) {
+    public static long key(ClientboundLevelChunkWithLightPacket packet) {
         try {
             int x = (int) CHUNK_X.invokeExact(packet);
             int z = (int) CHUNK_Z.invokeExact(packet);
-            return HorizonPacer.key(x, z);
+            return (x & 0xffffffffL) | ((long) z << 32);
         } catch (RuntimeException | Error e) {
             throw e;
         } catch (Throwable t) {
@@ -77,15 +77,15 @@ final class PacketAccess {
         }
     }
 
-    static SectionPos sectionPos(ClientboundSectionBlocksUpdatePacket packet) {
+    public static SectionPos sectionPos(ClientboundSectionBlocksUpdatePacket packet) {
         return SECTION_POS == null ? null : (SectionPos) SECTION_POS.get(packet);
     }
 
-    static short[] sectionPositions(ClientboundSectionBlocksUpdatePacket packet) {
+    public static short[] sectionPositions(ClientboundSectionBlocksUpdatePacket packet) {
         return SECTION_POSITIONS == null ? null : (short[]) SECTION_POSITIONS.get(packet);
     }
 
-    static Channel channel(PaperCommonConnection<?> connection) throws ReflectiveOperationException {
+    public static Channel channel(PaperCommonConnection<?> connection) throws ReflectiveOperationException {
         if (LISTENER == null) throw new NoSuchFieldException("PaperCommonConnection.packetListener");
         return ((ServerCommonPacketListenerImpl) LISTENER.get(connection)).connection.channel;
     }
@@ -112,7 +112,7 @@ final class PacketAccess {
         }
     }
 
-    static ClientboundLoginPacket radius(ClientboundLoginPacket login, int radius) throws ReflectiveOperationException {
+    public static ClientboundLoginPacket radius(ClientboundLoginPacket login, int radius) throws ReflectiveOperationException {
         if (LOGIN == null) throw new NoSuchMethodException("Login packet constructor");
         try {
             return (ClientboundLoginPacket) LOGIN.invokeExact(login, radius);
@@ -121,7 +121,7 @@ final class PacketAccess {
         }
     }
 
-    static void light(RegistryFriendlyByteBuf out, BitSet sky, BitSet block, BitSet darkSky, BitSet darkBlock,
+    public static void light(RegistryFriendlyByteBuf out, BitSet sky, BitSet block, BitSet darkSky, BitSet darkBlock,
                       List<byte[]> skyLayers, List<byte[]> blockLayers) {
         if (MODERN_LIGHT) {
             ClientboundLightUpdatePacketData.STREAM_CODEC.encode(out,
@@ -138,7 +138,7 @@ final class PacketAccess {
         }
     }
 
-    static ClientboundLevelChunkWithLightPacket move(ClientboundLevelChunkWithLightPacket template, int x, int z) {
+    public static ClientboundLevelChunkWithLightPacket move(ClientboundLevelChunkWithLightPacket template, int x, int z) {
         return new ClientboundLevelChunkWithLightPacket(x, z, template.chunkData(), template.lightData());
     }
 }

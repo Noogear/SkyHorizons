@@ -1,4 +1,12 @@
-package dev.skyhorizons;
+package dev.skyhorizons.stream;
+
+import dev.skyhorizons.Settings;
+import dev.skyhorizons.SkyHorizons;
+import dev.skyhorizons.chunk.ChunkSource;
+import dev.skyhorizons.command.StatsFormatter;
+import dev.skyhorizons.farplayer.FarPlayerIndex;
+import dev.skyhorizons.farplayer.FarPlayerTracker;
+import dev.skyhorizons.nms.PacketAccess;
 
 import io.netty.channel.*;
 import io.netty.channel.socket.SocketChannel;
@@ -13,13 +21,13 @@ import net.minecraft.world.level.Level;
 import java.util.ArrayList;
 import java.util.UUID;
 
-final class NativeBridge extends ChannelDuplexHandler {
-    static final String NAME = "skyhorizons";
+public final class NativeBridge extends ChannelDuplexHandler {
+    public static final String NAME = "skyhorizons";
     private static final String FLUSH_NAME = "skyhorizons_flush";
 
     private final SkyHorizons plugin;
     private final HorizonPacer pacer;
-    final FarPlayerTracker farPlayers = new FarPlayerTracker();
+    public final FarPlayerTracker farPlayers = new FarPlayerTracker();
     private volatile int nativeRadius, advertised, target, client = 96;
     private ResourceKey<Level> networkDimension;
     private ChannelHandlerContext context;
@@ -28,7 +36,7 @@ final class NativeBridge extends ChannelDuplexHandler {
     private boolean inNativeBatch;
     private int suppressedInBatch;
 
-    NativeBridge(SkyHorizons plugin) {
+    public NativeBridge(SkyHorizons plugin) {
         this.plugin = plugin;
         pacer = new HorizonPacer(plugin);
     }
@@ -49,7 +57,7 @@ final class NativeBridge extends ChannelDuplexHandler {
         farPlayers.reset(ctx, true, true);
     }
 
-    void joined() {
+    public void joined() {
         pacer.direct = DirectPath.bind(context);
         if (context != null && context.channel() instanceof SocketChannel && flushConsolidation == null) {
             var pipeline = context.pipeline();
@@ -67,11 +75,11 @@ final class NativeBridge extends ChannelDuplexHandler {
         }
     }
 
-    void updateRate(long rate) {
+    public void updateRate(long rate) {
         pacer.updateRate(rate);
     }
 
-    boolean canSkipTick(ChunkSource source, int x, int z, int horizon, int vanilla, long now) {
+    public boolean canSkipTick(ChunkSource source, int x, int z, int horizon, int vanilla, long now) {
         return pacer.canSkipTick(source, center == null ? x : center.getX(), center == null ? z : center.getZ(),
             source == null ? 0 : horizon, nativeRadius > 0 ? nativeRadius : vanilla, now);
     }
@@ -230,7 +238,7 @@ final class NativeBridge extends ChannelDuplexHandler {
         return msg;
     }
 
-    void tick(ChunkSource source, int x, int z, int horizon, int vanilla, int direction) {
+    public void tick(ChunkSource source, int x, int z, int horizon, int vanilla, int direction) {
         if (context.isRemoved()) return;
         if (nativeRadius <= 0) nativeRadius = vanilla;
         target = source == null ? 0 : horizon;
@@ -243,24 +251,24 @@ final class NativeBridge extends ChannelDuplexHandler {
         pacer.tick(context, source, center == null ? x : center.getX(), center == null ? z : center.getZ(), target, nativeRadius, direction);
     }
 
-    void tickFarPlayers(FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
+    public void tickFarPlayers(FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
                         double vx, double vz, int horizonChunks, long tick, Settings.FarPlayers config) {
         if (context == null || context.isRemoved()) return;
         int horizonBlocks = horizonChunks <= 0 ? 0 : horizonChunks << 4;
         farPlayers.sync(context, index, viewerUuid, worldUid, vx, vz, horizonBlocks, tick, config);
     }
 
-    void teleport() {
+    public void teleport() {
         pacer.reset(context, false);
         context.flush();
     }
 
-    void resetFarPlayers() {
+    public void resetFarPlayers() {
         if (context == null || context.isRemoved()) return;
         farPlayers.reset(context, false, false);
     }
 
-    StatsFormatter.PlayerSnapshot snapshot(String name) {
+    public StatsFormatter.PlayerSnapshot snapshot(String name) {
         var ctx = context;
         boolean writable = ctx != null && !ctx.isRemoved() && ctx.channel().isWritable();
         return new StatsFormatter.PlayerSnapshot(
@@ -282,7 +290,7 @@ final class NativeBridge extends ChannelDuplexHandler {
         );
     }
 
-    void detach() {
+    public void detach() {
         if (context.isRemoved()) return;
         removeFlushConsolidation(context.pipeline());
         farPlayers.reset(context, false, true);

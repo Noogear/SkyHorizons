@@ -1,5 +1,7 @@
 package dev.skyhorizons;
 
+import dev.skyhorizons.chunk.DirtyPolicy;
+
 import io.papermc.paper.configuration.GlobalConfiguration;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.spigotmc.SpigotConfig;
@@ -10,7 +12,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.zip.Deflater;
 
-record Settings(int distance, int workers, Set<String> disabled, boolean stripLogic, boolean stripFar,
+public record Settings(int distance, int workers, Set<String> disabled, boolean stripLogic, boolean stripFar,
                 int chunkCompressionLevel, int airCompressionLevel,
                 long maxBytes, long ttl, DirtyPolicy.Config refresh,
                 int deltaIntervalTicks, int deltaMaxBlocks,
@@ -20,7 +22,7 @@ record Settings(int distance, int workers, Set<String> disabled, boolean stripLo
                 boolean bedrockSkip) {
     static final int PAPER_COMPRESSION = Integer.MIN_VALUE;
 
-    record FarPlayers(boolean enabled, int maxPerViewer, int maxDistance, int equipmentDistance) {
+    public record FarPlayers(boolean enabled, int maxPerViewer, int maxDistance, int equipmentDistance) {
         static final FarPlayers DEFAULT = new FarPlayers(true, 16, 512, 200);
     }
 
@@ -33,15 +35,15 @@ record Settings(int distance, int workers, Set<String> disabled, boolean stripLo
         return DISTANCES.getOrDefault(permission, 0);
     }
 
-    int resolveChunkCompressionLevel() {
+    public int resolveChunkCompressionLevel() {
         return chunkCompressionLevel == PAPER_COMPRESSION ? readPaperCompressionLevel() : chunkCompressionLevel;
     }
 
-    long effectivePlayerRate(boolean raw) {
+    public long effectivePlayerRate(boolean raw) {
         return raw ? rawPlayerRate : playerRate;
     }
 
-    long effectiveGlobalRate(boolean raw) {
+    public long effectiveGlobalRate(boolean raw) {
         return raw ? rawGlobalRate : globalRate;
     }
 
@@ -81,7 +83,7 @@ record Settings(int distance, int workers, Set<String> disabled, boolean stripLo
         return "";
     }
 
-    static Settings read(FileConfiguration c) {
+    public static Settings read(FileConfiguration c) {
         long playerRate = (long) number(c, "pacing.player-mib-per-second", 1, 8192) << 20;
         long globalRate = (long) number(c, "pacing.global-mib-per-second", 1, 8192) << 20;
         long rawPlayerRate = rawRate(c, "pacing.raw-player-mib-per-second", Math.max(playerRate * 8L, 32L << 20));

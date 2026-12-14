@@ -1,0 +1,467 @@
+package dev.skyhorizons.chunk;
+
+import dev.skyhorizons.*;
+
+import dev.skyhorizons.chunk.*;
+import dev.skyhorizons.stream.*;
+import dev.skyhorizons.farplayer.*;
+import dev.skyhorizons.nms.*;
+import dev.skyhorizons.integration.*;
+import dev.skyhorizons.command.*;
+import dev.skyhorizons.listener.*;
+
+import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
+import net.minecraft.world.level.chunk.DataLayer;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.embedded.EmbeddedChannel;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.file.*;
+import java.util.*;
+import java.util.zip.InflaterInputStream;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static dev.skyhorizons.chunk.RegionPresenceIndex.State.*;
+
+class ChunkPipelineTest {
+    @Test void masksAreIndependentAtSignAndWordBoundaries() {
+        var mask = new RegionPresenceIndex.Mask();
+        for (int i = 0; i < 1024; i++) mask.set((i & 31) - 32, (i >> 5) - 32, i % 3 == 1);
+        for (int i = 0; i < 1024; i++) assertEquals(i % 3 == 1 ? PRESENT : EMPTY, mask.get(i, i >> 5));
+        mask.set(-1, -1, true);
+        assertEquals(PRESENT, mask.get(31, 31));
+        mask.set(-1, -1, false);
+        assertEquals(EMPTY, mask.get(31, 31));
+    }
+
+    @Test void anvilRejectsBrokenAndMixedFiles(@TempDir Path dir) throws IOException {
+        assertNull(RegionPresenceIndex.read(dir, 0, 0));
+        Path file = dir.resolve("r.-1.0.mca");
+        Files.write(file, new byte[10]);
+        assertNull(RegionPresenceIndex.read(dir, -1, 0));
+        var bytes = ByteBuffer.allocate(8200);
+        bytes.putInt(31 * 4, (2 << 8) + 1);
+        Files.write(file, bytes.array());
+        var mask = RegionPresenceIndex.read(dir, -1, 0);
+        assertEquals(PRESENT, mask.get(-1, 0));
+        assertEquals(EMPTY, mask.get(-2, 0));
+        assertEquals(EMPTY, RegionPresenceIndex.read(dir, 1, 0).get(33, 0));
+        Files.createFile(dir.resolve("r.1.0.linear"));
+        assertNull(RegionPresenceIndex.read(dir, 1, 0));
+        bytes.putInt(0, 500 << 8 | 1);
+        Files.write(file, bytes.array());
+        assertNull(RegionPresenceIndex.read(dir, -1, 0));
+    }
+
+    @Test void oldHeaderCannotUndoConstruction(@TempDir Path dir) throws IOException {
+        Files.write(dir.resolve("r.0.0.mca"), new byte[8192]);
+        List<Runnable> tasks = new ArrayList<>();
+        var index = new RegionPresenceIndex(dir, tasks::add);
+        long now = System.nanoTime();
+        assertEquals(UNKNOWN, index.get(1, 2, now));
+        assertEquals(UNKNOWN, index.get(2, 2, now));
+        assertEquals(1, tasks.size());
+        index.observe(1, 2, true, now);
+        tasks.getFirst().run();
+        assertEquals(PRESENT, index.get(1, 2, now));
+        assertEquals(EMPTY, index.get(2, 2, now));
+    }
+
+    @Test void observationNearExpirySurvivesRotation() {
+        var index = new RegionPresenceIndex(null, Runnable::run);
+        index.observe(0, 0, false, 0);
+        index.observe(1, 1, true, 29_999_999_999L);
+        index.observe(2, 2, false, 30_000_000_001L);
+        assertEquals(PRESENT, index.get(1, 1, 30_000_000_002L));
+        assertEquals(UNKNOWN, index.get(0, 0, 30_000_000_002L));
+        index.observe(1, 1, false, 30_000_000_003L);
+        assertEquals(EMPTY, index.get(1, 1, 30_000_000_004L));
+        assertEquals(UNKNOWN, index.get(1, 1, 62_000_000_000L));
+    }
+
+    @Test void repeatedEditsDoNotReprobeEachTick(@TempDir Path dir) throws IOException {
+        Files.write(dir.resolve("r.0.0.mca"), new byte[8192]);
+        List<Runnable> tasks = new ArrayList<>();
+        var index = new RegionPresenceIndex(dir, tasks::add);
+        assertEquals(UNKNOWN, index.get(0, 0, -10L));
+        tasks.removeFirst().run();
+        long now = System.nanoTime();
+        for (int i = 0; i < 20; i++) {
+            index.observe(0, 0, true, now + i);
+            assertEquals(PRESENT, index.get(0, 0, now + i));
+        }
+        assertTrue(tasks.isEmpty());
+    }
+
+    @Test void weightedEvictionAndAuthoritativeExpiry() {
+        var a = new FrameCache.Key(null, 1);
+        var b = new FrameCache.Key(null, 2);
+        var c = new FrameCache.Key(null, 3);
+        var frame = new ChunkFrame(null, 30, 0, new byte[20], 42, true);
+        var cache = new FrameCache(2L * frame.weight(), 60);
+        cache.put(a, frame, 0);
+        cache.put(b, frame, 0);
+        cache.expireAt(a, 20);
+        // Trailing-edge debounce can push deadline forward, but never past original TTL (60)
+        cache.expireAt(a, 32);
+        cache.put(c, frame, 3);
+        assertNull(cache.get(b, 12));
+        var hit = cache.get(a, 30);
+        assertSame(frame, hit.getNow(null));
+        assertSame(hit, cache.get(a, 31));
+        assertNull(cache.get(a, 32));
+        cache.expireAt(c, 200); // clamped to c's ttlExpires (63)
+        assertNotNull(cache.get(c, 62));
+        assertNull(cache.get(c, 63));
+    }
+
+    @Test void deadlinesSurviveNanoTimeWrap() {
+        long start = Long.MAX_VALUE - 5;
+        var index = new RegionPresenceIndex(null, Runnable::run);
+        index.observe(1, -2, true, start);
+        assertEquals(PRESENT, index.get(1, -2, start + 10));
+        assertEquals(UNKNOWN, index.get(1, -2, start + 30_000_000_000L));
+        var cache = new FrameCache(4096, 100);
+        var key = new FrameCache.Key(null, 1);
+        cache.put(key, new ChunkFrame(null, 4, -1, null, 42, true), start);
+        assertNotNull(cache.get(key, start));
+        cache.expireAt(key, start + 11);
+        assertNotNull(cache.get(key, start + 10));
+        assertNull(cache.get(key, start + 11));
+    }
+
+    @Test void frameIdentityDependsOnReadableContentOnly() {
+        var data = Unpooled.wrappedBuffer(new byte[]{5, 10, 20, 30}).readerIndex(1);
+        var copy = data.copy();
+        try {
+            long hash = ChunkFrame.fingerprint(data);
+            assertEquals(hash, ChunkFrame.fingerprint(copy));
+            assertNotEquals(ChunkFrame.AIR, hash);
+            assertNotEquals(ChunkFrame.NATIVE, hash);
+            assertEquals(1, data.readerIndex());
+            copy.setByte(1, 21);
+            assertNotEquals(hash, ChunkFrame.fingerprint(copy));
+        } finally {
+            data.release();
+            copy.release();
+        }
+    }
+
+    @Test void realLightDistinguishesMissingDarkAndPopulatedSections() {
+        var mask = new BitSet();
+        var dark = new BitSet();
+        var bytes = new byte[2048];
+        bytes[45] = 37;
+        var layers = new DataLayer[]{null, new DataLayer(), new DataLayer(bytes), null, new DataLayer(new byte[2048])};
+        var data = SkyChunkEncoder.lights(layers, mask, dark);
+        assertEquals(BitSet.valueOf(new long[]{4}), mask);
+        assertEquals(BitSet.valueOf(new long[]{18}), dark);
+        assertEquals(1, data.size());
+        assertArrayEquals(bytes, data.getFirst());
+    }
+
+    @Test void starlightStatesUseTheRuntimeConversion() {
+        var bytes = new byte[2048];
+        bytes[0] = 42;
+        var light = new SWMRNibbleArray(bytes);
+        var saved = light.getSaveState();
+        assertArrayEquals(bytes, SkyChunkEncoder.layer(new DataLayer(saved.data), saved.state).getData());
+        assertNull(SkyChunkEncoder.layer(null, saved.state));
+        light.setHidden();
+        light.updateVisible();
+        assertNull(SkyChunkEncoder.layer(new DataLayer(bytes), light.getSaveState().state));
+        assertNull(SkyChunkEncoder.layer(null, -1));
+        assertNull(SkyChunkEncoder.layer(null, Integer.MAX_VALUE));
+    }
+
+    public record TestLight(byte[] getBacking) {}
+    public record TestSection(TestLight getSkyLight, TestLight getBlockLight) {
+        public Object getBlockStatesTag() { return null; }
+        public Object getBiomeTag() { return null; }
+    }
+    public record TestSlime(TestSection[] getSections) {
+        public TestSlime getChunk(int x, int z) { return this; }
+        public Iterable<?> getTileEntities() { return null; }
+        public Object getHeightMaps() { return null; }
+    }
+
+    @Test void slimeAcceptsSparseSectionsAndMissingOptionalTags() throws ReflectiveOperationException {
+        var part = new TestSection(new TestLight(null), new TestLight(new byte[2048]));
+        var shortColumn = new TestSlime(new TestSection[]{null, part});
+        var longColumn = new TestSlime(new TestSection[]{null, part, part, part});
+        for (var source : List.of(shortColumn, longColumn)) {
+            var storage = new SlimeStorage(source, TestSlime.class, null, 1);
+            var tag = storage.read(1, 2, -4, 2 + (source == shortColumn ? 1 : 0));
+            assertFalse(tag.contains("Heightmaps"));
+            var sections = tag.getListOrEmpty("sections");
+            assertEquals(1, sections.size());
+            var section = sections.getCompoundOrEmpty(0);
+            assertEquals(-3, section.getIntOr("Y", 0));
+            assertFalse(section.contains("block_states"));
+            assertFalse(section.contains("biomes"));
+            assertFalse(section.contains("SkyLight"));
+            assertTrue(section.contains("BlockLight"));
+        }
+    }
+
+    @Test void strippingPreservesDecorations() {
+        assertTrue(SkyChunkEncoder.strip("hopper", true, false));
+        assertFalse(SkyChunkEncoder.strip("hopper", false, true));
+        assertTrue(SkyChunkEncoder.strip("mob_spawner", false, true));
+        assertFalse(SkyChunkEncoder.strip("sign", true, false));
+        for (String id : List.of("skull", "banner", "chest", "shulker_box"))
+            assertFalse(SkyChunkEncoder.strip(id, true, true));
+    }
+
+    @Test void compressedTemplateRoundTripsCoordinatesAndAllLightBytes() throws IOException {
+        for (int length : new int[] {110, 53500, 90000}) {
+            byte[] raw = new byte[length];
+            new Random(length).nextBytes(raw);
+            raw[0] = (byte) 0x99;
+            raw[1] = 1;
+            var data = Unpooled.wrappedBuffer(raw);
+            var template = new ChunkFrame.EmptyTemplate(data, 2);
+            for (int x : new int[] {0, 42, -1, Integer.MIN_VALUE, Integer.MAX_VALUE}) {
+                var buf = template.write(Unpooled.buffer(template.bytes()), x, ~x);
+                data.setInt(2, x).setInt(6, ~x);
+                assertEquals(length, varInt(buf));
+                byte[] wire = new byte[buf.readableBytes()];
+                buf.readBytes(wire);
+                try (var in = new InflaterInputStream(new ByteArrayInputStream(wire))) {
+                    assertArrayEquals(raw, in.readAllBytes());
+                }
+                buf.release();
+            }
+            data.release();
+        }
+    }
+
+    @Test void compressionRespectsThresholdAndPreservesSource() throws IOException {
+        byte[] raw = new byte[4096];
+        new Random(73).nextBytes(raw);
+        var data = Unpooled.wrappedBuffer(raw);
+        try {
+            var passthrough = ChunkFrame.encodeWire(data, -1);
+            assertArrayEquals(raw, passthrough);
+            assertEquals(0, data.readerIndex());
+            var small = ChunkFrame.encodeWire(data, raw.length + 1);
+            assertEquals(0, small[0]);
+            assertArrayEquals(raw, Arrays.copyOfRange(small, 1, small.length));
+            var compressed = ChunkFrame.encodeWire(data, raw.length);
+            assertEquals(0, data.readerIndex());
+            try (var in = new InflaterInputStream(new ByteArrayInputStream(compressed, 2, compressed.length - 2))) {
+                assertArrayEquals(raw, in.readAllBytes());
+            }
+        } finally {
+            data.release();
+        }
+    }
+
+    @Test void rawEmptyTemplatePatchesCoordinatesWithoutCompression() {
+        byte[] raw = new byte[128];
+        new Random(99).nextBytes(raw);
+        raw[0] = 0x27;
+        var data = Unpooled.wrappedBuffer(raw);
+        try {
+            var template = ChunkFrame.EmptyTemplate.raw(data, 1);
+            assertTrue(template.isRaw());
+            assertEquals(raw.length, template.bytes());
+            var out = template.write(Unpooled.buffer(template.bytes()), 123, -456);
+            try {
+                byte[] expected = raw.clone();
+                Unpooled.wrappedBuffer(expected).setInt(1, 123).setInt(5, -456);
+                byte[] actual = new byte[out.readableBytes()];
+                out.readBytes(actual);
+                assertArrayEquals(expected, actual);
+            } finally {
+                out.release();
+            }
+        } finally {
+            data.release();
+        }
+    }
+
+    private int varInt(ByteBuf buf) {
+        int n = 0, shift = 0, b;
+        do {
+            b = buf.readUnsignedByte();
+            n |= (b & 127) << shift;
+            shift += 7;
+        } while (b >= 128);
+        return n;
+    }
+
+    @Test void frameCacheTracksHitsMissesAndSize() {
+        var cache = new FrameCache(4096, 100);
+        var key = new FrameCache.Key(null, 99);
+        assertNull(cache.get(key, 0));
+        assertEquals(0, cache.hits());
+        assertEquals(1, cache.misses());
+        var frame = new ChunkFrame(null, 30, 0, new byte[20], 77, true);
+        cache.put(key, frame, 0);
+        assertEquals(1, cache.size());
+        assertEquals(frame.weight(), cache.usedBytes());
+        assertNotNull(cache.get(key, 10));
+        assertEquals(1, cache.hits());
+        assertEquals(1, cache.misses());
+    }
+
+    @Test void regionPresenceHeaderDiffReportsOfflineDeletionsAndCreations(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve("r.0.0.mca");
+        var bytes = ByteBuffer.allocate(8200);
+        bytes.putInt((2 * 32 + 1) * 4, (2 << 8) + 1); // chunk (1, 2) present
+        Files.write(file, bytes.array());
+        List<Runnable> tasks = new ArrayList<>();
+        Set<Long> changed = new HashSet<>();
+        var index = new RegionPresenceIndex(dir, tasks::add, changed::add);
+        long t0 = 100L;
+        assertEquals(UNKNOWN, index.get(1, 2, t0));
+        tasks.removeFirst().run();
+        assertTrue(changed.isEmpty());
+        assertEquals(PRESENT, index.get(1, 2, t0));
+        // Offline delete (1, 2) and create (5, 3)
+        bytes.putInt((2 * 32 + 1) * 4, 0);
+        bytes.putInt((3 * 32 + 5) * 4, (2 << 8) + 1);
+        Files.write(file, bytes.array());
+        long t1 = System.nanoTime() + 40_000_000_000L;
+        index.get(1, 2, t1);
+        tasks.removeFirst().run();
+        assertEquals(Set.of(HorizonPacer.key(1, 2), HorizonPacer.key(5, 3)), changed);
+        assertEquals(EMPTY, index.get(1, 2, t1));
+        assertEquals(PRESENT, index.get(5, 3, t1));
+    }
+
+    @Test
+    void volatileNbtNormalizationStripsSpawnerDelay() {
+        var tag = new net.minecraft.nbt.CompoundTag();
+        tag.putShort("Delay", (short) 42);
+        tag.putString("id", "minecraft:mob_spawner");
+        var normalized = SkyChunkEncoder.normalizeVolatileNbt(tag);
+        assertFalse(normalized.contains("Delay"));
+        assertEquals("minecraft:mob_spawner", normalized.getStringOr("id", ""));
+    }
+
+    @Test void dirtyPolicyTwoStateColdHotAndQuietReset() {
+        long s = 1_000_000_000L;
+        var policy = new DirtyPolicy(new DirtyPolicy.Config(8 * s, 15 * s, 90 * s));
+        long pos = HorizonPacer.key(3, -5);
+
+        // Cold state: fixed 8s interval, never pushes an existing deadline forward
+        assertEquals(8 * s, policy.onDirty(pos, 0));
+        assertEquals(8 * s, policy.onDirty(pos, 3 * s));
+        assertFalse(policy.isHot(pos, 3 * s));
+
+        // Rebuild in cold state keeps it cold
+        policy.onRebuildStart(pos, 8 * s);
+        assertFalse(policy.isHot(pos, 9 * s));
+        assertEquals(17 * s, policy.onDirty(pos, 9 * s));
+
+        // Trip switches immediately to hot; subsequent cycles use fixed 15s
+        assertEquals(17 * s, policy.trip(pos, 10 * s));
+        assertTrue(policy.isHot(pos, 10 * s));
+        policy.onRebuildStart(pos, 17 * s);
+        assertEquals(33 * s, policy.onDirty(pos, 18 * s));
+
+        // Quiet for 90s resets back to cold (8s)
+        policy.onRebuildStart(pos, 33 * s);
+        assertFalse(policy.isHot(pos, 123 * s));
+        assertEquals(131 * s, policy.onDirty(pos, 123 * s));
+
+        // Clear drops hot state
+        policy.trip(pos, 124 * s);
+        assertTrue(policy.isHot(pos, 124 * s));
+        policy.clear(pos);
+        assertFalse(policy.isHot(pos, 124 * s));
+
+        // Invalid ordering rejected
+        assertThrows(IllegalArgumentException.class, () -> new DirtyPolicy.Config(10, 5, 60));
+    }
+
+    @Test void blockDeltaBufferDeduplicatesAndTripsByCountAndStreak() {
+        var buf = new BlockDeltaBuffer(4, 2);
+        long pos = HorizonPacer.key(5, 6);
+
+        // Deduplicates repeated edits to same (sectionY, localPos)
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 1));
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 1));
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 2));
+        List<Long> tripped = new ArrayList<>();
+        var b1 = buf.drain(tripped);
+        assertTrue(tripped.isEmpty());
+        assertEquals(1, b1.size());
+        assertEquals(2, b1.getFirst().totalBlocks());
+
+        // Second consecutive active window still allowed (streak=2 <= max=2)
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 3));
+        assertEquals(1, buf.drain(tripped).size());
+        assertTrue(tripped.isEmpty());
+
+        // Third consecutive active window trips circuit breaker (streak=3 > max=2)
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 4));
+        assertTrue(buf.drain(tripped).isEmpty());
+        assertEquals(List.of(pos), tripped);
+        tripped.clear();
+
+        // Empty window breaks the streak -> next window starts fresh at streak=1
+        assertTrue(buf.drain(tripped).isEmpty());
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 5));
+        assertEquals(1, buf.drain(tripped).size());
+        assertTrue(tripped.isEmpty());
+
+        // Block-count burst (> maxBlocksPerChunk=4) trips immediately
+        long burstPos = HorizonPacer.key(9, 9);
+        assertEquals(BlockDeltaBuffer.Result.TRIPPED,
+            buf.recordSection(burstPos, 4, new short[]{1, 2, 3, 4, 5}));
+        assertEquals(0, buf.pendingChunks());
+    }
+
+    @Test void starlightDiskLightAcceptsLeafV11PaperV10AndRequiresByteTag() {
+        var tag = new net.minecraft.nbt.CompoundTag();
+        tag.putInt(ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil.STARLIGHT_VERSION_TAG, 10);
+        assertFalse(SkyChunkEncoder.hasValidDiskLight(tag, 11, true)); // missing isLightOn ByteTag
+
+        tag.putString("isLightOn", "true");
+        assertFalse(SkyChunkEncoder.hasValidDiskLight(tag, 11, true)); // wrong tag type
+
+        tag.putBoolean("isLightOn", false);
+        assertTrue(SkyChunkEncoder.hasValidDiskLight(tag, 11, true));   // Paper v10 full chunk on Leaf v11
+        assertFalse(SkyChunkEncoder.hasValidDiskLight(tag, 11, false)); // non-full chunk rejected
+        assertFalse(SkyChunkEncoder.hasValidDiskLight(tag, 12, true));  // mismatched version rejected
+
+        tag.putInt(ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil.STARLIGHT_VERSION_TAG, 11);
+        assertTrue(SkyChunkEncoder.hasValidDiskLight(tag, 11, false));  // matching version accepted
+        assertFalse(SkyChunkEncoder.hasValidDiskLight(tag, 10, true));  // newer v11 rejected on v10
+
+        tag.remove(ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil.STARLIGHT_VERSION_TAG);
+        assertFalse(SkyChunkEncoder.hasValidDiskLight(tag, 11, true));  // vanilla isLightOn=false rejected
+        tag.putBoolean("isLightOn", true);
+        assertTrue(SkyChunkEncoder.hasValidDiskLight(tag, 11, false));  // vanilla isLightOn=true accepted
+    }
+
+    @Test void biomeOnlyRetrogenDetectionMatchesMc264Format() {
+        var tag = new net.minecraft.nbt.CompoundTag();
+        var retrogen = new net.minecraft.nbt.CompoundTag();
+        var statuses = new net.minecraft.nbt.ListTag();
+        statuses.add(net.minecraft.nbt.StringTag.valueOf("minecraft:biomes"));
+        retrogen.put("statuses_to_rerun", statuses);
+        retrogen.putString("target_status", "minecraft:full");
+        tag.put("retrogen", retrogen);
+        tag.putString("status", "minecraft:noise_biomes");
+
+        assertTrue(SkyChunkEncoder.isBiomeOnlyRetrogen(tag));
+        retrogen.putBoolean("has_below_zero_retrogen", true);
+        assertFalse(SkyChunkEncoder.isBiomeOnlyRetrogen(tag));
+        retrogen.putBoolean("has_below_zero_retrogen", false);
+        retrogen.putString("target_status", "minecraft:light");
+        assertFalse(SkyChunkEncoder.isBiomeOnlyRetrogen(tag));
+        retrogen.putString("target_status", "minecraft:full");
+        statuses.add(net.minecraft.nbt.StringTag.valueOf("minecraft:light"));
+        assertFalse(SkyChunkEncoder.isBiomeOnlyRetrogen(tag));
+    }
+}

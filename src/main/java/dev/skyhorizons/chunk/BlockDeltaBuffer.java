@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.chunk;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongLinkedOpenHashMap;
@@ -10,7 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 // Per-window coalesced block-change buffer with count and consecutive-window circuit breakers.
-final class BlockDeltaBuffer {
+public final class BlockDeltaBuffer {
     static final int MAX_TRACKED_CHUNKS = 4096;
     static final int MAX_STREAK_CHUNKS = 8192;
 

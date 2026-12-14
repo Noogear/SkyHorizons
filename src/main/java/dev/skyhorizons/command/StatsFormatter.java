@@ -1,4 +1,6 @@
-package dev.skyhorizons;
+package dev.skyhorizons.command;
+
+import dev.skyhorizons.SkyHorizons;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -10,12 +12,12 @@ import java.util.List;
 import java.util.Locale;
 
 // Structured Adventure & plain-text diagnostics formatter for /sh stats.
-final class StatsFormatter {
+public final class StatsFormatter {
     static final int MAX_PLAYERS_SHOWN = 10;
 
-    record WorldSummary(List<String> active, List<String> disabled) {}
+    public record WorldSummary(List<String> active, List<String> disabled) {}
 
-    record GlobalSnapshot(
+    public record GlobalSnapshot(
         long uptimeSeconds,
         String transportMode,
         int distance,
@@ -45,7 +47,7 @@ final class StatsFormatter {
         int farPlayerReplicas
     ) {}
 
-    record PlayerSnapshot(
+    public record PlayerSnapshot(
         String name,
         String world,
         int horizon,
@@ -65,7 +67,7 @@ final class StatsFormatter {
 
     private StatsFormatter() {}
 
-    static List<Component> formatOverview(GlobalSnapshot s) {
+    public static List<Component> formatOverview(GlobalSnapshot s) {
         double hitRate = (s.cacheHits + s.cacheMisses) == 0 ? 0.0
             : (s.cacheHits * 100.0) / (s.cacheHits + s.cacheMisses);
         long totalDirectCheck = s.directSends + s.fallbackSends;
@@ -129,7 +131,7 @@ final class StatsFormatter {
         return lines;
     }
 
-    static List<Component> formatPlayers(List<PlayerSnapshot> players) {
+    public static List<Component> formatPlayers(List<PlayerSnapshot> players) {
         if (players.isEmpty()) {
             return List.of(Component.text("SkyHorizons: no active horizon players online.", NamedTextColor.GRAY));
         }
@@ -175,14 +177,14 @@ final class StatsFormatter {
                 p.writable ? NamedTextColor.GRAY : NamedTextColor.RED));
     }
 
-    static String formatBytes(long bytes) {
+    public static String formatBytes(long bytes) {
         if (bytes < 1024) return bytes + " B";
         if (bytes < 1_048_576) return String.format(Locale.ROOT, "%.1f KiB", bytes / 1024.0);
         if (bytes < 1_073_741_824L) return String.format(Locale.ROOT, "%.1f MiB", bytes / 1_048_576.0);
         return String.format(Locale.ROOT, "%.2f GiB", bytes / 1_073_741_824.0);
     }
 
-    static String formatUptime(long seconds) {
+    public static String formatUptime(long seconds) {
         if (seconds < 0) seconds = 0;
         long d = seconds / 86400;
         long h = (seconds % 86400) / 3600;

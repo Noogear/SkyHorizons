@@ -1,4 +1,9 @@
-package dev.skyhorizons;
+package dev.skyhorizons.stream;
+
+import dev.skyhorizons.SkyHorizons;
+import dev.skyhorizons.chunk.ChunkFrame;
+import dev.skyhorizons.chunk.ChunkSource;
+import dev.skyhorizons.nms.PacketAccess;
 
 import io.netty.channel.ChannelHandlerContext;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
@@ -6,13 +11,13 @@ import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.world.level.ChunkPos;
 
 // All view state belongs to one connection's EventLoop.
-final class HorizonPacer {
-    static final class Budget {
+public final class HorizonPacer {
+    public static final class Budget {
         private final long rate;
         private double tokens;
         private long last;
         private boolean initialized;
-        Budget(long rate) { this.rate = rate; }
+        public Budget(long rate) { this.rate = rate; }
 
         synchronized boolean spend(int bytes, long now) {
             if (!initialized) {
@@ -95,7 +100,7 @@ final class HorizonPacer {
         };
     }
 
-    static long key(int x, int z) { return (x & 0xffffffffL) | ((long) z << 32); }
+    public static long key(int x, int z) { return (x & 0xffffffffL) | ((long) z << 32); }
 
     static long spiral(int x, int z, int i) {
         if (i == 0) return key(x, z);
@@ -271,7 +276,12 @@ final class HorizonPacer {
             }
             if (target != null) {
                 var buf = ctx.alloc().ioBuffer(bytes, bytes);
-                target.write(air ? template.write(buf, (int) pos, (int) (pos >> 32)) : buf.writeBytes(frame.wire()));
+                try {
+                    target.write(air ? template.write(buf, (int) pos, (int) (pos >> 32)) : buf.writeBytes(frame.wire()));
+                } catch (Throwable t) {
+                    buf.release();
+                    throw t;
+                }
                 plugin.directSends.increment();
             } else {
                 var packet = frame.resolvePacket(source.encoder.registryAccess());

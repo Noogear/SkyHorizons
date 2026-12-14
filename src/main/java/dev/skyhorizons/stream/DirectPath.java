@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.stream;
 
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
@@ -13,7 +13,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 
-final class DirectPath {
+public final class DirectPath {
     private static final VarHandle PREVIOUS = previous();
     private final ChannelHandlerContext[] chain;
     private final ChannelHandlerContext downstream;

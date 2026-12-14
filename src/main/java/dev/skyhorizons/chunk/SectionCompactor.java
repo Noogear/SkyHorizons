@@ -1,7 +1,9 @@
-package dev.skyhorizons;
+package dev.skyhorizons.chunk;
 
 import net.minecraft.util.BitStorage;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.GlobalPalette;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -12,10 +14,11 @@ import net.minecraft.world.level.chunk.Strategy;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
+import java.util.List;
 
 // Losslessly compacts fragmented block-state palettes on copied/offline sections for smaller packets,
 // and optionally applies distant-chunk Anti-Xray hiding in the same zero-allocation pass.
-final class SectionCompactor {
+public final class SectionCompactor {
     private static final ThreadLocal<Buffers> BUFFERS = ThreadLocal.withInitial(Buffers::new);
     // PalettedContainer.strategy is private on Folia/Paper 26.1 and public on 26.3+.
     private static final VarHandle STRATEGY = resolveStrategyHandle();
@@ -51,17 +54,17 @@ final class SectionCompactor {
         }
     }
 
-    static boolean compact(LevelChunkSection section) {
+    public static boolean compact(LevelChunkSection section) {
         return compactInternal(section, 0, null) != 0;
     }
 
     // Returns true if Anti-Xray replaced at least one block state in this section (marking the chunk stripped).
-    static boolean compactAndObfuscate(LevelChunkSection section, int sectionY, HorizonAntiXray antiXray) {
+    public static boolean compactAndObfuscate(LevelChunkSection section, int sectionY, AntiXray antiXray) {
         return (compactInternal(section, sectionY, antiXray) & 2) != 0;
     }
 
     // Bit 0: palette compacted; Bit 1: at least one block obfuscated by Anti-Xray.
-    private static int compactInternal(LevelChunkSection section, int sectionY, HorizonAntiXray antiXray) {
+    private static int compactInternal(LevelChunkSection section, int sectionY, AntiXray antiXray) {
         if (section == null || section.hasOnlyAir()) return 0;
         PalettedContainer<BlockState> states = section.getStates();
         var data = states.data;
@@ -217,7 +220,7 @@ final class SectionCompactor {
     }
 
     private static boolean obfuscateGlobal(PalettedContainer<BlockState> states, BitStorage storage,
-                                           int sectionY, HorizonAntiXray antiXray) {
+                                           int sectionY, AntiXray antiXray) {
         int repId = Block.BLOCK_STATE_REGISTRY.getId(antiXray.replacement(sectionY));
         if (repId < 0) return false;
         int cutoff = antiXray.maxLocalY(sectionY) << 8;
@@ -232,5 +235,75 @@ final class SectionCompactor {
             }
         }
         return modified;
+    }
+
+    public static final class AntiXray {
+        private final boolean[] hidden;
+        private final int maxBlockHeight;
+        private final BlockState aboveZero;
+        private final BlockState belowZero;
+
+        public AntiXray(boolean[] hidden, int maxBlockHeight, BlockState aboveZero, BlockState belowZero) {
+            this.hidden = hidden;
+            this.maxBlockHeight = maxBlockHeight;
+            this.aboveZero = aboveZero;
+            this.belowZero = belowZero;
+        }
+
+        public static AntiXray fromLevel(ServerLevel level) {
+            var cfg = level.paperConfig().anticheat.antiXray;
+            if (!cfg.enabled || cfg.hiddenBlocks == null || cfg.hiddenBlocks.isEmpty()) return null;
+            if (cfg.maxBlockHeight <= level.getMinY()) return null;
+
+            int registrySize = Block.BLOCK_STATE_REGISTRY.size();
+            boolean[] hidden = new boolean[registrySize];
+            boolean any = false;
+            List<Block> blocks = cfg.hiddenBlocks;
+            for (int i = 0, len = blocks.size(); i < len; i++) {
+                Block block = blocks.get(i);
+                if (block == null) continue;
+                for (BlockState state : block.getStateDefinition().getPossibleStates()) {
+                    int id = Block.BLOCK_STATE_REGISTRY.getId(state);
+                    if (id >= 0 && id < registrySize) {
+                        hidden[id] = true;
+                        any = true;
+                    }
+                }
+            }
+            if (!any) return null;
+
+            BlockState above;
+            BlockState below;
+            switch (level.getWorld().getEnvironment()) {
+                case NETHER -> above = below = Blocks.NETHERRACK.defaultBlockState();
+                case THE_END -> above = below = Blocks.END_STONE.defaultBlockState();
+                default -> {
+                    above = Blocks.STONE.defaultBlockState();
+                    below = Blocks.DEEPSLATE.defaultBlockState();
+                }
+            }
+            return new AntiXray(hidden, cfg.maxBlockHeight, above, below);
+        }
+
+        public boolean affectsSection(int sectionY) {
+            return (sectionY << 4) < maxBlockHeight;
+        }
+
+        public int maxLocalY(int sectionY) {
+            int local = maxBlockHeight - (sectionY << 4);
+            return Math.min(16, Math.max(0, local));
+        }
+
+        public BlockState replacement(int sectionY) {
+            return sectionY < 0 ? belowZero : aboveZero;
+        }
+
+        public boolean isHiddenId(int stateId) {
+            return stateId >= 0 && stateId < hidden.length && hidden[stateId];
+        }
+
+        public boolean isHidden(BlockState state) {
+            return isHiddenId(Block.BLOCK_STATE_REGISTRY.getId(state));
+        }
     }
 }

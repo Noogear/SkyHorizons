@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.stream;
 
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -7,7 +7,7 @@ import java.util.concurrent.ThreadLocalRandom;
  * Uses synthetic ClientboundPingPacket / ServerboundPongPacket probes to measure
  * queuing delay and bound bytes queued ahead of gameplay packets.
  */
-final class LinkPacer {
+public final class LinkPacer {
     static final int MIN_WINDOW = 16 * 1024;
     static final int MAX_WINDOW = 256 * 1024;
     private static final long PROBE_INTERVAL = 100_000_000L;

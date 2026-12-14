@@ -1,4 +1,5 @@
-package dev.skyhorizons;
+package dev.skyhorizons.farplayer;
+
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.component.DataComponents;
@@ -25,7 +26,7 @@ import java.util.function.ToIntFunction;
 // O(P) region-thread-safe spatial index and shared packet cache for online far-player targets.
 // Uses per-world primitive Long2ObjectOpenHashMap<TargetState[]> under StampedLock: zero Long boxing,
 // zero secondary ConcurrentHashMap lookups, and zero-allocation top-K spatial queries.
-final class FarPlayerIndex {
+public final class FarPlayerIndex {
     static final int CELL_SHIFT = 7; // 128x128 blocks (8x8 chunks) per spatial bucket
 
     record Snapshot(
@@ -88,7 +89,7 @@ final class FarPlayerIndex {
             }
         }
 
-        void remove(long cellKey, TargetState state) {
+        public void remove(long cellKey, TargetState state) {
             long stamp = lock.writeLock();
             try {
                 TargetState[] arr = cells.get(cellKey);
@@ -126,19 +127,19 @@ final class FarPlayerIndex {
     private final ConcurrentHashMap<UUID, WorldGrid> worldGrids = new ConcurrentHashMap<>();
     private final ToIntFunction<ServerLevel> entityIdAllocator;
 
-    FarPlayerIndex() {
+    public FarPlayerIndex() {
         this.entityIdAllocator = FarPlayerPackets::nextEntityId;
     }
 
     // Package-private test constructor with custom entity ID allocator.
-    FarPlayerIndex(Function<World, Integer> entityIdAllocator) {
+    public FarPlayerIndex(Function<World, Integer> entityIdAllocator) {
         this.entityIdAllocator = level -> entityIdAllocator.apply(level != null ? level.getWorld() : null);
     }
 
     static long cellKey(double x, double z) {
         int cx = Mth.floor(x) >> CELL_SHIFT;
         int cz = Mth.floor(z) >> CELL_SHIFT;
-        return HorizonPacer.key(cx, cz);
+        return chunkKey(cx, cz);
     }
 
     static boolean isVanished(Player player) {
@@ -149,7 +150,7 @@ final class FarPlayerIndex {
         return false;
     }
 
-    void update(ServerPlayer handle) {
+    public void update(ServerPlayer handle) {
         UUID uuid = handle.getUUID();
         if (!handle.isAlive() || handle.isRemoved() || handle.isSpectator() || isVanished(handle.getBukkitEntity())) {
             remove(uuid);
@@ -263,7 +264,7 @@ final class FarPlayerIndex {
         return next;
     }
 
-    void remove(UUID uuid) {
+    public void remove(UUID uuid) {
         TargetState state = targets.remove(uuid);
         if (state == null) return;
         synchronized (state) {
@@ -275,7 +276,7 @@ final class FarPlayerIndex {
         }
     }
 
-    void clearWorld(UUID worldUid) {
+    public void clearWorld(UUID worldUid) {
         worldGrids.remove(worldUid);
         targets.values().removeIf(state -> {
             Snapshot snap = state.snapshot;
@@ -283,12 +284,12 @@ final class FarPlayerIndex {
         });
     }
 
-    void clear() {
+    public void clear() {
         targets.clear();
         worldGrids.clear();
     }
 
-    int size() {
+    public int size() {
         return targets.size();
     }
 
@@ -318,7 +319,7 @@ final class FarPlayerIndex {
             if (cells.isEmpty()) return 0;
             for (int cx = minCx; cx <= maxCx; cx++) {
                 for (int cz = minCz; cz <= maxCz; cz++) {
-                    TargetState[] bucket = cells.get(HorizonPacer.key(cx, cz));
+                    TargetState[] bucket = cells.get(chunkKey(cx, cz));
                     if (bucket == null) continue;
                     for (int i = 0, len = bucket.length; i < len; i++) {
                         TargetState state = bucket[i];
@@ -411,4 +412,6 @@ final class FarPlayerIndex {
         if (baseColor != null) h = (h ^ baseColor.ordinal()) * 0x100000001b3L;
         return h;
     }
+
+    private static long chunkKey(int x, int z) { return (x & 0xffffffffL) | ((long) z << 32); }
 }

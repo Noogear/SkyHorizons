@@ -1,5 +1,13 @@
 package dev.skyhorizons;
 
+import dev.skyhorizons.chunk.*;
+import dev.skyhorizons.stream.*;
+import dev.skyhorizons.farplayer.*;
+import dev.skyhorizons.nms.*;
+import dev.skyhorizons.integration.*;
+import dev.skyhorizons.command.*;
+import dev.skyhorizons.listener.*;
+
 import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
@@ -354,7 +362,7 @@ class ComparativeBenchmarkTest {
                 hidden[Block.BLOCK_STATE_REGISTRY.getId(s)] = true;
             }
         }
-        var antiXray = new HorizonAntiXray(hidden, 64,
+        var antiXray = new SectionCompactor.AntiXray(hidden, 64,
             Blocks.STONE.defaultBlockState(), Blocks.DEEPSLATE.defaultBlockState());
 
         // Case A: Underground section (y=-32..-17, sectionY=-2) -> ores replaced with DEEPSLATE, stripped=true

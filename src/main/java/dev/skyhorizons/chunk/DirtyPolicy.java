@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.chunk;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 
@@ -6,13 +6,13 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 // - COLD (default): coalesced delta forwarding keeps viewers current; cache rebuilds on a fixed cold interval.
 // - HOT (after circuit-breaker trip): delta forwarding stops; fixed full-chunk interval (hotRefreshNs) applies.
 // - Returns to COLD after quietResetNs without rebuilds.
-final class DirtyPolicy {
+public final class DirtyPolicy {
     static final int MAX_ENTRIES = 16_384;
-    static final long DEFAULT_COLD_REFRESH_NS = 8_000_000_000L;
+    public static final long DEFAULT_COLD_REFRESH_NS = 8_000_000_000L;
     static final int DELTA_MAX_WINDOWS = 4;
 
-    record Config(long coldRefreshNs, long hotRefreshNs, long quietResetNs) {
-        Config {
+    public record Config(long coldRefreshNs, long hotRefreshNs, long quietResetNs) {
+        public Config {
             if (coldRefreshNs < 0 || hotRefreshNs < coldRefreshNs || quietResetNs < 0) {
                 throw new IllegalArgumentException(
                     "Invalid refresh policy: require 0 <= coldRefresh <= hotRefresh and quietReset >= 0");
@@ -29,11 +29,11 @@ final class DirtyPolicy {
     private final Config config;
     private final Long2ObjectLinkedOpenHashMap<State> states = new Long2ObjectLinkedOpenHashMap<>(256, 0.75f);
 
-    DirtyPolicy(Config config) {
+    public DirtyPolicy(Config config) {
         this.config = config;
     }
 
-    long onDirty(long pos, long now) {
+    public long onDirty(long pos, long now) {
         State state = getOrCreate(pos);
         coolIfQuiet(state, now);
         if (state.deadline == Long.MIN_VALUE) {
@@ -43,7 +43,7 @@ final class DirtyPolicy {
     }
 
     // Circuit-breaker escalation: switches chunk to HOT and schedules a full-chunk rebuild.
-    long trip(long pos, long now) {
+    public long trip(long pos, long now) {
         State state = getOrCreate(pos);
         state.hot = true;
         if (state.deadline == Long.MIN_VALUE) {
@@ -52,7 +52,7 @@ final class DirtyPolicy {
         return state.deadline;
     }
 
-    void onRebuildStart(long pos, long now) {
+    public void onRebuildStart(long pos, long now) {
         State state = states.getAndMoveToLast(pos);
         if (state == null || state.deadline == Long.MIN_VALUE) return;
         state.deadline = Long.MIN_VALUE;

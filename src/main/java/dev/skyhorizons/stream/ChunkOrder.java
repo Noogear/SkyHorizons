@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.stream;
 
 import net.minecraft.server.level.ChunkTrackingView;
 
@@ -8,7 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 // Caches cylindrical, ring-first, movement-direction-biased chunk offset tables (stationary + 8 compass directions).
-final class ChunkOrder {
+public final class ChunkOrder {
     private static final int MAX_RADIUS = 96;
     private static final int MAX_CACHED = 32;
     private static final int[] DIR_X = {0, 1, 1, 0, -1, -1, -1, 0, 1};
@@ -46,7 +46,7 @@ final class ChunkOrder {
     }
 
     // Returns the first index in an offsets(radius, dir) array strictly outside the cylindrical inner radius.
-    static int startCursor(long[] offsets, int innerRadius) {
+    public static int startCursor(long[] offsets, int innerRadius) {
         if (innerRadius < 0 || offsets.length == 0) return 0;
         int lo = 0, hi = offsets.length;
         while (lo < hi) {
@@ -58,13 +58,13 @@ final class ChunkOrder {
         return lo;
     }
 
-    static int direction(double dx, double dz) {
+    public static int direction(double dx, double dz) {
         if (!Double.isFinite(dx) || !Double.isFinite(dz) || dx * dx + dz * dz < 1e-6) return 0;
         int sector = (int) Math.floor(Math.atan2(dz, dx) * 4.0 / Math.PI + 0.5);
         return Math.floorMod(sector, 8) + 1;
     }
 
-    static synchronized long[] offsets(int radius, int direction) {
+    public static synchronized long[] offsets(int radius, int direction) {
         if (radius < 0 || radius > MAX_RADIUS || direction < 0 || direction > 8)
             throw new IllegalArgumentException("Invalid radius or direction: " + radius + ", " + direction);
         int key = radius * 9 + direction;

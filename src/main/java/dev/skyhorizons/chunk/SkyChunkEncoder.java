@@ -1,4 +1,7 @@
-package dev.skyhorizons;
+package dev.skyhorizons.chunk;
+
+import dev.skyhorizons.Settings;
+import dev.skyhorizons.nms.PacketAccess;
 
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
 import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
@@ -37,7 +40,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.*;
 
-final class SkyChunkEncoder {
+public final class SkyChunkEncoder {
     private static final Set<String> LOGIC = Set.of("hopper", "barrel", "furnace", "blast_furnace", "smoker",
         "dispenser", "dropper", "crafter", "brewing_stand", "comparator", "jukebox", "chiseled_bookshelf",
         "sculk_sensor", "sculk_catalyst", "sculk_shrieker", "beehive", "bee_nest", "command_block", "jigsaw");
@@ -88,13 +91,13 @@ final class SkyChunkEncoder {
     }
 
     private record Entity(BlockPos pos, BlockEntityType<?> type, CompoundTag tag) {}
-    static final class Snapshot {
-        final LevelChunkSection[] sections;
-        final Map<Types, long[]> heights = new EnumMap<>(Types.class);
+    public static final class Snapshot {
+        public final LevelChunkSection[] sections;
+        public final Map<Types, long[]> heights = new EnumMap<>(Types.class);
         final List<Entity> entities = new ArrayList<>();
         final DataLayer[] sky, block;
         boolean stripped;
-        Snapshot(int n) {
+        public Snapshot(int n) {
             sections = new LevelChunkSection[n];
             sky = new DataLayer[n + 2];
             block = new DataLayer[n + 2];
@@ -105,7 +108,7 @@ final class SkyChunkEncoder {
     private final PalettedContainerFactory containerFactory;
     private final Codec<PalettedContainer<BlockState>> blockStatesCodec;
     private final Codec<PalettedContainer<Holder<Biome>>> biomesCodec;
-    private final HorizonAntiXray antiXray;
+    private final SectionCompactor.AntiXray antiXray;
     private final Map<String, BlockEntityType<?>> byName = new HashMap<>();
     private final Set<BlockEntityType<?>> skipped = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<BlockEntityType<?>> skippedLossy = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -119,15 +122,15 @@ final class SkyChunkEncoder {
     private final boolean hasSky;
     private final LevelChunkSection air;
     private int packetId = -1;
-    final ChunkFrame empty;
-    EmptyTemplate airTemplate;
+    public final ChunkFrame empty;
+    public ChunkFrame.EmptyTemplate airTemplate;
 
     SkyChunkEncoder(ServerLevel level, Settings config) {
         this.level = level;
         this.containerFactory = level.palettedContainerFactory();
         this.blockStatesCodec = containerFactory.blockStatesContainerCodec();
         this.biomesCodec = containerFactory.biomeContainerRWCodec();
-        this.antiXray = HorizonAntiXray.fromLevel(level);
+        this.antiXray = SectionCompactor.AntiXray.fromLevel(level);
         for (var type : BuiltInRegistries.BLOCK_ENTITY_TYPE) {
             var id = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type);
             byName.put(id.toString(), type);
@@ -166,7 +169,7 @@ final class SkyChunkEncoder {
         empty = pack(0, 0, snapshot, true);
     }
 
-    boolean hasAntiXray() {
+    public boolean hasAntiXray() {
         return antiXray != null;
     }
 
@@ -182,7 +185,7 @@ final class SkyChunkEncoder {
         }
     }
 
-    static boolean allAir(LevelChunk chunk) {
+    public static boolean allAir(LevelChunk chunk) {
         for (var section : chunk.getSections()) if (!section.hasOnlyAir()) return false;
         return chunk.getBlockEntities().isEmpty();
     }
@@ -308,7 +311,7 @@ final class SkyChunkEncoder {
         return pack(x, z, snap, false);
     }
 
-    static boolean extractSectionsDirect(
+    public static boolean extractSectionsDirect(
         CompoundTag tag, Snapshot snap, boolean starlight, int min, int count, boolean hasSky,
         PalettedContainerFactory factory,
         Codec<PalettedContainer<BlockState>> blockStatesCodec,
@@ -350,7 +353,7 @@ final class SkyChunkEncoder {
         return nonEmpty;
     }
 
-    static void extractHeightmapsDirect(CompoundTag tag, Map<Types, long[]> out) {
+    public static void extractHeightmapsDirect(CompoundTag tag, Map<Types, long[]> out) {
         CompoundTag heightmaps = tag.getCompoundOrEmpty(SerializableChunkData.HEIGHTMAPS_TAG);
         if (heightmaps.isEmpty()) return;
         for (Types type : KEPT_HEIGHTMAPS) {
@@ -419,8 +422,8 @@ final class SkyChunkEncoder {
                 lights(snap.block, block, darkBlock));
             int bytes = buf.writerIndex();
             if (template) {
-                if (threshold < 0) airTemplate = EmptyTemplate.raw(buf, start);
-                else if (bytes >= threshold) airTemplate = new EmptyTemplate(buf, start, airCompressionLevel);
+                if (threshold < 0) airTemplate = ChunkFrame.EmptyTemplate.raw(buf, start);
+                else if (bytes >= threshold) airTemplate = new ChunkFrame.EmptyTemplate(buf, start, airCompressionLevel);
             }
             long fingerprint = template ? ChunkFrame.AIR : ChunkFrame.fingerprint(buf);
             byte[] wire = template ? null : ChunkFrame.encodeWire(buf, threshold, chunkCompressionLevel);
@@ -441,7 +444,7 @@ final class SkyChunkEncoder {
         }
     }
 
-    net.minecraft.core.RegistryAccess registryAccess() {
+    public net.minecraft.core.RegistryAccess registryAccess() {
         return level.registryAccess();
     }
 }

@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.chunk;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 
@@ -7,7 +7,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.LongAdder;
 
 // Intrusive O(1) global LRU backed by per-world primitive Long2ObjectOpenHashMap (zero Key/Long boxing).
-final class FrameCache {
+public final class FrameCache {
     record Key(ChunkSource source, long pos) {}
 
     private static final class Node {
@@ -38,7 +38,7 @@ final class FrameCache {
     private final long limit, ttl;
     private long used;
 
-    FrameCache(long limit, long ttl) {
+    public FrameCache(long limit, long ttl) {
         this.limit = limit;
         this.ttl = ttl;
     }
@@ -171,9 +171,9 @@ final class FrameCache {
         linkTail(node);
     }
 
-    synchronized long usedBytes() { return used; }
-    long limitBytes() { return limit; }
-    synchronized int size() { return count; }
-    long hits() { return hits.sum(); }
-    long misses() { return misses.sum(); }
+    public synchronized long usedBytes() { return used; }
+    public long limitBytes() { return limit; }
+    public synchronized int size() { return count; }
+    public long hits() { return hits.sum(); }
+    public long misses() { return misses.sum(); }
 }

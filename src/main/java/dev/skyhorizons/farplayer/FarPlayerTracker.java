@@ -1,4 +1,6 @@
-package dev.skyhorizons;
+package dev.skyhorizons.farplayer;
+
+import dev.skyhorizons.Settings;
 
 import io.netty.channel.ChannelHandlerContext;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
@@ -18,11 +20,11 @@ import java.util.function.Predicate;
 // Per-viewer Netty-thread tracker for far-player replicas.
 // Strict invariant: ClientboundRemoveEntitiesPacket is ONLY emitted for replica IDs that were
 // previously spawned to this viewer and never on dimension changes or configuration resets.
-final class FarPlayerTracker {
+public final class FarPlayerTracker {
     static final double MIN_FAR_DIST = 32.0; // Avoid 1-tick replica churn at spawn/teleport within native range
     static final double TIER1_MAX_DIST = 200.0;
     static final double TIER2_MAX_DIST = 350.0;
-    static final int TIER1_TICKS = 5;  // 4 Hz (<= 200 blocks)
+    public static final int TIER1_TICKS = 5;  // 4 Hz (<= 200 blocks)
     static final int TIER2_TICKS = 10; // 2 Hz (200..350 blocks)
     static final int TIER3_TICKS = 20; // 1 Hz (> 350 blocks)
     static final double POS_DEADBAND_SQ = 0.25 * 0.25; // 0.25 blocks
@@ -90,16 +92,16 @@ final class FarPlayerTracker {
         return knownProfiles.contains(id) && !nativePlayers.contains(id) && !hiddenTargets.contains(id);
     }
 
-    void setHidden(UUID targetUuid, boolean hidden) {
+    public void setHidden(UUID targetUuid, boolean hidden) {
         if (hidden) hiddenTargets.add(targetUuid);
         else hiddenTargets.remove(targetUuid);
     }
 
-    boolean isReplicaInteraction(Object inboundMsg) {
+    public boolean isReplicaInteraction(Object inboundMsg) {
         return !activeReplicaIds.isEmpty() && FarPlayerPackets.isReplicaInteraction(inboundMsg, activeReplicaIds);
     }
 
-    void onOutboundAddEntity(ChannelHandlerContext ctx, ClientboundAddEntityPacket packet) {
+    public void onOutboundAddEntity(ChannelHandlerContext ctx, ClientboundAddEntityPacket packet) {
         if (!FarPlayerPackets.isPlayer(packet)) return;
         UUID uuid = packet.getUUID();
         nativePlayers.add(uuid);
@@ -115,7 +117,7 @@ final class FarPlayerTracker {
         }
     }
 
-    void onOutboundRemoveEntities(ClientboundRemoveEntitiesPacket packet) {
+    public void onOutboundRemoveEntities(ClientboundRemoveEntitiesPacket packet) {
         if (nativeEntityIds.isEmpty()) return;
         var ids = FarPlayerPackets.removeEntityIds(packet);
         for (int i = 0, n = ids.size(); i < n; i++) {
@@ -124,14 +126,14 @@ final class FarPlayerTracker {
         }
     }
 
-    void onOutboundPlayerInfoUpdate(ClientboundPlayerInfoUpdatePacket packet) {
+    public void onOutboundPlayerInfoUpdate(ClientboundPlayerInfoUpdatePacket packet) {
         if (!packet.actions().contains(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER)) return;
         for (var entry : packet.entries()) {
             knownProfiles.add(entry.profileId());
         }
     }
 
-    void onOutboundPlayerInfoRemove(ChannelHandlerContext ctx, ClientboundPlayerInfoRemovePacket packet) {
+    public void onOutboundPlayerInfoRemove(ChannelHandlerContext ctx, ClientboundPlayerInfoRemovePacket packet) {
         IntArrayList toRemove = null;
         for (UUID uuid : packet.profileIds()) {
             knownProfiles.remove(uuid);
@@ -150,7 +152,7 @@ final class FarPlayerTracker {
         }
     }
 
-    void sync(ChannelHandlerContext ctx, FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
+    public void sync(ChannelHandlerContext ctx, FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
               double vx, double vz, int horizonBlocks, long tick, Settings.FarPlayers config) {
         if (ctx == null || ctx.isRemoved()) return;
         if (config == null || !config.enabled() || worldUid == null || horizonBlocks <= 0) {
@@ -351,7 +353,7 @@ final class FarPlayerTracker {
         return sentAny;
     }
 
-    void reset(ChannelHandlerContext ctx, boolean clientClearsEntities, boolean clearProfiles) {
+    public void reset(ChannelHandlerContext ctx, boolean clientClearsEntities, boolean clearProfiles) {
         nativePlayers.clear();
         nativeEntityIds.clear();
         if (clearProfiles) knownProfiles.clear();
@@ -372,7 +374,7 @@ final class FarPlayerTracker {
         activeCount = 0;
     }
 
-    int activeCount() {
+    public int activeCount() {
         return activeCount;
     }
 

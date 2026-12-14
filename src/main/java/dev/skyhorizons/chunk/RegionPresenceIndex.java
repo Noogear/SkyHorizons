@@ -1,4 +1,6 @@
-package dev.skyhorizons;
+package dev.skyhorizons.chunk;
+
+import dev.skyhorizons.stream.HorizonPacer;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -9,7 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.concurrent.Executor;
 import java.util.function.LongConsumer;
 
-final class RegionPresenceIndex {
+public final class RegionPresenceIndex {
     enum State { UNKNOWN, EMPTY, PRESENT }
     private static final long TTL = 30_000_000_000L;
     private static final int LIMIT = 4096;

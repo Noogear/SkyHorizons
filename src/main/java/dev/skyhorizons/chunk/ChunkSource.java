@@ -1,4 +1,8 @@
-package dev.skyhorizons;
+package dev.skyhorizons.chunk;
+
+import dev.skyhorizons.SkyHorizons;
+import dev.skyhorizons.stream.ChunkView;
+import dev.skyhorizons.stream.HorizonPacer;
 
 import ca.spottedleaf.concurrentutil.util.Priority;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
@@ -22,13 +26,13 @@ import java.util.concurrent.*;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
-final class ChunkSource {
-    static final long RETRY = 30_000_000_000L;
+public final class ChunkSource {
+    public static final long RETRY = 30_000_000_000L;
     static final long INVALIDATE_WINDOW_NS = 50_000_000L;
     static final long DIRTY_THROTTLE_NS = 250_000_000L;
     private final ObjectOpenHashSet<ChunkView> watchers = new ObjectOpenHashSet<>();
-    final ServerLevel level;
-    final SkyChunkEncoder encoder;
+    public final ServerLevel level;
+    public final SkyChunkEncoder encoder;
     private final SkyHorizons plugin;
     private final RegionPresenceIndex index;
     private final SlimeStorage slime;
@@ -50,9 +54,9 @@ final class ChunkSource {
     private final CompletableFuture<ChunkFrame> air;
     private long lastWarning;
     private boolean warned;
-    volatile boolean closed;
+    public volatile boolean closed;
 
-    ChunkSource(SkyHorizons plugin, CraftWorld world) throws ReflectiveOperationException {
+    public ChunkSource(SkyHorizons plugin, CraftWorld world) throws ReflectiveOperationException {
         this.plugin = plugin;
         level = world.getHandle();
         encoder = new SkyChunkEncoder(level, plugin.settings);
@@ -65,8 +69,8 @@ final class ChunkSource {
             pos -> invalidateFromDisk((int) pos, (int) (pos >> 32)));
     }
 
-    synchronized void watch(ChunkView view) { if (!closed) watchers.add(view); }
-    synchronized void unwatch(ChunkView view) { watchers.remove(view); }
+    public synchronized void watch(ChunkView view) { if (!closed) watchers.add(view); }
+    public synchronized void unwatch(ChunkView view) { watchers.remove(view); }
 
     private boolean hasHorizonWatcher(long pos) {
         for (var view : watchers) {
@@ -86,7 +90,7 @@ final class ChunkSource {
         scheduleWatchers(pos, deadline);
     }
 
-    synchronized void changed(int x, int z, boolean immediate, boolean present) {
+    public synchronized void changed(int x, int z, boolean immediate, boolean present) {
         if (closed) return;
         long pos = HorizonPacer.key(x, z);
         retry.remove(pos);
@@ -115,7 +119,7 @@ final class ChunkSource {
         }
     }
 
-    synchronized void blockChangedFromNetwork(int cx, int cz, int sectionY, short localPos) {
+    public synchronized void blockChangedFromNetwork(int cx, int cz, int sectionY, short localPos) {
         if (closed) return;
         long pos = HorizonPacer.key(cx, cz);
         long now = System.nanoTime();
@@ -129,7 +133,7 @@ final class ChunkSource {
         dirtyFromNetwork(cx, cz);
     }
 
-    synchronized void sectionChangedFromNetwork(int cx, int cz, int sectionY, short[] positions) {
+    public synchronized void sectionChangedFromNetwork(int cx, int cz, int sectionY, short[] positions) {
         if (closed) return;
         long pos = HorizonPacer.key(cx, cz);
         long now = System.nanoTime();
@@ -145,7 +149,7 @@ final class ChunkSource {
 
     private record Dispatch(BlockDeltaBuffer.Batch batch, List<ChunkView> targets) {}
 
-    void flushDeltas() {
+    public void flushDeltas() {
         if (closed || !deltaEnabled) return;
         List<Dispatch> dispatches;
         long now = System.nanoTime();
@@ -213,7 +217,7 @@ final class ChunkSource {
     }
 
     // Coalesces burst per-player chunk resend packets within 1 server tick (50ms).
-    synchronized boolean invalidateFromNetwork(int x, int z) {
+    public synchronized boolean invalidateFromNetwork(int x, int z) {
         if (closed) return false;
         long pos = HorizonPacer.key(x, z);
         long now = System.nanoTime();
@@ -229,7 +233,7 @@ final class ChunkSource {
     }
 
     // Coalesces burst per-player, per-section block update packets within 250ms.
-    synchronized boolean dirtyFromNetwork(int x, int z) {
+    public synchronized boolean dirtyFromNetwork(int x, int z) {
         if (closed) return false;
         long pos = HorizonPacer.key(x, z);
         long now = System.nanoTime();
@@ -249,7 +253,7 @@ final class ChunkSource {
     }
 
     // Immediate thread-safe invalidation for bulk/external edits (island paste/reset, chunk resends, explosions, API).
-    synchronized void invalidate(int x, int z) {
+    public synchronized void invalidate(int x, int z) {
         if (closed) return;
         long pos = HorizonPacer.key(x, z);
         retry.remove(pos);
@@ -279,7 +283,7 @@ final class ChunkSource {
         for (var view : watchers) view.schedule(pos, now);
     }
 
-    synchronized void invalidateAll() {
+    public synchronized void invalidateAll() {
         if (closed) return;
         retry.clear();
         dirtyPolicy.clearAll();
@@ -287,13 +291,13 @@ final class ChunkSource {
         inFlightDirtyDeadline.clear();
         recentInvalidate.clear();
         recentDirty.clear();
-        var pending = jobs.values().toArray(CompletableFuture[]::new);
+        var pending = jobs.values().toArray(CompletableFuture<?>[]::new);
         jobs.clear();
         for (var job : pending) job.complete(null);
         plugin.cache.clear(this);
     }
 
-    synchronized CompletableFuture<ChunkFrame> request(long pos, long now) {
+    public synchronized CompletableFuture<ChunkFrame> request(long pos, long now) {
         if (closed) return null;
         var job = jobs.get(pos);
         if (job != null) return job;
@@ -380,7 +384,7 @@ final class ChunkSource {
         return future;
     }
 
-    CompletableFuture<ChunkFrame> prepareLegacy(long pos) {
+    public CompletableFuture<ChunkFrame> prepareLegacy(long pos) {
         if (closed || !plugin.slots.tryAcquire()) return null;
         var task = new CompletableFuture<ChunkFrame>();
         task.whenComplete((frame, error) -> plugin.slots.release());
@@ -401,10 +405,10 @@ final class ChunkSource {
         }
     }
 
-    synchronized void close() {
+    public synchronized void close() {
         closed = true;
         watchers.clear();
-        var pending = jobs.values().toArray(CompletableFuture[]::new);
+        var pending = jobs.values().toArray(CompletableFuture<?>[]::new);
         jobs.clear();
         dirtyPolicy.clearAll();
         deltaBuffer.clearAll();

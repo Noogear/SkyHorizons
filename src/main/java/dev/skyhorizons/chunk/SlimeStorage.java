@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.chunk;
 
 import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
@@ -10,7 +10,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 
-final class SlimeStorage {
+public final class SlimeStorage {
     private static final String API = "com.infernalsuite.asp.api.";
     private final MethodHandle chunk, write, sections, heightMaps, entities;
     private final MethodHandle states, biomes, sky, block, backing;

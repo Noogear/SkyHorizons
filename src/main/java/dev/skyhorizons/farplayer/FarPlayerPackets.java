@@ -1,4 +1,4 @@
-package dev.skyhorizons;
+package dev.skyhorizons.farplayer;
 
 import com.mojang.datafixers.util.Pair;
 import io.netty.buffer.Unpooled;
@@ -36,7 +36,7 @@ import java.util.function.IntPredicate;
 // All version-specific NMS classes (EntityTypes vs EntityType, PositionPath vs PositionMoveRotation,
 // VecDelta vs short delta, ServerLevel.getNextEntityId vs Entity.nextEntityId) are resolved once via
 // static MethodHandles so a single JAR runs with zero hot-path reflection overhead.
-final class FarPlayerPackets {
+public final class FarPlayerPackets {
     static final EquipmentSlot[] EQUIPMENT_SLOTS = {
         EquipmentSlot.MAINHAND,
         EquipmentSlot.OFFHAND,
