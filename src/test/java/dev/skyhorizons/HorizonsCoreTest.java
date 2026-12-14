@@ -94,6 +94,19 @@ class HorizonsCoreTest {
         var rawFrame = new ChunkFrame(null, 40000, -1, 1, new byte[40000], 12345L, true);
         assertEquals(40000 + 256, rawFrame.weight());
 
+        // Strip lists fall back to defaults when strip.yml is absent, normalize IDs, and allow explicit empty overrides
+        assertEquals(Settings.Strip.DEFAULT_LOGIC, defaults.strip().logicBlocks());
+        assertEquals(Settings.Strip.DEFAULT_FAR, defaults.strip().farBlocks());
+        assertEquals(Settings.Strip.DEFAULT_NO_TAG, defaults.strip().noTagBlocks());
+        var stripYaml = new org.bukkit.configuration.file.YamlConfiguration();
+        stripYaml.set("non-rendered-blocks", List.of("minecraft:HOPPER", " barrel "));
+        stripYaml.set("far-be-blocks", List.of());
+        stripYaml.set("no-tag-blocks", List.of("minecraft:ender_chest"));
+        var stripCustom = Settings.read(cfg, stripYaml);
+        assertEquals(Set.of("hopper", "barrel"), stripCustom.strip().logicBlocks());
+        assertTrue(stripCustom.strip().farBlocks().isEmpty());
+        assertEquals(Set.of("ender_chest"), stripCustom.strip().noTagBlocks());
+
         // Out-of-range rejected
         cfg.set("compression.chunk-level", 12);
         assertThrows(IllegalArgumentException.class, () -> Settings.read(cfg));

@@ -7,12 +7,13 @@ import org.bukkit.configuration.file.FileConfiguration;
 import org.spigotmc.SpigotConfig;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.zip.Deflater;
 
-public record Settings(int distance, int workers, Set<String> disabled, boolean stripLogic, boolean stripFar,
+public record Settings(int distance, int workers, Set<String> disabled, Strip strip,
                 int chunkCompressionLevel, int airCompressionLevel,
                 long maxBytes, long ttl, DirtyPolicy.Config refresh,
                 int deltaIntervalTicks, int deltaMaxBlocks,
@@ -21,6 +22,26 @@ public record Settings(int distance, int workers, Set<String> disabled, boolean 
                 long playerRate, long globalRate, long rawPlayerRate, long rawGlobalRate,
                 boolean bedrockSkip) {
     static final int PAPER_COMPRESSION = Integer.MIN_VALUE;
+
+    public record Strip(boolean logic, boolean far,
+                        Set<String> logicBlocks, Set<String> farBlocks, Set<String> noTagBlocks) {
+        public static final Set<String> DEFAULT_LOGIC = Set.of(
+            "hopper", "barrel", "furnace", "blast_furnace", "smoker",
+            "dispenser", "dropper", "crafter", "brewing_stand", "comparator",
+            "jukebox", "chiseled_bookshelf", "sculk_sensor", "calibrated_sculk_sensor",
+            "sculk_catalyst", "sculk_shrieker", "beehive", "bee_nest",
+            "daylight_detector", "creaking_heart",
+            "command_block", "jigsaw", "structure_block", "test_block", "test_instance_block"
+        );
+        public static final Set<String> DEFAULT_FAR = Set.of(
+            "sign", "hanging_sign", "lectern", "mob_spawner", "spawner",
+            "trial_spawner", "vault", "shelf", "campfire"
+        );
+        public static final Set<String> DEFAULT_NO_TAG = Set.of(
+            "chest", "trapped_chest", "shulker_box", "ender_chest"
+        );
+        public static final Strip DEFAULT = new Strip(true, true, DEFAULT_LOGIC, DEFAULT_FAR, DEFAULT_NO_TAG);
+    }
 
     public record FarPlayers(boolean enabled, int maxPerViewer, int maxDistance, int equipmentDistance) {
         static final FarPlayers DEFAULT = new FarPlayers(true, 16, 512, 200);
@@ -84,6 +105,10 @@ public record Settings(int distance, int workers, Set<String> disabled, boolean 
     }
 
     public static Settings read(FileConfiguration c) {
+        return read(c, null);
+    }
+
+    public static Settings read(FileConfiguration c, FileConfiguration stripConfig) {
         long playerRate = (long) number(c, "pacing.player-mib-per-second", 1, 8192) << 20;
         long globalRate = (long) number(c, "pacing.global-mib-per-second", 1, 8192) << 20;
         long rawPlayerRate = rawRate(c, "pacing.raw-player-mib-per-second", Math.max(playerRate * 8L, 32L << 20));
@@ -93,6 +118,13 @@ public record Settings(int distance, int workers, Set<String> disabled, boolean 
         long quietResetNs = number(c, "refresh.quiet-reset-seconds", 0, 86400) * 1_000_000_000L;
         int deltaIntervalTicks = number(c, "refresh.delta-interval-ticks", 0, 200);
         int deltaMaxBlocks = number(c, "refresh.delta-max-blocks", 1, 4096);
+        var strip = new Strip(
+            c.getBoolean("strip.non-rendered-containers", Strip.DEFAULT.logic()),
+            c.getBoolean("strip.far-be-nbt", Strip.DEFAULT.far()),
+            blockEntityList(stripConfig, "non-rendered-blocks", Strip.DEFAULT_LOGIC),
+            blockEntityList(stripConfig, "far-be-blocks", Strip.DEFAULT_FAR),
+            blockEntityList(stripConfig, "no-tag-blocks", Strip.DEFAULT_NO_TAG)
+        );
         var farPlayers = new FarPlayers(
             c.getBoolean("far-players.enabled", FarPlayers.DEFAULT.enabled()),
             optionalNumber(c, "far-players.max-per-viewer", 1, 64, FarPlayers.DEFAULT.maxPerViewer()),
@@ -103,8 +135,7 @@ public record Settings(int distance, int workers, Set<String> disabled, boolean 
             number(c, "horizon-distance", 2, 96),
             number(c, "workers", 1, 16),
             Set.copyOf(c.getStringList("disabled-worlds")),
-            c.getBoolean("strip.non-rendered-containers"),
-            c.getBoolean("strip.far-be-nbt"),
+            strip,
             compressionLevel(c, "compression.chunk-level", true, PAPER_COMPRESSION),
             compressionLevel(c, "compression.air-level", false, Deflater.BEST_COMPRESSION),
             (long) number(c, "cache.max-mib", 1, 8192) << 20,
@@ -120,6 +151,18 @@ public record Settings(int distance, int workers, Set<String> disabled, boolean 
             rawPlayerRate,
             rawGlobalRate,
             c.getBoolean("bedrock-skip"));
+    }
+
+    private static Set<String> blockEntityList(FileConfiguration c, String key, Set<String> fallback) {
+        if (c == null || !c.contains(key)) return fallback;
+        Set<String> ids = new HashSet<>();
+        for (String raw : c.getStringList(key)) {
+            if (raw == null) continue;
+            String id = raw.trim().toLowerCase(Locale.ROOT);
+            if (id.startsWith("minecraft:")) id = id.substring("minecraft:".length());
+            if (!id.isEmpty()) ids.add(id);
+        }
+        return Set.copyOf(ids);
     }
 
     private static long rawRate(FileConfiguration c, String key, long autoBytes) {

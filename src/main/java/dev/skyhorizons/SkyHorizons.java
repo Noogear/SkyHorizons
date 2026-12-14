@@ -27,7 +27,11 @@ import org.bukkit.craftbukkit.CraftServer;
 import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
+
+import java.io.File;
 
 import java.util.Map;
 import java.util.UUID;
@@ -88,7 +92,7 @@ public final class SkyHorizons extends JavaPlugin {
         instance = this;
         startedAtNanos = System.nanoTime();
         saveDefaultConfig();
-        settings = Settings.read(getConfig());
+        settings = Settings.read(getConfig(), loadStripConfig());
         bedrock = BedrockDetector.create(settings.bedrockSkip(), getLogger());
         cache = new FrameCache(settings.maxBytes(), settings.ttl());
         global = new HorizonPacer.Budget(settings.effectiveGlobalRate(isRawMode()));
@@ -366,11 +370,17 @@ public final class SkyHorizons extends JavaPlugin {
         }
     }
 
+    private FileConfiguration loadStripConfig() {
+        File file = new File(getDataFolder(), "strip.yml");
+        if (!file.exists()) saveResource("strip.yml", false);
+        return YamlConfiguration.loadConfiguration(file);
+    }
+
     public void reloadFromCommand(CommandSender sender) {
         reloadConfig();
         Settings next;
         try {
-            next = Settings.read(getConfig());
+            next = Settings.read(getConfig(), loadStripConfig());
         } catch (IllegalArgumentException e) {
             sender.sendMessage("Reload failed: " + e.getMessage());
             return;

@@ -2,12 +2,13 @@ package dev.skyhorizons.chunk;
 
 import dev.skyhorizons.stream.HorizonPacer;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.*;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
 import java.util.concurrent.Executor;
 import java.util.function.LongConsumer;
 
@@ -68,7 +69,7 @@ public final class RegionPresenceIndex {
         }
     }
 
-    private final LinkedHashMap<Long, Entry> regions = new LinkedHashMap<>(64, .75f, true);
+    private final Long2ObjectLinkedOpenHashMap<Entry> regions = new Long2ObjectLinkedOpenHashMap<>(64, .75f);
     private final Path directory;
     private final Executor io;
     private final LongConsumer onChange;
@@ -85,9 +86,13 @@ public final class RegionPresenceIndex {
     }
 
     private Entry entry(int x, int z) {
-        var key = HorizonPacer.key(x >> 5, z >> 5);
-        Entry entry = regions.computeIfAbsent(key, ignored -> new Entry());
-        if (regions.size() > LIMIT) regions.pollFirstEntry();
+        long key = HorizonPacer.key(x >> 5, z >> 5);
+        Entry entry = regions.getAndMoveToLast(key);
+        if (entry == null) {
+            entry = new Entry();
+            regions.put(key, entry);
+            if (regions.size() > LIMIT) regions.removeFirst();
+        }
         return entry;
     }
 

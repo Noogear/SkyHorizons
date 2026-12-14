@@ -152,9 +152,13 @@ public final class ChunkSource {
     public void flushDeltas() {
         if (closed || !deltaEnabled) return;
         List<Dispatch> dispatches;
-        long now = System.nanoTime();
         synchronized (this) {
             if (closed) return;
+            if (deltaBuffer.pendingChunks() == 0) {
+                deltaBuffer.advanceWindow();
+                return;
+            }
+            long now = System.nanoTime();
             LongArrayList tripped = new LongArrayList(4);
             List<BlockDeltaBuffer.Batch> batches = deltaBuffer.drain(tripped);
             for (int i = 0, n = tripped.size(); i < n; i++) {

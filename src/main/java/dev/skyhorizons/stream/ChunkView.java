@@ -102,15 +102,14 @@ public final class ChunkView {
     // and suppresses redundant upgrades when the client already holds an exact, unmodified horizon chunk.
     synchronized int onNativeChunk(long pos) {
         boolean replaced = !nativeChunks.add(pos);
-        boolean suppress = !replaced && exactSent.contains(pos) && !due.containsKey(pos) && !refresh.contains(pos);
-        due.remove(pos);
+        boolean wasExact = exactSent.remove(pos);
+        boolean wasDue = due.remove(pos) != Long.MIN_VALUE;
+        boolean wasRefresh = refresh.remove(pos);
         presence.remove(pos);
-        refresh.remove(pos);
         sent.remove(pos);
-        exactSent.remove(pos);
         queue.remove(pos);
         if (replaced) return NATIVE_REPLACED;
-        return suppress ? NATIVE_SUPPRESSED : NATIVE_FORWARD;
+        return (wasExact && !wasDue && !wasRefresh) ? NATIVE_SUPPRESSED : NATIVE_FORWARD;
     }
 
     synchronized boolean nativeChunk(long pos) {

@@ -7,6 +7,7 @@ import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
 import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import com.mojang.serialization.Codec;
 import io.netty.buffer.Unpooled;
+import it.unimi.dsi.fastutil.objects.Reference2ByteOpenHashMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -41,15 +42,18 @@ import java.lang.invoke.MethodType;
 import java.util.*;
 
 public final class SkyChunkEncoder {
-    private static final Set<String> LOGIC = Set.of("hopper", "barrel", "furnace", "blast_furnace", "smoker",
-        "dispenser", "dropper", "crafter", "brewing_stand", "comparator", "jukebox", "chiseled_bookshelf",
-        "sculk_sensor", "sculk_catalyst", "sculk_shrieker", "beehive", "bee_nest", "command_block", "jigsaw");
-    private static final Set<String> FAR = Set.of("sign", "hanging_sign", "lectern", "mob_spawner", "spawner");
-    private static final Set<String> NO_TAG = Set.of("chest", "trapped_chest", "shulker_box");
     private static final String BLOCK_ENTITIES_TAG = "block_entities";
     private static final Types[] KEPT_HEIGHTMAPS = {Types.WORLD_SURFACE, Types.MOTION_BLOCKING};
     private static final byte[] FULL = new byte[2048];
     static { Arrays.fill(FULL, (byte) 0xff); }
+
+    // Pre-resolved block entity actions for O(1) single-lookup dispatch on hot paths.
+    private static final byte ACTION_KEEP = 0;
+    private static final byte ACTION_NO_TAG = 1;
+    private static final byte ACTION_SKIP_LOSSLESS = 2;
+    private static final byte ACTION_SKIP_LOSSY = 3;
+
+    private record BeRule(BlockEntityType<?> type, byte action) {}
 
     // Cross-version BlockEntity handles: MC 26.4 uses HolderGetter.Provider, MC 26.3 uses HolderLookup.Provider.
     private static final MethodHandle BLOCK_ENTITY_LOAD = resolveBlockEntityHandle("loadStatic",
@@ -109,10 +113,8 @@ public final class SkyChunkEncoder {
     private final Codec<PalettedContainer<BlockState>> blockStatesCodec;
     private final Codec<PalettedContainer<Holder<Biome>>> biomesCodec;
     private final SectionCompactor.AntiXray antiXray;
-    private final Map<String, BlockEntityType<?>> byName = new HashMap<>();
-    private final Set<BlockEntityType<?>> skipped = Collections.newSetFromMap(new IdentityHashMap<>());
-    private final Set<BlockEntityType<?>> skippedLossy = Collections.newSetFromMap(new IdentityHashMap<>());
-    private final Set<BlockEntityType<?>> noTag = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<String, BeRule> byName = new HashMap<>();
+    private final Reference2ByteOpenHashMap<BlockEntityType<?>> typeActions = new Reference2ByteOpenHashMap<>();
     private final int version = SharedConstants.getCurrentVersion().dataVersion().version();
     private final int lightVersion = SaveUtil.getLightVersion();
     private final net.minecraft.network.codec.StreamCodec<RegistryFriendlyByteBuf, BlockEntityType<?>> entityCodec =
@@ -131,17 +133,26 @@ public final class SkyChunkEncoder {
         this.blockStatesCodec = containerFactory.blockStatesContainerCodec();
         this.biomesCodec = containerFactory.biomeContainerRWCodec();
         this.antiXray = SectionCompactor.AntiXray.fromLevel(level);
+        this.typeActions.defaultReturnValue(ACTION_KEEP);
+        var stripCfg = config.strip();
         for (var type : BuiltInRegistries.BLOCK_ENTITY_TYPE) {
             var id = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type);
-            byName.put(id.toString(), type);
-            if (!id.getNamespace().equals("minecraft")) continue;
-            String name = id.getPath();
-            byName.put(name, type);
-            if (strip(name, config.stripLogic(), config.stripFar())) {
-                skipped.add(type);
-                if (config.stripFar() && FAR.contains(name)) skippedLossy.add(type);
+            byte action = ACTION_KEEP;
+            if (id.getNamespace().equals("minecraft")) {
+                String name = id.getPath();
+                if (strip(name, stripCfg)) {
+                    action = (stripCfg.far() && stripCfg.farBlocks().contains(name))
+                        ? ACTION_SKIP_LOSSY : ACTION_SKIP_LOSSLESS;
+                } else if (stripCfg.noTagBlocks().contains(name)) {
+                    action = ACTION_NO_TAG;
+                }
+                if (action != ACTION_KEEP) typeActions.put(type, action);
+                var rule = new BeRule(type, action);
+                byName.put(id.toString(), rule);
+                byName.put(name, rule);
+            } else {
+                byName.put(id.toString(), new BeRule(type, ACTION_KEEP));
             }
-            if (NO_TAG.contains(name)) noTag.add(type);
         }
         min = level.getMinSectionY();
         count = level.getSectionsCount();
@@ -215,7 +226,13 @@ public final class SkyChunkEncoder {
     }
 
     static boolean strip(String name, boolean logic, boolean far) {
-        return logic && LOGIC.contains(name) || far && FAR.contains(name);
+        return strip(name, new Settings.Strip(logic, far,
+            Settings.Strip.DEFAULT_LOGIC, Settings.Strip.DEFAULT_FAR, Settings.Strip.DEFAULT_NO_TAG));
+    }
+
+    static boolean strip(String name, Settings.Strip strip) {
+        return strip.logic() && strip.logicBlocks().contains(name)
+            || strip.far() && strip.farBlocks().contains(name);
     }
 
     // Remove per-tick volatile NBT counters (e.g. Spawner Delay) so unchanged chunks keep a stable fingerprint even when strip=off.
@@ -226,12 +243,13 @@ public final class SkyChunkEncoder {
 
     private void add(Snapshot snap, BlockEntity entity) {
         var type = entity.getType();
-        if (skipped.contains(type)) {
-            if (skippedLossy.contains(type)) snap.stripped = true;
+        byte action = typeActions.getByte(type);
+        if (action >= ACTION_SKIP_LOSSLESS) {
+            if (action == ACTION_SKIP_LOSSY) snap.stripped = true;
             return;
         }
         CompoundTag tag = null;
-        if (!noTag.contains(type)) {
+        if (action == ACTION_KEEP) {
             var raw = entity.sanitizeSentNbt(blockEntityUpdateTag(entity, level.registryAccess()));
             if (raw != null && !raw.isEmpty()) {
                 tag = normalizeVolatileNbt(raw.copy());
@@ -293,17 +311,21 @@ public final class SkyChunkEncoder {
             var opt = blockEntities.getCompound(idx);
             if (opt.isEmpty()) continue;
             CompoundTag be = opt.get();
-            var type = byName.get(be.getStringOr("id", ""));
-            if (type == null) continue;
-            if (skipped.contains(type)) { if (skippedLossy.contains(type)) snap.stripped = true; continue; }
+            var rule = byName.get(be.getStringOr("id", ""));
+            if (rule == null) continue;
+            if (rule.action >= ACTION_SKIP_LOSSLESS) {
+                if (rule.action == ACTION_SKIP_LOSSY) snap.stripped = true;
+                continue;
+            }
             var pos = new BlockPos(be.getIntOr("x", Integer.MIN_VALUE), be.getIntOr("y", Integer.MIN_VALUE),
                 be.getIntOr("z", Integer.MIN_VALUE));
             int i = (pos.getY() >> 4) - min;
             if (pos.getX() >> 4 != x || pos.getZ() >> 4 != z || i < 0 || i >= count || snap.sections[i] == null) continue;
             var state = snap.sections[i].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
-            if (!type.isValid(state)) continue;
-            if (noTag.contains(type)) { snap.entities.add(new Entity(pos, type, null)); }
-            else {
+            if (!rule.type.isValid(state)) continue;
+            if (rule.action == ACTION_NO_TAG) {
+                snap.entities.add(new Entity(pos, rule.type, null));
+            } else {
                 var entity = loadBlockEntity(pos, state, be, level.registryAccess());
                 if (entity != null) add(snap, entity);
             }

@@ -73,6 +73,10 @@ public final class BlockDeltaBuffer {
         return Result.QUEUED;
     }
 
+    void advanceWindow() {
+        windowSeq++;
+    }
+
     List<Batch> drain(LongArrayList trippedOut) {
         windowSeq++;
         if (pending.isEmpty()) return List.of();

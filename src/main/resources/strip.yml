@@ -1,0 +1,51 @@
+# SkyHorizons 方块实体剥离列表（由 config.yml 中的 strip 开关控制）
+# 修改后执行 /sh reload 即可热重载；支持省略或保留 minecraft: 前缀
+
+# 无损跳过列表：客户端无需 NBT 即可完整渲染方块本身，剥离后不会触发走近原生重发
+# （受 config.yml 中 strip.non-rendered-containers 控制）
+non-rendered-blocks:
+  - hopper
+  - barrel
+  - furnace
+  - blast_furnace
+  - smoker
+  - dispenser
+  - dropper
+  - crafter
+  - brewing_stand
+  - comparator
+  - jukebox
+  - chiseled_bookshelf
+  - sculk_sensor
+  - calibrated_sculk_sensor
+  - sculk_catalyst
+  - sculk_shrieker
+  - beehive
+  - bee_nest
+  - daylight_detector
+  - creaking_heart
+  - command_block
+  - jigsaw
+  - structure_block
+  - test_block
+  - test_instance_block
+
+# 远景剥离列表：远距离跳过完整 NBT，玩家走近进入原生视距后由服务端原生补发完整内容
+# （受 config.yml 中 strip.far-be-nbt 控制）
+far-be-blocks:
+  - sign
+  - hanging_sign
+  - lectern
+  - mob_spawner
+  - spawner
+  - trial_spawner
+  - vault
+  - shelf
+  - campfire
+
+# 空标签列表：保留方块实体占位以维持 3D 模型渲染，但剥离内部物品/容器 NBT（无损）
+no-tag-blocks:
+  - chest
+  - trapped_chest
+  - shulker_box
+  - ender_chest

@@ -4,8 +4,8 @@ disabled-worlds:                 # 禁用的世界
   - resource_world
 
 strip:
-  non-rendered-containers: true  # 剥离不可见容器/红石方块实体
-  far-be-nbt: true               # 剥离远景告示牌/讲台/刷怪笼 NBT
+  non-rendered-containers: true  # 剥离不可见容器/红石方块实体（详细列表见 strip.yml）
+  far-be-nbt: true               # 剥离远景动态/文字方块实体 NBT（详细列表见 strip.yml）
 
 compression:
   chunk-level: default           # default（复用 paper-global.yml）| -1~9

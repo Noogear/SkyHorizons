@@ -211,12 +211,24 @@ class ChunkPipelineTest {
     }
 
     @Test void strippingPreservesDecorations() {
-        assertTrue(SkyChunkEncoder.strip("hopper", true, false));
-        assertFalse(SkyChunkEncoder.strip("hopper", false, true));
-        assertTrue(SkyChunkEncoder.strip("mob_spawner", false, true));
-        assertFalse(SkyChunkEncoder.strip("sign", true, false));
-        for (String id : List.of("skull", "banner", "chest", "shulker_box"))
-            assertFalse(SkyChunkEncoder.strip(id, true, true));
+        for (String id : List.of("hopper", "calibrated_sculk_sensor", "daylight_detector",
+                "creaking_heart", "structure_block", "test_block", "test_instance_block")) {
+            assertTrue(SkyChunkEncoder.strip(id, true, false), id);
+            assertFalse(SkyChunkEncoder.strip(id, false, true), id);
+        }
+        for (String id : List.of("sign", "mob_spawner", "trial_spawner", "vault", "shelf", "campfire")) {
+            assertTrue(SkyChunkEncoder.strip(id, false, true), id);
+            assertFalse(SkyChunkEncoder.strip(id, true, false), id);
+        }
+        for (String id : List.of("skull", "banner", "chest", "ender_chest", "shulker_box", "beacon", "decorated_pot"))
+            assertFalse(SkyChunkEncoder.strip(id, true, true), id);
+        assertTrue(Settings.Strip.DEFAULT_NO_TAG.contains("ender_chest"));
+
+        var custom = new Settings.Strip(true, true, Set.of("beacon"), Set.of("skull"), Set.of("chest"));
+        assertTrue(SkyChunkEncoder.strip("beacon", custom));
+        assertTrue(SkyChunkEncoder.strip("skull", custom));
+        assertFalse(SkyChunkEncoder.strip("hopper", custom));
+        assertFalse(SkyChunkEncoder.strip("sign", custom));
     }
 
     @Test void compressedTemplateRoundTripsCoordinatesAndAllLightBytes() throws IOException {

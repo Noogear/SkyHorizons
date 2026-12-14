@@ -151,9 +151,31 @@ public final class HorizonListener implements Listener {
         }
     }
 
+    private void dirtyStates(World world, List<org.bukkit.block.BlockState> states) {
+        var source = plugin.worldSource(((CraftWorld) world).getHandle());
+        if (source == null || states.isEmpty()) return;
+        int size = states.size();
+        if (size == 1) {
+            var s = states.get(0);
+            source.changed(s.getX() >> 4, s.getZ() >> 4, false, true);
+            return;
+        }
+        long firstKey = HorizonPacer.key(states.get(0).getX() >> 4, states.get(0).getZ() >> 4);
+        source.changed((int) firstKey, (int) (firstKey >> 32), false, true);
+        LongOpenHashSet seen = null;
+        for (int i = 1; i < size; i++) {
+            var s = states.get(i);
+            int cx = s.getX() >> 4, cz = s.getZ() >> 4;
+            long key = HorizonPacer.key(cx, cz);
+            if (key == firstKey) continue;
+            if (seen == null) seen = new LongOpenHashSet(4);
+            if (seen.add(key)) source.changed(cx, cz, false, true);
+        }
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void place(BlockPlaceEvent event) {
-        if (event instanceof BlockMultiPlaceEvent multi) multi.getReplacedBlockStates().forEach(s -> dirty(s.getBlock()));
+        if (event instanceof BlockMultiPlaceEvent multi) dirtyStates(event.getBlock().getWorld(), multi.getReplacedBlockStates());
         else dirty(event.getBlock());
     }
 
@@ -170,7 +192,7 @@ public final class HorizonListener implements Listener {
     public void empty(PlayerBucketEmptyEvent event) { dirty(event.getBlock()); }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void grow(StructureGrowEvent event) { event.getBlocks().forEach(s -> dirty(s.getBlock())); }
+    public void grow(StructureGrowEvent event) { dirtyStates(event.getWorld(), event.getBlocks()); }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void blockExplode(BlockExplodeEvent event) { invalidateBlocks(event.getBlock().getWorld(), event.blockList()); }
