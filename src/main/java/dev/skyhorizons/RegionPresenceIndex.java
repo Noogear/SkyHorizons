@@ -1,0 +1,129 @@
+package dev.skyhorizons;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.*;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.concurrent.Executor;
+
+final class RegionPresenceIndex {
+    enum State { UNKNOWN, EMPTY, PRESENT }
+    private static final long TTL = 30_000_000_000L;
+    private static final int LIMIT = 4096;
+
+    static final class Mask {
+        private final long[] known = new long[16], present = new long[16];
+
+        void set(int x, int z, boolean exists) {
+            int slot = (z & 31) * 32 + (x & 31);
+            long bit = 1L << slot;
+            known[slot >> 6] |= bit;
+            if (exists) present[slot >> 6] |= bit;
+            else present[slot >> 6] &= ~bit;
+        }
+
+        State get(int x, int z) {
+            int slot = (z & 31) * 32 + (x & 31);
+            long bit = 1L << slot;
+            if ((known[slot >> 6] & bit) == 0) return State.UNKNOWN;
+            return (present[slot >> 6] & bit) == 0 ? State.EMPTY : State.PRESENT;
+        }
+    }
+
+    private static final Mask MISSING = new Mask();
+    static { Arrays.fill(MISSING.known, -1L); }
+
+    private static final class Entry {
+        Mask mask;
+        boolean pending;
+        long expires;
+        Mask observed;
+        long observedUntil;
+    }
+
+    private final LinkedHashMap<Long, Entry> regions = new LinkedHashMap<>(64, .75f, true);
+    private final Path directory;
+    private final Executor io;
+    private int pending;
+
+    RegionPresenceIndex(Path directory, Executor io) {
+        this.directory = directory;
+        this.io = io;
+    }
+
+    private Entry entry(int x, int z) {
+        var key = HorizonPacer.key(x >> 5, z >> 5);
+        Entry entry = regions.computeIfAbsent(key, ignored -> new Entry());
+        if (regions.size() > LIMIT) regions.pollFirstEntry();
+        return entry;
+    }
+
+    synchronized void observe(int x, int z, boolean exists, long now) {
+        var entry = entry(x, z);
+        if (entry.observed == null || now >= entry.observedUntil) {
+            entry.observed = new Mask();
+            entry.observedUntil = now + TTL;
+        }
+        entry.observed.set(x, z, exists);
+        if (exists && entry.mask != null && entry.mask.get(x, z) == State.EMPTY) entry.expires = now;
+    }
+
+    synchronized boolean probing(int x, int z) {
+        return entry(x, z).pending;
+    }
+
+    synchronized State get(int x, int z, long now) {
+        Entry entry = entry(x, z);
+        if (directory != null && !entry.pending && now >= entry.expires && pending < 32) {
+            pending++;
+            entry.pending = true;
+            io.execute(() -> {
+                Mask result;
+                try {
+                    result = read(directory, x >> 5, z >> 5);
+                } catch (IOException | RuntimeException e) {
+                    result = null; // An unreadable header must go through the server's storage layer.
+                }
+                synchronized (this) {
+                    entry.mask = result;
+                    entry.pending = false;
+                    pending--;
+                    entry.expires = System.nanoTime() + TTL;
+                }
+            });
+        }
+        if (entry.observed != null && now < entry.observedUntil) {
+            State state = entry.observed.get(x, z);
+            if (state != State.UNKNOWN) return state;
+        }
+        return entry.mask == null ? State.UNKNOWN : entry.mask.get(x, z);
+    }
+
+    static Mask read(Path dir, int rx, int rz) throws IOException {
+        String stem = "r." + rx + "." + rz;
+        if (!Files.isDirectory(dir) || !Files.notExists(dir.resolve(stem + ".linear"))) return null;
+        var path = dir.resolve(stem + ".mca");
+        try (var file = FileChannel.open(path, StandardOpenOption.READ)) {
+            long bytes = file.size();
+            if (bytes < 8192) return null;
+            var table = ByteBuffer.allocate(4096);
+            while (table.hasRemaining()) if (file.read(table) <= 0) return null;
+            table.flip();
+            var result = new Mask();
+            for (int i = 0; i < 1024; i++) {
+                int value = table.getInt();
+                int offset = value >>> 8, length = value & 255;
+                if (value != 0 && (offset < 2 || length == 0 || (offset + length - 1) * 4096L >= bytes)) return null;
+                result.set(i, i >> 5, value != 0);
+            }
+            return result;
+        } catch (NoSuchFileException e) {
+            // Only recognize an absent region in a confirmed Anvil directory.
+            try (var files = Files.newDirectoryStream(dir, "r.*.*.mca")) {
+                return files.iterator().hasNext() ? MISSING : null;
+            }
+        }
+    }
+}

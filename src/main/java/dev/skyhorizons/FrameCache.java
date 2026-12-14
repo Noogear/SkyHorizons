@@ -1,0 +1,59 @@
+package dev.skyhorizons;
+
+import java.util.LinkedHashMap;
+
+final class FrameCache {
+    record Key(ChunkSource source, long pos) {}
+    private static final class Entry {
+        final ChunkFrame frame;
+        long expires;
+        Entry(ChunkFrame frame, long expires) {
+            this.frame = frame;
+            this.expires = expires;
+        }
+    }
+
+    private final LinkedHashMap<Key, Entry> lru = new LinkedHashMap<>(128, .75f, true);
+    private final long limit, ttl, cooldown;
+    private long used;
+
+    FrameCache(long limit, long ttl, long cooldown) {
+        this.limit = limit;
+        this.ttl = ttl;
+        this.cooldown = cooldown;
+    }
+
+    synchronized ChunkFrame get(Key key, long now) {
+        Entry entry = lru.get(key);
+        if (entry == null) return null;
+        if (now < entry.expires) return entry.frame;
+        remove(key);
+        return null;
+    }
+
+    synchronized void dirty(Key key, long now) {
+        Entry entry = lru.get(key);
+        if (entry != null) entry.expires = Math.min(entry.expires, now + cooldown);
+    }
+
+    synchronized void remove(Key key) {
+        Entry old = lru.remove(key);
+        if (old != null) used -= old.frame.weight();
+    }
+
+    synchronized void put(Key key, ChunkFrame frame, long now) {
+        remove(key);
+        if (frame.weight() > limit) return;
+        used += frame.weight();
+        lru.put(key, new Entry(frame, now + ttl));
+        while (used > limit) used -= lru.pollFirstEntry().getValue().frame.weight();
+    }
+
+    synchronized void clear(ChunkSource source) {
+        lru.entrySet().removeIf(e -> {
+            if (e.getKey().source != source) return false;
+            used -= e.getValue().frame.weight();
+            return true;
+        });
+    }
+}
