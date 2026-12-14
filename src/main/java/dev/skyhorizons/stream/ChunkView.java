@@ -28,6 +28,8 @@ public final class ChunkView {
         due.defaultReturnValue(Long.MIN_VALUE);
     }
     private final Long2BooleanOpenHashMap presence = new Long2BooleanOpenHashMap();
+    private final LongPredicate outsideRadius = p -> !inRadius(p);
+    private final LongPredicate outsideOrInner = p -> !inRadius(p) || inInner(p);
     private long nextDue = Long.MAX_VALUE;
     volatile boolean woken;
     int x, z, radius = -1, inner;
@@ -57,10 +59,10 @@ public final class ChunkView {
         this.z = z;
         this.radius = radius;
         this.inner = inner;
-        due.keySet().removeIf((long p) -> !inRadius(p));
-        presence.keySet().removeIf((long p) -> !inRadius(p));
-        queue.keySet().removeIf((long p) -> !inRadius(p) || inInner(p));
-        refresh.removeIf((long p) -> !inRadius(p));
+        if (!due.isEmpty()) due.keySet().removeIf(outsideRadius);
+        if (!presence.isEmpty()) presence.keySet().removeIf(outsideRadius);
+        if (!queue.isEmpty()) queue.keySet().removeIf(outsideOrInner);
+        if (!refresh.isEmpty()) refresh.removeIf(outsideRadius);
         if (due.isEmpty()) nextDue = Long.MAX_VALUE;
         woken = true;
     }

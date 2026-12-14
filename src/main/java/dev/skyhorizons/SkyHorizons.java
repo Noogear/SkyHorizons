@@ -265,6 +265,8 @@ public final class SkyHorizons extends JavaPlugin {
             int ticks = Math.floorMod(uuid.hashCode(), 100);
             long farTick = Math.floorMod(uuid.hashCode(), FarPlayerTracker.TIER1_TICKS);
             ServerLevel lastLevel;
+            ChunkSource cachedSource;
+            NativeBridge cachedBridge;
             double lastX, lastZ;
             boolean hasLast;
 
@@ -288,7 +290,10 @@ public final class SkyHorizons extends JavaPlugin {
                 lastX = px;
                 lastZ = pz;
                 hasLast = true;
-                var source = worlds.get(level);
+                var source = cachedSource;
+                if (worldChanged || source == null || source.closed) {
+                    source = cachedSource = worlds.get(level);
+                }
                 int x = Mth.floor(px) >> 4, z = Mth.floor(pz) >> 4;
                 int target = Math.min(distance, Math.max(2, handle.requestedViewDistance()));
                 int vanilla = Math.max(2, PlatformHooks.get().getSendViewDistance(handle));
@@ -300,17 +305,22 @@ public final class SkyHorizons extends JavaPlugin {
                     farPlayers.update(handle);
                 }
 
-                var current = bridges.get(channel);
+                var current = cachedBridge;
+                if (current == null || current.isRemoved()) {
+                    current = cachedBridge = bridges.get(channel);
+                }
                 boolean runChunks = current == null
-                    || !current.canSkipTick(source, x, z, target, vanilla, System.nanoTime());
+                    || !current.canSkipTick(source, x, z, target, vanilla);
                 if (!runChunks && !runFar) {
                     return;
                 }
-                UUID worldUid = source == null ? null : level.uuid;
+                final var activeSource = source;
+                final var activeBridge = current;
+                UUID worldUid = activeSource == null ? null : level.uuid;
                 channel.eventLoop().execute(() -> {
-                    var bridge = bridges.get(channel);
-                    if (stopped || bridge == null) return;
-                    if (runChunks) bridge.tick(source, x, z, target, vanilla, dir);
+                    var bridge = activeBridge != null ? activeBridge : bridges.get(channel);
+                    if (stopped || bridge == null || bridge.isRemoved()) return;
+                    if (runChunks) bridge.tick(activeSource, x, z, target, vanilla, dir);
                     if (runFar) bridge.tickFarPlayers(farPlayers, uuid, worldUid, px, pz, target, currentFarTick, fpConfig);
                 });
             }

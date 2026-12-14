@@ -79,9 +79,14 @@ public final class NativeBridge extends ChannelDuplexHandler {
         pacer.updateRate(rate);
     }
 
-    public boolean canSkipTick(ChunkSource source, int x, int z, int horizon, int vanilla, long now) {
+    public boolean isRemoved() {
+        var ctx = context;
+        return ctx != null && ctx.isRemoved();
+    }
+
+    public boolean canSkipTick(ChunkSource source, int x, int z, int horizon, int vanilla) {
         return pacer.canSkipTick(source, center == null ? x : center.getX(), center == null ? z : center.getZ(),
-            source == null ? 0 : horizon, nativeRadius > 0 ? nativeRadius : vanilla, now);
+            source == null ? 0 : horizon, nativeRadius > 0 ? nativeRadius : vanilla);
     }
 
     @Override public void channelRead(ChannelHandlerContext ctx, Object msg) {
@@ -100,6 +105,10 @@ public final class NativeBridge extends ChannelDuplexHandler {
     }
 
     @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+        if (!(msg instanceof Packet<?>)) {
+            ctx.write(msg, promise);
+            return;
+        }
         Object out = msg instanceof ClientboundBundlePacket bundle ? observeBundle(ctx, bundle) : observe(ctx, msg);
         if (out == null) {
             promise.trySuccess();
@@ -112,7 +121,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
         ArrayList<Packet<? super ClientGamePacketListener>> kept = null;
         int index = 0;
         for (var sub : bundle.subPackets()) {
-            Object out = needsObserve(sub) ? observe(ctx, sub) : sub;
+            Object out = observe(ctx, sub);
             if (kept == null) {
                 if (out != sub) {
                     kept = new ArrayList<>();
@@ -136,24 +145,6 @@ public final class NativeBridge extends ChannelDuplexHandler {
         }
         if (kept == null) return bundle;
         return kept.isEmpty() ? null : new ClientboundBundlePacket(kept);
-    }
-
-    private static boolean needsObserve(Object msg) {
-        return msg instanceof ClientboundAddEntityPacket
-            || msg instanceof ClientboundRemoveEntitiesPacket
-            || msg instanceof ClientboundBlockUpdatePacket
-            || msg instanceof ClientboundSectionBlocksUpdatePacket
-            || msg instanceof ClientboundLevelChunkWithLightPacket
-            || msg instanceof ClientboundForgetLevelChunkPacket
-            || msg instanceof ClientboundChunkBatchStartPacket
-            || msg instanceof ClientboundChunkBatchFinishedPacket
-            || msg instanceof ClientboundSetChunkCacheCenterPacket
-            || msg instanceof ClientboundSetChunkCacheRadiusPacket
-            || msg instanceof ClientboundPlayerInfoUpdatePacket
-            || msg instanceof ClientboundPlayerInfoRemovePacket
-            || msg instanceof ClientboundRespawnPacket
-            || msg instanceof ClientboundStartConfigurationPacket
-            || msg instanceof ClientboundLoginPacket;
     }
 
     private Object observe(ChannelHandlerContext ctx, Object msg) {

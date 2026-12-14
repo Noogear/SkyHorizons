@@ -60,11 +60,11 @@ public final class HorizonPacer {
         sleepUntil = 0;
     }
 
-    boolean canSkipTick(ChunkSource world, int x, int z, int distance, int vanilla, long now) {
+    boolean canSkipTick(ChunkSource world, int x, int z, int distance, int vanilla) {
         long until = sleepUntil;
         if (until == 0 || view.woken) return false;
         if (world != source || x != lastX || z != lastZ || distance != lastDistance || vanilla != lastVanilla) return false;
-        return until == Long.MAX_VALUE || now - until < 0;
+        return until == Long.MAX_VALUE || System.nanoTime() - until < 0;
     }
 
     void notifyRefresh(long pos, boolean immediate) {
@@ -165,7 +165,7 @@ public final class HorizonPacer {
             view.move(x, z, distance, vanilla);
             if (source == null) world.watch(view);
             source = world;
-            for (var it = view.sent.keySet().iterator(); it.hasNext();) {
+            if (!view.sent.isEmpty()) for (var it = view.sent.keySet().iterator(); it.hasNext();) {
                 long pos = it.nextLong();
                 if (!view.inRadius(pos)) {
                     unload(ctx, pos);
