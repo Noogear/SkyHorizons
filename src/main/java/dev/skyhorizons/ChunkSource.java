@@ -19,6 +19,7 @@ final class ChunkSource {
     private final RegionPresenceIndex index;
     private final SlimeStorage slime;
     private final HashMap<Long, CompletableFuture<ChunkFrame>> jobs = new HashMap<>();
+    private final HashMap<Long, Long> dirtySince = new HashMap<>();
     private final LinkedHashMap<Long, Long> retry = new LinkedHashMap<>();
     private static final CompletableFuture<ChunkFrame> SKIP = CompletableFuture.completedFuture(null);
     private final CompletableFuture<ChunkFrame> air;
@@ -41,10 +42,16 @@ final class ChunkSource {
         long now = System.nanoTime();
         var key = new FrameCache.Key(this, pos);
         index.observe(x, z, present, now);
-        var job = jobs.remove(pos);
-        if (job != null) job.complete(null);
-        if (immediate) plugin.cache.remove(key);
-        else plugin.cache.dirty(key, now);
+        if (immediate) {
+            dirtySince.remove(pos);
+            var job = jobs.remove(pos);
+            if (job != null) job.complete(null);
+            plugin.cache.remove(key);
+        } else {
+            // Continuous edits must not cancel every snapshot before it can finish.
+            if (jobs.containsKey(pos)) dirtySince.putIfAbsent(pos, now);
+            plugin.cache.dirty(key, now);
+        }
     }
 
     synchronized CompletableFuture<ChunkFrame> request(long pos, long now) {
@@ -59,11 +66,13 @@ final class ChunkSource {
         int x = (int) pos, z = (int) (pos >> 32);
         var key = new FrameCache.Key(this, pos);
         var cached = plugin.cache.get(key, now);
-        if (cached != null) return CompletableFuture.completedFuture(cached);
+        if (cached != null) return cached;
         boolean loaded = loaded(x, z);
-        var state = index.get(x, z, now);
-        if (state == RegionPresenceIndex.State.EMPTY && !loaded) return air;
-        if (!loaded && state == RegionPresenceIndex.State.UNKNOWN && index.probing(x, z)) return null;
+        if (!loaded) {
+            var state = index.get(x, z, now);
+            if (state == RegionPresenceIndex.State.EMPTY) return air;
+            if (state == RegionPresenceIndex.State.UNKNOWN && index.probing(x, z)) return null;
+        }
         if (!plugin.slots.tryAcquire()) return null;
         var future = new CompletableFuture<ChunkFrame>();
         jobs.put(pos, future);
@@ -71,7 +80,8 @@ final class ChunkSource {
             plugin.slots.release();
             synchronized (this) {
                 if (!jobs.remove(pos, future) || closed) return;
-                if (frame == null) {
+                Long dirty = dirtySince.remove(pos);
+                if (frame == null && dirty == null) {
                     // Incomplete generation and transient I/O failures are neither air nor renderable.
                     retry.put(pos, System.nanoTime() + 30_000_000_000L);
                     if (retry.size() > 8192) retry.pollFirstEntry();
@@ -82,8 +92,11 @@ final class ChunkSource {
                         plugin.getLogger().log(Level.WARNING, "Skipping chunk " + x + "," + z, error);
                     }
                 } else if (frame != null) {
-                    index.observe(x, z, frame != encoder.empty, System.nanoTime());
-                    if (frame != encoder.empty) plugin.cache.put(key, frame, System.nanoTime());
+                    if (dirty == null) index.observe(x, z, frame != encoder.empty, System.nanoTime());
+                    if (frame != encoder.empty) {
+                        plugin.cache.put(key, frame, System.nanoTime());
+                        if (dirty != null) plugin.cache.dirty(key, dirty);
+                    }
                 }
             }
         });
@@ -122,6 +135,14 @@ final class ChunkSource {
         return future;
     }
 
+    CompletableFuture<ChunkFrame> prepareLegacy(long pos) {
+        if (closed || !plugin.slots.tryAcquire()) return null;
+        var task = new CompletableFuture<ChunkFrame>();
+        task.whenComplete((frame, error) -> plugin.slots.release());
+        encode(task, () -> encoder.legacyEmpty((int) pos, (int) (pos >> 32)));
+        return task;
+    }
+
     private boolean loaded(int x, int z) {
         return level.getChunkSource().getChunkAtIfLoadedImmediately(x, z) != null;
     }
@@ -139,6 +160,7 @@ final class ChunkSource {
         closed = true;
         var pending = jobs.values().toArray(CompletableFuture[]::new);
         jobs.clear();
+        dirtySince.clear();
         for (var job : pending) job.cancel(false);
         plugin.cache.clear(this);
     }

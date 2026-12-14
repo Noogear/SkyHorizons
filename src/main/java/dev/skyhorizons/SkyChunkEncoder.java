@@ -13,7 +13,6 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.protocol.game.*;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biomes;
@@ -45,7 +44,14 @@ final class SkyChunkEncoder {
     }
 
     private final ServerLevel level;
-    private final Settings config;
+    private final Map<String, BlockEntityType<?>> byName = new HashMap<>();
+    private final Set<BlockEntityType<?>> skipped = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<BlockEntityType<?>> noTag = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final int version = SharedConstants.getCurrentVersion().dataVersion().version();
+    private final int lightVersion = SaveUtil.getLightVersion();
+    private final net.minecraft.network.codec.StreamCodec<RegistryFriendlyByteBuf, BlockEntityType<?>> entityCodec =
+        ByteBufCodecs.registry(Registries.BLOCK_ENTITY_TYPE);
+    private byte[] legacyAir;
     private final int count, min, threshold;
     private final boolean hasSky;
     private final LevelChunkSection air;
@@ -55,7 +61,15 @@ final class SkyChunkEncoder {
 
     SkyChunkEncoder(ServerLevel level, Settings config) {
         this.level = level;
-        this.config = config;
+        for (var type : BuiltInRegistries.BLOCK_ENTITY_TYPE) {
+            var id = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type);
+            byName.put(id.toString(), type);
+            if (!id.getNamespace().equals("minecraft")) continue;
+            String name = id.getPath();
+            byName.put(name, type);
+            if (strip(name, config.stripLogic(), config.stripFar())) skipped.add(type);
+            if (NO_TAG.contains(name)) noTag.add(type);
+        }
         min = level.getMinSectionY();
         count = level.getSectionsCount();
         threshold = level.getServer().getCompressionThreshold();
@@ -77,11 +91,13 @@ final class SkyChunkEncoder {
         empty = pack(0, 0, snapshot, true);
     }
 
-    ClientboundLevelChunkWithLightPacket emptyAt(int x, int z) {
-        if (PacketAccess.modern()) return PacketAccess.move(empty.packet(), x, z, null);
-        var buf = new RegistryFriendlyByteBuf(Unpooled.buffer(empty.bytes()), level.registryAccess());
+    ChunkFrame legacyEmpty(int x, int z) {
+        var buf = new RegistryFriendlyByteBuf(Unpooled.wrappedBuffer(legacyAir.clone()), level.registryAccess());
         try {
-            return PacketAccess.move(empty.packet(), x, z, buf);
+            buf.setInt(0, x).setInt(4, z);
+            var packet = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(buf);
+            packet.setReady(true);
+            return new ChunkFrame(packet, empty.bytes(), empty.threshold(), null, empty.id());
         } finally {
             buf.release();
         }
@@ -98,9 +114,8 @@ final class SkyChunkEncoder {
 
     private void add(Snapshot snap, BlockEntity entity) {
         var type = entity.getType();
-        String id = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type).getPath();
-        if (strip(id, config.stripLogic(), config.stripFar())) return;
-        var tag = NO_TAG.contains(id) ? null : entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
+        if (skipped.contains(type)) return;
+        var tag = noTag.contains(type) ? null : entity.sanitizeSentNbt(entity.getUpdateTag(level.registryAccess()));
         snap.entities.add(new Entity(entity.getBlockPos().immutable(), type, tag == null || tag.isEmpty() ? null : tag.copy()));
     }
 
@@ -130,9 +145,8 @@ final class SkyChunkEncoder {
 
     ChunkFrame disk(int x, int z, CompoundTag tag) {
         int v = tag.getIntOr("DataVersion", -1);
-        int current = SharedConstants.getCurrentVersion().dataVersion().version();
-        if (v < 0 || v > current) throw new IllegalArgumentException("Unsupported chunk data version " + v);
-        if (v != current) tag = level.getChunkSource().chunkMap.upgradeChunkTag(tag.copy());
+        if (v < 0 || v > version) throw new IllegalArgumentException("Unsupported chunk data version " + v);
+        if (v != version) tag = level.getChunkSource().chunkMap.upgradeChunkTag(tag.copy());
         if (tag.getIntOr("xPos", Integer.MIN_VALUE) != x || tag.getIntOr("zPos", Integer.MIN_VALUE) != z)
             throw new IllegalArgumentException("Chunk coordinate mismatch");
         var data = SerializableChunkData.parse(level, level.palettedContainerFactory(), tag);
@@ -140,7 +154,7 @@ final class SkyChunkEncoder {
         boolean starlight = tag.contains(SaveUtil.STARLIGHT_VERSION_TAG);
         if (starlight) {
             int saved = tag.getIntOr(SaveUtil.STARLIGHT_VERSION_TAG, -1);
-            if (saved != SaveUtil.getLightVersion() && !(saved == 10 && SaveUtil.getLightVersion() == 11
+            if (saved != lightVersion && !(saved == 10 && lightVersion == 11
                 && data.chunkStatus() == ChunkStatus.FULL)) return null;
         } else if (!data.lightCorrect() && !tag.getBooleanOr("isLightOn", false)) return null;
 
@@ -165,16 +179,15 @@ final class SkyChunkEncoder {
         if (!nonEmpty && data.blockEntities().isEmpty()) return empty;
         data.heightmaps().forEach((type, heights) -> { if (keep(type)) snap.heights.put(type, heights); });
         for (var be : data.blockEntities()) {
-            var id = Identifier.tryParse(be.getStringOr("id", ""));
-            if (id == null || strip(id.getPath(), config.stripLogic(), config.stripFar())) continue;
+            var type = byName.get(be.getStringOr("id", ""));
+            if (type == null || skipped.contains(type)) continue;
             var pos = new BlockPos(be.getIntOr("x", Integer.MIN_VALUE), be.getIntOr("y", Integer.MIN_VALUE),
                 be.getIntOr("z", Integer.MIN_VALUE));
             int i = (pos.getY() >> 4) - min;
             if (pos.getX() >> 4 != x || pos.getZ() >> 4 != z || i < 0 || i >= count || snap.sections[i] == null) continue;
             var state = snap.sections[i].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
-            var type = BuiltInRegistries.BLOCK_ENTITY_TYPE.getValue(id);
-            if (type == null || !type.isValid(state)) continue;
-            if (NO_TAG.contains(id.getPath())) snap.entities.add(new Entity(pos, type, null));
+            if (!type.isValid(state)) continue;
+            if (noTag.contains(type)) snap.entities.add(new Entity(pos, type, null));
             else {
                 var entity = BlockEntity.loadStatic(pos, state, be, level.registryAccess());
                 if (entity != null) add(snap, entity);
@@ -227,7 +240,7 @@ final class SkyChunkEncoder {
             for (Entity e : snap.entities) {
                 buf.writeByte((e.pos.getX() & 15) << 4 | (e.pos.getZ() & 15));
                 buf.writeShort(e.pos.getY());
-                ByteBufCodecs.registry(Registries.BLOCK_ENTITY_TYPE).encode(buf, e.type);
+                entityCodec.encode(buf, e.type);
                 ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(buf, Optional.ofNullable(e.tag));
             }
             BitSet sky = new BitSet(), block = new BitSet(), darkSky = new BitSet(), darkBlock = new BitSet();
@@ -236,6 +249,10 @@ final class SkyChunkEncoder {
             int bytes = buf.writerIndex();
             if (template && threshold >= 0 && bytes >= threshold) compressedAir = new EmptyTemplate(buf, start);
             byte[] compressed = template ? null : ChunkFrame.compress(buf, threshold);
+            if (template && !PacketAccess.MODERN) {
+                legacyAir = new byte[bytes - start];
+                buf.getBytes(start, legacyAir);
+            }
             buf.readerIndex(start);
             var packet = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(buf);
             if (buf.isReadable()) throw new IllegalStateException("Trailing chunk data");

@@ -17,7 +17,7 @@ final class HorizonPacer {
 
         synchronized boolean spend(int bytes, long now) {
             if (last == 0) tokens = rate / 20.0;
-            else tokens = Math.min(Math.max(rate, 2_000_000), tokens + Math.max(0, now - last) * (rate / 1e9));
+            else tokens = Math.min(Math.max(rate, 2_097_152), tokens + Math.max(0, now - last) * (rate / 1e9));
             last = Math.max(now, last);
             if (bytes > tokens) return false;
             tokens -= bytes;
@@ -30,6 +30,7 @@ final class HorizonPacer {
     private final LongSet nativeChunks = new LongOpenHashSet();
     private final Long2LongOpenHashMap sent = new Long2LongOpenHashMap();
     private final Long2ObjectLinkedOpenHashMap<CompletableFuture<ChunkFrame>> queue = new Long2ObjectLinkedOpenHashMap<>();
+    DirectPath direct;
     private ChunkSource source;
     private int cx, cz, radius, inner, cursor;
     private long revisit;
@@ -116,7 +117,7 @@ final class HorizonPacer {
             ctx.flush();
             return;
         }
-        if (now >= revisit) {
+        if (revisit == 0 || now >= revisit) {
             cursor = (inner * 2 + 1) * (inner * 2 + 1);
             revisit = Long.MAX_VALUE;
         }
@@ -135,14 +136,15 @@ final class HorizonPacer {
             filling = false;
             revisit = now + 5_000_000_000L;
         }
-        drain(ctx, false, plugin.settings.real(), now);
-        drain(ctx, true, plugin.settings.air(), now);
+        if (!queue.isEmpty()) {
+            var path = direct == null ? null : direct.compressor(source.encoder.empty.threshold());
+            if (drain(ctx, path, false, plugin.settings.real(), now))
+                drain(ctx, source.encoder.compressedAir == null ? null : path, true, plugin.settings.air(), now);
+        }
         ctx.flush();
     }
 
-    private void drain(ChannelHandlerContext ctx, boolean air, int remaining, long now) {
-        ChannelHandlerContext direct = null;
-        boolean inspected = false;
+    private boolean drain(ChannelHandlerContext ctx, ChannelHandlerContext compressor, boolean air, int remaining, long now) {
         var it = queue.long2ObjectEntrySet().fastIterator();
         while (remaining > 0 && it.hasNext() && ctx.channel().isWritable()) {
             var entry = it.next();
@@ -153,30 +155,36 @@ final class HorizonPacer {
                 it.remove();
                 continue;
             }
-            if ((frame == source.encoder.empty) != air) continue;
+            if ((frame.id() == source.encoder.empty.id()) != air) continue;
             long pos = entry.getLongKey();
             if (sent.get(pos) == frame.id()) {
                 it.remove();
                 continue;
             }
             var template = source.encoder.compressedAir;
-            if (!inspected) {
-                direct = air && template == null ? null : frame.direct(ctx);
-                inspected = true;
+            if (air && compressor == null && !PacketAccess.MODERN && frame == source.encoder.empty) {
+                var prepared = source.prepareLegacy(pos);
+                if (prepared == null) break;
+                entry.setValue(prepared);
+                remaining--;
+                continue;
             }
-            int bytes = direct == null ? frame.bytes() : air ? template.bytes() : frame.compressed().length;
-            if (!personal.spend(bytes, now)) break;
+            int bytes = compressor == null ? frame.bytes() : air ? template.bytes() : frame.compressed().length;
+            // Save up for a large island packet instead of consuming its budget on small air packets.
+            if (!personal.spend(bytes, now)) return false;
             if (!plugin.global.spend(bytes, now)) {
                 personal.tokens += bytes;
-                break;
+                return false;
             }
-            if (direct != null) {
+            if (compressor != null) {
                 var buf = ctx.alloc().ioBuffer(bytes, bytes);
-                direct.write(air ? template.write(buf, (int) pos, (int) (pos >> 32)) : buf.writeBytes(frame.compressed()));
-            } else ctx.write(air ? source.encoder.emptyAt((int) pos, (int) (pos >> 32)) : frame.packet());
+                compressor.write(air ? template.write(buf, (int) pos, (int) (pos >> 32)) : buf.writeBytes(frame.compressed()));
+            } else ctx.write(air && PacketAccess.MODERN
+                ? PacketAccess.move(frame.packet(), (int) pos, (int) (pos >> 32)) : frame.packet());
             sent.put(pos, frame.id());
             it.remove();
             remaining--;
         }
+        return true;
     }
 }

@@ -2,9 +2,7 @@ package dev.skyhorizons;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
-import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.socket.SocketChannel;
-import net.minecraft.network.*;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 
 import java.util.zip.Deflater;
@@ -39,28 +37,5 @@ record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes, int th
         } finally {
             dst.release();
         }
-    }
-
-    ChannelHandlerContext direct(ChannelHandlerContext bridge) {
-        if (threshold < 0 || !(bridge.channel() instanceof SocketChannel)) return null;
-        var pipeline = bridge.pipeline();
-        var compression = pipeline.context("compress");
-        if (compression == null || compression.executor() != bridge.executor()
-            || compression.handler().getClass() != CompressionEncoder.class
-            || ((CompressionEncoder) compression.handler()).getThreshold() != threshold) return null;
-        boolean found = false, encoded = false;
-        for (var item : pipeline) {
-            if (!found) {
-                found = item.getValue() == compression.handler();
-                continue;
-            }
-            if (item.getValue() == bridge.handler()) return encoded ? compression : null;
-            var type = item.getValue().getClass();
-            if (pipeline.context(item.getKey()).executor() != bridge.executor()) return null;
-            if (!encoded && type == PacketEncoder.class && item.getKey().equals("encoder")) encoded = true;
-            else if (!encoded || !(type == PacketBundleUnpacker.class ||
-                (item.getKey().equals("hackfix") && type.getEnclosingClass() == Connection.class))) return null;
-        }
-        return null;
     }
 }

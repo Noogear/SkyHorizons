@@ -1,14 +1,17 @@
 package dev.skyhorizons;
 
 import java.util.LinkedHashMap;
+import java.util.concurrent.CompletableFuture;
 
 final class FrameCache {
     record Key(ChunkSource source, long pos) {}
     private static final class Entry {
-        final ChunkFrame frame;
+        final CompletableFuture<ChunkFrame> ready;
+        final int weight;
         long expires;
         Entry(ChunkFrame frame, long expires) {
-            this.frame = frame;
+            ready = CompletableFuture.completedFuture(frame);
+            weight = frame.weight();
             this.expires = expires;
         }
     }
@@ -23,10 +26,10 @@ final class FrameCache {
         this.cooldown = cooldown;
     }
 
-    synchronized ChunkFrame get(Key key, long now) {
+    synchronized CompletableFuture<ChunkFrame> get(Key key, long now) {
         Entry entry = lru.get(key);
         if (entry == null) return null;
-        if (now < entry.expires) return entry.frame;
+        if (now < entry.expires) return entry.ready;
         remove(key);
         return null;
     }
@@ -38,7 +41,7 @@ final class FrameCache {
 
     synchronized void remove(Key key) {
         Entry old = lru.remove(key);
-        if (old != null) used -= old.frame.weight();
+        if (old != null) used -= old.weight;
     }
 
     synchronized void put(Key key, ChunkFrame frame, long now) {
@@ -46,13 +49,13 @@ final class FrameCache {
         if (frame.weight() > limit) return;
         used += frame.weight();
         lru.put(key, new Entry(frame, now + ttl));
-        while (used > limit) used -= lru.pollFirstEntry().getValue().frame.weight();
+        while (used > limit) used -= lru.pollFirstEntry().getValue().weight;
     }
 
     synchronized void clear(ChunkSource source) {
         lru.entrySet().removeIf(e -> {
             if (e.getKey().source != source) return false;
-            used -= e.getValue().frame.weight();
+            used -= e.getValue().weight;
             return true;
         });
     }

@@ -18,6 +18,10 @@ final class NativeBridge extends ChannelDuplexHandler {
 
     @Override public void handlerAdded(ChannelHandlerContext ctx) { context = ctx; }
 
+    void joined() {
+        view.direct = DirectPath.bind(context);
+    }
+
     @Override public void channelRead(ChannelHandlerContext ctx, Object msg) {
         if (msg instanceof ServerboundClientInformationPacket info && info.information().viewDistance() >= 2)
             client = info.information().viewDistance();
@@ -55,11 +59,12 @@ final class NativeBridge extends ChannelDuplexHandler {
     }
 
     void tick(ChunkSource source, int x, int z, int horizon, int vanilla) {
+        if (context.isRemoved()) return;
         if (nativeRadius <= 0) nativeRadius = vanilla;
         target = source == null ? 0 : horizon;
         int radius = Math.max(nativeRadius, target);
         if (advertised != radius) {
-            context.write(new ClientboundSetChunkCacheRadiusPacket(radius));
+            context.writeAndFlush(new ClientboundSetChunkCacheRadiusPacket(radius));
             advertised = radius;
         }
         view.tick(context, source, x, z, target, nativeRadius);
@@ -71,6 +76,7 @@ final class NativeBridge extends ChannelDuplexHandler {
     }
 
     void detach() {
+        if (context.isRemoved()) return;
         teleport();
         if (nativeRadius > 0 && nativeRadius != advertised)
             context.writeAndFlush(new ClientboundSetChunkCacheRadiusPacket(nativeRadius));

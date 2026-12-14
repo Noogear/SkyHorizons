@@ -2,6 +2,9 @@ package dev.skyhorizons;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -70,6 +73,60 @@ class HorizonsTest {
         assertEquals(EMPTY, index.get(2, 2, now));
     }
 
+    @Test void observationNearExpirySurvivesRotation() {
+        var index = new RegionPresenceIndex(null, Runnable::run);
+        index.observe(0, 0, false, 0);
+        index.observe(1, 1, true, 29_999_999_999L);
+        index.observe(2, 2, false, 30_000_000_001L);
+        assertEquals(PRESENT, index.get(1, 1, 30_000_000_002L));
+        assertEquals(UNKNOWN, index.get(0, 0, 30_000_000_002L));
+        index.observe(1, 1, false, 30_000_000_003L);
+        assertEquals(EMPTY, index.get(1, 1, 30_000_000_004L));
+        assertEquals(UNKNOWN, index.get(1, 1, 62_000_000_000L));
+    }
+
+    @Test void repeatedEditsDoNotReprobeEachTick(@TempDir Path dir) throws IOException {
+        Files.write(dir.resolve("r.0.0.mca"), new byte[8192]);
+        List<Runnable> tasks = new ArrayList<>();
+        var index = new RegionPresenceIndex(dir, tasks::add);
+        assertEquals(UNKNOWN, index.get(0, 0, -10L));
+        tasks.removeFirst().run();
+        long now = System.nanoTime();
+        for (int i = 0; i < 20; i++) {
+            index.observe(0, 0, true, now + i);
+            assertEquals(PRESENT, index.get(0, 0, now + i));
+        }
+        assertTrue(tasks.isEmpty());
+    }
+
+    @Test void cachedPipelineRejectsInsertionAndReplacement() {
+        var channel = new EmbeddedChannel();
+        try {
+            var pipeline = channel.pipeline();
+            pipeline.addLast("compress", new ChannelOutboundHandlerAdapter());
+            pipeline.addLast("encoder", new ChannelOutboundHandlerAdapter());
+            pipeline.addLast("bridge", new ChannelOutboundHandlerAdapter());
+            var chain = new ChannelHandlerContext[]{pipeline.context("compress"), pipeline.context("encoder"),
+                pipeline.context("bridge")};
+            assertTrue(DirectPath.intact(chain));
+            pipeline.addBefore("encoder", "translator", new ChannelOutboundHandlerAdapter());
+            assertFalse(DirectPath.intact(chain));
+            pipeline.remove("translator");
+            assertTrue(DirectPath.intact(chain));
+            pipeline.replace("compress", "compress", new ChannelOutboundHandlerAdapter());
+            assertFalse(DirectPath.intact(chain));
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test void permissionLookupOnlyRecognizesConfiguredRange() {
+        for (int i = 2; i <= 96; i++) assertEquals(i, Settings.distanceFor("skyhorizons.distance." + i));
+        for (String suffix : List.of("", "*", "-3", "97", "32.foo", "1", "9999999999999"))
+            assertEquals(0, Settings.distanceFor("skyhorizons.distance." + suffix));
+        assertEquals(0, Settings.distanceFor("other.distance.32"));
+    }
+
     @Test void weightedEvictionAndFirstDirtyTime() {
         var a = new FrameCache.Key(null, 1);
         var b = new FrameCache.Key(null, 2);
@@ -82,7 +139,9 @@ class HorizonsTest {
         cache.dirty(a, 10);
         cache.put(c, frame, 3);
         assertNull(cache.get(b, 12));
-        assertSame(frame, cache.get(a, 31));
+        var hit = cache.get(a, 30);
+        assertSame(frame, hit.getNow(null));
+        assertSame(hit, cache.get(a, 31));
         assertNull(cache.get(a, 32));
         assertNull(cache.get(c, 63));
     }

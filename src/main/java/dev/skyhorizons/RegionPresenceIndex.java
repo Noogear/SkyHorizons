@@ -38,9 +38,17 @@ final class RegionPresenceIndex {
     private static final class Entry {
         Mask mask;
         boolean pending;
-        long expires;
-        Mask observed;
-        long observedUntil;
+        long expires = Long.MIN_VALUE;
+        Mask observed, previous;
+        long rotateAt, previousUntil;
+
+        State observed(int x, int z, long now) {
+            if (observed != null && now < rotateAt + TTL / 2) {
+                State state = observed.get(x, z);
+                if (state != State.UNKNOWN) return state;
+            }
+            return previous != null && now < previousUntil ? previous.get(x, z) : State.UNKNOWN;
+        }
     }
 
     private final LinkedHashMap<Long, Entry> regions = new LinkedHashMap<>(64, .75f, true);
@@ -62,12 +70,16 @@ final class RegionPresenceIndex {
 
     synchronized void observe(int x, int z, boolean exists, long now) {
         var entry = entry(x, z);
-        if (entry.observed == null || now >= entry.observedUntil) {
+        // Keep the previous half-window so an edit just before rotation survives the boundary.
+        if (entry.observed == null || now >= entry.rotateAt) {
+            entry.previous = entry.observed;
+            entry.previousUntil = entry.rotateAt + TTL / 2;
             entry.observed = new Mask();
-            entry.observedUntil = now + TTL;
+            entry.rotateAt = now + TTL / 2;
         }
+        if (exists && entry.mask != null && entry.mask.get(x, z) == State.EMPTY
+            && entry.observed(x, z, now) != State.PRESENT) entry.expires = now;
         entry.observed.set(x, z, exists);
-        if (exists && entry.mask != null && entry.mask.get(x, z) == State.EMPTY) entry.expires = now;
     }
 
     synchronized boolean probing(int x, int z) {
@@ -76,6 +88,8 @@ final class RegionPresenceIndex {
 
     synchronized State get(int x, int z, long now) {
         Entry entry = entry(x, z);
+        State observation = entry.observed(x, z, now);
+        if (observation != State.UNKNOWN) return observation;
         if (directory != null && !entry.pending && now >= entry.expires && pending < 32) {
             pending++;
             entry.pending = true;
@@ -93,10 +107,6 @@ final class RegionPresenceIndex {
                     entry.expires = System.nanoTime() + TTL;
                 }
             });
-        }
-        if (entry.observed != null && now < entry.observedUntil) {
-            State state = entry.observed.get(x, z);
-            if (state != State.UNKNOWN) return state;
         }
         return entry.mask == null ? State.UNKNOWN : entry.mask.get(x, z);
     }

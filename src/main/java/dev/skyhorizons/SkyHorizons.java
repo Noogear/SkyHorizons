@@ -19,10 +19,14 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.logging.Level;
+import java.util.function.Predicate;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 
 public final class SkyHorizons extends JavaPlugin implements Listener {
     private final Map<World, ChunkSource> worlds = new ConcurrentHashMap<>();
-    private final Set<Channel> channels = ConcurrentHashMap.newKeySet();
+    private final Map<Channel, NativeBridge> bridges = new ConcurrentHashMap<>();
+    private Predicate<UUID> bedrock = id -> false;
     private volatile boolean stopped;
     final Semaphore slots = new Semaphore(256);
     Settings settings;
@@ -33,6 +37,10 @@ public final class SkyHorizons extends JavaPlugin implements Listener {
     @Override public void onEnable() {
         saveDefaultConfig();
         settings = Settings.read(getConfig());
+        if (settings.bedrockSkip()) {
+            bedrock = detector("org.geysermc.floodgate.api.FloodgateApi", "getInstance", "isFloodgatePlayer")
+                .or(detector("org.geysermc.geyser.api.GeyserApi", "api", "isBedrockPlayer"));
+        }
         cache = new FrameCache(settings.maxBytes(), settings.ttl(), settings.cooldown());
         global = new HorizonPacer.Budget(settings.globalRate());
         workers = Executors.newFixedThreadPool(settings.workers(), Thread.ofPlatform().daemon()
@@ -45,11 +53,8 @@ public final class SkyHorizons extends JavaPlugin implements Listener {
 
     @Override public void onDisable() {
         stopped = true;
-        for (var channel : channels) channel.eventLoop().execute(() -> {
-            var bridge = channel.pipeline().get(NativeBridge.class);
-            if (bridge != null) bridge.detach();
-        });
-        channels.clear();
+        bridges.forEach((channel, bridge) -> channel.eventLoop().execute(bridge::detach));
+        bridges.clear();
         worlds.values().forEach(ChunkSource::close);
         worlds.clear();
         if (workers != null) workers.shutdownNow();
@@ -90,36 +95,44 @@ public final class SkyHorizons extends JavaPlugin implements Listener {
         if (source != null) source.close();
     }
 
-    private boolean bedrock(UUID uuid) {
-        if (!settings.bedrockSkip() || uuid == null) return false;
-        return check(uuid, "org.geysermc.floodgate.api.FloodgateApi", "getInstance", "isFloodgatePlayer")
-            || check(uuid, "org.geysermc.geyser.api.GeyserApi", "api", "isBedrockPlayer");
-    }
-
-    private boolean check(UUID uuid, String name, String instance, String method) {
+    private Predicate<UUID> detector(String name, String instance, String method) {
         try {
             var type = Class.forName(name);
-            return (boolean) type.getMethod(method, UUID.class).invoke(type.getMethod(instance).invoke(null), uuid);
+            var api = type.getMethod(instance).invoke(null);
+            var test = MethodHandles.publicLookup().unreflect(type.getMethod(method, UUID.class))
+                .bindTo(api).asType(MethodType.methodType(boolean.class, UUID.class));
+            return uuid -> {
+                try {
+                    return (boolean) test.invokeExact(uuid);
+                } catch (Error e) {
+                    throw e;
+                } catch (Throwable e) {
+                    getLogger().warning("Cannot check Bedrock player, keeping native distance: " + e);
+                    return true;
+                }
+            };
         } catch (ClassNotFoundException absent) {
-            return false;
-        } catch (ReflectiveOperationException | LinkageError e) {
-            getLogger().warning("Cannot check Bedrock player, keeping native distance: " + e);
-            return true;
+            return id -> false;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            getLogger().warning("Cannot initialize " + name + ", keeping native distance: " + e);
+            return id -> true;
         }
     }
 
     private void attach(Channel channel) {
         if (stopped || !channel.isActive() || channel.pipeline().get(NativeBridge.NAME) != null
             || channel.pipeline().get("packet_handler") == null) return;
-        channel.pipeline().addBefore("packet_handler", NativeBridge.NAME, new NativeBridge(this));
-        channels.add(channel);
-        channel.closeFuture().addListener(f -> channels.remove(channel));
+        var bridge = new NativeBridge(this);
+        channel.pipeline().addBefore("packet_handler", NativeBridge.NAME, bridge);
+        bridges.put(channel, bridge);
+        channel.closeFuture().addListener(f -> bridges.remove(channel, bridge));
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void configure(PlayerConnectionInitialConfigureEvent event) {
         var connection = event.getConnection();
-        if (bedrock(connection.getProfile().getId()) || !(connection instanceof PaperCommonConnection<?> paper)) return;
+        UUID id = connection.getProfile().getId();
+        if ((id != null && bedrock.test(id)) || !(connection instanceof PaperCommonConnection<?> paper)) return;
         try {
             var channel = PacketAccess.channel(paper);
             channel.eventLoop().execute(() -> attach(channel));
@@ -137,26 +150,31 @@ public final class SkyHorizons extends JavaPlugin implements Listener {
 
     private void start(Player player) {
         var channel = channel(player);
-        if (bedrock(player.getUniqueId())) {
+        if (bedrock.test(player.getUniqueId())) {
             channel.eventLoop().execute(() -> {
-                var bridge = channel.pipeline().get(NativeBridge.class);
+                var bridge = bridges.remove(channel);
                 if (bridge != null) bridge.detach();
             });
             return;
         }
-        channel.eventLoop().execute(() -> attach(channel));
+        channel.eventLoop().execute(() -> {
+            attach(channel);
+            var bridge = bridges.get(channel);
+            if (bridge != null) bridge.joined();
+        });
         player.getScheduler().runAtFixedRate(this, new java.util.function.Consumer<ScheduledTask>() {
             int distance, ticks;
+            final Location location = new Location(null, 0, 0, 0);
             @Override public void accept(ScheduledTask task) {
                 if (!channel.isActive()) { task.cancel(); return; }
                 if (ticks++ % 20 == 0) distance = permitted(player);
-                var location = player.getLocation();
+                player.getLocation(location);
                 var source = worlds.get(location.getWorld());
                 int x = location.getBlockX() >> 4, z = location.getBlockZ() >> 4;
                 int target = Math.min(distance, Math.max(2, player.getClientViewDistance()));
                 int vanilla = Math.max(2, player.getSendViewDistance());
                 channel.eventLoop().execute(() -> {
-                    var bridge = channel.pipeline().get(NativeBridge.class);
+                    var bridge = bridges.get(channel);
                     if (!stopped && bridge != null) bridge.tick(source, x, z, target, vanilla);
                 });
             }
@@ -164,15 +182,9 @@ public final class SkyHorizons extends JavaPlugin implements Listener {
     }
 
     private int permitted(Player player) {
-        String prefix = "skyhorizons.distance.";
         int result = 0;
         for (var grant : player.getEffectivePermissions()) {
-            String node = grant.getPermission();
-            if (!grant.getValue() || !node.startsWith(prefix)) continue;
-            try {
-                int distance = Integer.parseInt(node.substring(prefix.length()));
-                if (distance >= 2 && distance <= 96) result = Math.max(result, distance);
-            } catch (NumberFormatException ignored) {}
+            if (grant.getValue()) result = Math.max(result, Settings.distanceFor(grant.getPermission()));
         }
         return result == 0 ? settings.distance() : result;
     }
@@ -181,7 +193,7 @@ public final class SkyHorizons extends JavaPlugin implements Listener {
     public void teleport(PlayerTeleportEvent event) {
         var channel = channel(event.getPlayer());
         channel.eventLoop().execute(() -> {
-            var bridge = channel.pipeline().get(NativeBridge.class);
+            var bridge = bridges.get(channel);
             if (bridge != null) bridge.teleport();
         });
     }
