@@ -14,7 +14,7 @@ final class SlimeStorage {
     private static final String API = "com.infernalsuite.asp.api.";
     private final MethodHandle chunk, write, sections, heightMaps, entities;
     private final MethodHandle states, biomes, sky, block, backing;
-    private final int version = SharedConstants.getCurrentVersion().dataVersion().version();
+    private final int version;
 
     static SlimeStorage find(String name) throws ReflectiveOperationException {
         Class<?> api;
@@ -24,12 +24,21 @@ final class SlimeStorage {
             return null;
         }
         Object world = api.getMethod("getLoadedWorld", String.class).invoke(api.getMethod("instance").invoke(null), name);
-        return world == null ? null : new SlimeStorage(world);
+        if (world == null) return null;
+        String nbt = "net.kyori.adventure.nbt.";
+        var writer = Class.forName(nbt + "BinaryTagIO").getMethod("writer").invoke(null);
+        var write = MethodHandles.publicLookup().unreflect(Class.forName(nbt + "BinaryTagIO$Writer").getMethod("write",
+            Class.forName(nbt + "CompoundBinaryTag"), DataOutput.class)).bindTo(writer)
+            .asType(MethodType.methodType(void.class, Object.class, DataOutput.class));
+        return new SlimeStorage(world, Class.forName(API + "world.SlimeWorld"), write,
+            SharedConstants.getCurrentVersion().dataVersion().version());
     }
 
-    private SlimeStorage(Object world) throws ReflectiveOperationException {
+    SlimeStorage(Object world, Class<?> worldType, MethodHandle write, int version) throws ReflectiveOperationException {
+        this.version = version;
+        this.write = write;
         var lookup = MethodHandles.publicLookup();
-        var getter = Class.forName(API + "world.SlimeWorld").getMethod("getChunk", int.class, int.class);
+        var getter = worldType.getMethod("getChunk", int.class, int.class);
         chunk = lookup.unreflect(getter).bindTo(world).asType(MethodType.methodType(Object.class, int.class, int.class));
         var column = getter.getReturnType();
         var section = column.getMethod("getSections").getReturnType().getComponentType();
@@ -41,11 +50,6 @@ final class SlimeStorage {
         sky = accessor(section, "getSkyLight", Object.class);
         block = accessor(section, "getBlockLight", Object.class);
         backing = accessor(section.getMethod("getSkyLight").getReturnType(), "getBacking", byte[].class);
-        String nbt = "net.kyori.adventure.nbt.";
-        var writer = Class.forName(nbt + "BinaryTagIO").getMethod("writer").invoke(null);
-        write = lookup.unreflect(Class.forName(nbt + "BinaryTagIO$Writer").getMethod("write",
-            Class.forName(nbt + "CompoundBinaryTag"), DataOutput.class)).bindTo(writer)
-            .asType(MethodType.methodType(void.class, Object.class, DataOutput.class));
     }
 
     private static MethodHandle accessor(Class<?> type, String name, Class<?> result) throws ReflectiveOperationException {
@@ -59,12 +63,22 @@ final class SlimeStorage {
         return NbtIo.read(new DataInputStream(new ByteArrayInputStream(output.toByteArray())));
     }
 
+    private void putTag(CompoundTag target, String key, Object value) throws Throwable {
+        if (value != null) target.put(key, convert(value));
+    }
+
+    private void putLight(CompoundTag target, String key, Object light) throws Throwable {
+        if (light == null) return;
+        var bytes = (byte[]) backing.invokeExact(light);
+        if (bytes != null && bytes.length == 2048) target.putByteArray(key, bytes.clone());
+    }
+
     CompoundTag read(int x, int z, int min, int count) {
         try {
             Object source = chunk.invokeExact(x, z);
             if (source == null) return null;
             var parts = (Object[]) sections.invokeExact(source);
-            if (parts.length != count) throw new IOException("Unexpected Slime section range");
+            int limit = parts == null ? 0 : Math.min(parts.length, count);
             var tag = new CompoundTag();
             tag.putInt("xPos", x);
             tag.putInt("zPos", z);
@@ -73,24 +87,23 @@ final class SlimeStorage {
             tag.putInt("DataVersion", version);
             tag.putBoolean("isLightOn", true);
             var sections = new ListTag();
-            for (int i = 0; i < parts.length; i++) {
+            for (int i = 0; i < limit; i++) {
                 var part = parts[i];
                 if (part == null) continue;
                 var item = new CompoundTag();
                 item.putByte("Y", (byte) (min + i));
-                item.put("block_states", convert(states.invokeExact(part)));
-                item.put("biomes", convert(biomes.invokeExact(part)));
-                Object skyLight = sky.invokeExact(part);
-                Object blockLight = block.invokeExact(part);
-                if (skyLight != null) item.putByteArray("SkyLight", ((byte[]) backing.invokeExact(skyLight)).clone());
-                if (blockLight != null) item.putByteArray("BlockLight", ((byte[]) backing.invokeExact(blockLight)).clone());
+                putTag(item, "block_states", states.invokeExact(part));
+                putTag(item, "biomes", biomes.invokeExact(part));
+                putLight(item, "SkyLight", sky.invokeExact(part));
+                putLight(item, "BlockLight", block.invokeExact(part));
                 sections.add(item);
             }
             tag.put("sections", sections);
             var tags = new ListTag();
-            for (var entity : (Iterable<?>) entities.invokeExact(source)) tags.add(convert(entity));
+            var tiles = (Iterable<?>) entities.invokeExact(source);
+            if (tiles != null) for (var entity : tiles) if (entity != null) tags.add(convert(entity));
             tag.put("block_entities", tags);
-            tag.put("Heightmaps", convert(heightMaps.invokeExact(source)));
+            putTag(tag, "Heightmaps", heightMaps.invokeExact(source));
             return tag;
         } catch (Error e) {
             throw e;

@@ -191,6 +191,7 @@ public final class SkyHorizons extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void teleport(PlayerTeleportEvent event) {
+        if (event.getTo() == null || event.getFrom().getWorld() == event.getTo().getWorld()) return;
         var channel = channel(event.getPlayer());
         channel.eventLoop().execute(() -> {
             var bridge = bridges.get(channel);

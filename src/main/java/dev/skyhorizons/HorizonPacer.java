@@ -1,11 +1,8 @@
 package dev.skyhorizons;
 
 import io.netty.channel.ChannelHandlerContext;
-import it.unimi.dsi.fastutil.longs.*;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.world.level.ChunkPos;
-
-import java.util.concurrent.CompletableFuture;
 
 // All view state belongs to one connection's EventLoop.
 final class HorizonPacer {
@@ -13,12 +10,18 @@ final class HorizonPacer {
         private final long rate;
         private double tokens;
         private long last;
+        private boolean initialized;
         Budget(long rate) { this.rate = rate; }
 
         synchronized boolean spend(int bytes, long now) {
-            if (last == 0) tokens = rate / 20.0;
-            else tokens = Math.min(Math.max(rate, 2_097_152), tokens + Math.max(0, now - last) * (rate / 1e9));
-            last = Math.max(now, last);
+            if (!initialized) {
+                initialized = true;
+                tokens = rate / 20.0;
+                last = now;
+            } else if (now - last > 0) {
+                tokens = Math.min(Math.max(rate, 2_097_152), tokens + (now - last) * (rate / 1e9));
+                last = now;
+            }
             if (bytes > tokens) return false;
             tokens -= bytes;
             return true;
@@ -27,14 +30,10 @@ final class HorizonPacer {
 
     private final SkyHorizons plugin;
     private final Budget personal;
-    private final LongSet nativeChunks = new LongOpenHashSet();
-    private final Long2LongOpenHashMap sent = new Long2LongOpenHashMap();
-    private final Long2ObjectLinkedOpenHashMap<CompletableFuture<ChunkFrame>> queue = new Long2ObjectLinkedOpenHashMap<>();
+    final ChunkView view = new ChunkView();
     DirectPath direct;
     private ChunkSource source;
-    private int cx, cz, radius, inner, cursor;
-    private long revisit;
-    private boolean filling;
+    private int cursor;
 
     HorizonPacer(SkyHorizons plugin) {
         this.plugin = plugin;
@@ -56,30 +55,11 @@ final class HorizonPacer {
         };
     }
 
-    private int distance(long pos) {
-        return Math.max(Math.abs((int) pos - cx), Math.abs((int) (pos >> 32) - cz));
-    }
-
-    void nativeChunk(long pos) {
-        nativeChunks.add(pos);
-        sent.remove(pos);
-        queue.remove(pos);
-    }
-
-    boolean forget(long pos) {
-        nativeChunks.remove(pos);
-        if (source == null || source.closed || distance(pos) > radius) return false;
-        sent.put(pos, 0);
-        return true;
-    }
-
     void reset(ChannelHandlerContext ctx, boolean dimension) {
-        if (dimension) nativeChunks.clear();
-        else for (var it = sent.keySet().iterator(); it.hasNext();) unload(ctx, it.nextLong());
-        sent.clear();
-        queue.clear();
+        if (source != null) source.unwatch(view);
+        if (!dimension) for (var it = view.sent.keySet().iterator(); it.hasNext();) unload(ctx, it.nextLong());
+        view.reset(dimension);
         source = null;
-        revisit = 0;
     }
 
     private static void unload(ChannelHandlerContext ctx, long pos) {
@@ -95,46 +75,44 @@ final class HorizonPacer {
             return;
         }
         long now = System.nanoTime();
-        if (source != world || x != cx || z != cz || distance != radius || vanilla != inner) {
+        if (source != world || x != view.x || z != view.z || distance != view.radius || vanilla != view.inner) {
             if (source != null && source != world) reset(ctx, true);
+            view.move(x, z, distance, vanilla);
+            if (source == null) world.watch(view);
             source = world;
-            cx = x;
-            cz = z;
-            radius = distance;
-            inner = vanilla;
-            for (var it = sent.keySet().iterator(); it.hasNext();) {
+            for (var it = view.sent.keySet().iterator(); it.hasNext();) {
                 long pos = it.nextLong();
-                if (distance(pos) > radius) {
+                if (view.distance(pos) > distance) {
                     unload(ctx, pos);
                     it.remove();
                 }
             }
-            queue.clear();
-            revisit = 0;
-            filling = true;
+            cursor = (vanilla * 2 + 1) * (vanilla * 2 + 1);
         }
         if (!ctx.channel().isWritable()) {
             ctx.flush();
             return;
         }
-        if (revisit == 0 || now >= revisit) {
-            cursor = (inner * 2 + 1) * (inner * 2 + 1);
-            revisit = Long.MAX_VALUE;
-        }
-        int end = (2 * radius + 1) * (2 * radius + 1);
+        view.collect(now);
+        var queue = view.queue;
+        var refresh = view.refresh;
+        int end = (2 * distance + 1) * (2 * distance + 1);
         int limit = Math.max(48, plugin.settings.real() + plugin.settings.air());
+        while (!refresh.isEmpty() && queue.size() < limit) {
+            long pos = refresh.firstLong();
+            var result = source.request(pos, now);
+            if (result == null) break;
+            queue.put(pos, result);
+            refresh.removeFirstLong();
+        }
         for (int i = 0; i < 256 && cursor < end && queue.size() < limit; i++) {
-            long pos = spiral(cx, cz, cursor);
-            if (!nativeChunks.contains(pos) && (!filling || sent.get(pos) == 0)) {
+            long pos = spiral(x, z, cursor);
+            if (view.missing(pos)) {
                 var result = source.request(pos, now);
                 if (result == null) break;
                 queue.put(pos, result);
             }
             cursor++;
-        }
-        if (cursor >= end && queue.isEmpty() && revisit == Long.MAX_VALUE) {
-            filling = false;
-            revisit = now + 5_000_000_000L;
         }
         if (!queue.isEmpty()) {
             var path = direct == null ? null : direct.compressor(source.encoder.empty.threshold());
@@ -145,19 +123,20 @@ final class HorizonPacer {
     }
 
     private boolean drain(ChannelHandlerContext ctx, ChannelHandlerContext compressor, boolean air, int remaining, long now) {
-        var it = queue.long2ObjectEntrySet().fastIterator();
+        var it = view.queue.long2ObjectEntrySet().fastIterator();
         while (remaining > 0 && it.hasNext() && ctx.channel().isWritable()) {
             var entry = it.next();
             var future = entry.getValue();
             if (!future.isDone()) continue;
             var frame = future.isCompletedExceptionally() ? null : future.getNow(null);
+            long pos = entry.getLongKey();
             if (frame == null) {
+                view.schedule(pos, now + ChunkSource.RETRY);
                 it.remove();
                 continue;
             }
-            if ((frame.id() == source.encoder.empty.id()) != air) continue;
-            long pos = entry.getLongKey();
-            if (sent.get(pos) == frame.id()) {
+            if ((frame.fingerprint() == ChunkFrame.AIR) != air) continue;
+            if (view.delivered(pos, frame.fingerprint())) {
                 it.remove();
                 continue;
             }
@@ -181,7 +160,7 @@ final class HorizonPacer {
                 compressor.write(air ? template.write(buf, (int) pos, (int) (pos >> 32)) : buf.writeBytes(frame.compressed()));
             } else ctx.write(air && PacketAccess.MODERN
                 ? PacketAccess.move(frame.packet(), (int) pos, (int) (pos >> 32)) : frame.packet());
-            sent.put(pos, frame.id());
+            view.sent.put(pos, frame.fingerprint());
             it.remove();
             remaining--;
         }

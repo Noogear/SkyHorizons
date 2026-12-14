@@ -1,5 +1,7 @@
 package dev.skyhorizons;
 
+import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
+import net.minecraft.world.level.chunk.DataLayer;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
@@ -131,7 +133,7 @@ class HorizonsTest {
         var a = new FrameCache.Key(null, 1);
         var b = new FrameCache.Key(null, 2);
         var c = new FrameCache.Key(null, 3);
-        var frame = new ChunkFrame(null, 30, 0, new byte[20]);
+        var frame = new ChunkFrame(null, 30, 0, new byte[20], 42);
         var cache = new FrameCache(2L * frame.weight(), 60, 30);
         cache.put(a, frame, 0);
         cache.put(b, frame, 0);
@@ -146,12 +148,181 @@ class HorizonsTest {
         assertNull(cache.get(c, 63));
     }
 
+    @Test void bandwidthHandlesNegativeZeroAndWrappedClock() {
+        for (long start : new long[]{-200_000_000L, 0, Long.MAX_VALUE - 1}) {
+            var budget = new HorizonPacer.Budget(1000);
+            assertTrue(budget.spend(50, start));
+            assertFalse(budget.spend(1, start));
+            assertFalse(budget.spend(1, start - 1));
+            assertTrue(budget.spend(100, start + 100_000_000L));
+            assertFalse(budget.spend(1, start + 100_000_000L));
+        }
+    }
+
     @Test void bandwidthRefillsWithoutMultiplyingPerTick() {
         var budget = new HorizonPacer.Budget(1000);
         assertTrue(budget.spend(50, 1));
         assertFalse(budget.spend(1, 1));
         assertTrue(budget.spend(100, 100_000_001));
         assertFalse(budget.spend(1, 100_000_001));
+    }
+
+    @Test void nativeHandoffSurvivesMovementAndCalibrationUntilEdited() {
+        var view = new ChunkView();
+        long pos = HorizonPacer.key(0, 0);
+        view.move(0, 0, 32, 3);
+        assertFalse(view.forget(pos));
+        assertTrue(view.missing(pos));
+        view.nativeChunk(pos);
+        view.schedule(pos, 0);
+        assertTrue(view.forget(pos));
+        assertTrue(view.forget(pos));
+        view.move(6, 0, 32, 3);
+        view.calibrate(pos, true);
+        view.collect(6_000_000_000L);
+        assertTrue(view.refresh.isEmpty());
+        assertFalse(view.missing(pos));
+        assertTrue(view.delivered(pos, ChunkFrame.NATIVE));
+        view.schedule(pos, 7_000_000_000L);
+        view.schedule(pos, 8_000_000_000L);
+        view.collect(6_999_999_999L);
+        assertTrue(view.refresh.isEmpty());
+        view.collect(7_000_000_000L);
+        assertTrue(view.refresh.contains(pos));
+        view.nativeChunk(pos);
+        assertTrue(view.refresh.isEmpty());
+        view.move(40, 0, 32, 3);
+        assertFalse(view.forget(pos));
+    }
+
+    @Test void calibrationRetriesOnlyChangedAirAndDropsStaleQueuedFrames() {
+        var view = new ChunkView();
+        view.move(0, 0, 32, 3);
+        assertFalse(view.delivered(5, ChunkFrame.AIR));
+        view.sent.put(5, ChunkFrame.AIR);
+        view.sent.put(6, 42);
+        view.queue.put(7, new java.util.concurrent.CompletableFuture<>());
+        view.queue.put(8, new java.util.concurrent.CompletableFuture<>());
+        view.move(1, 0, 32, 3);
+        view.calibrate(5, false);
+        view.calibrate(6, true);
+        view.calibrate(7, true);
+        view.collect(0);
+        assertEquals(Set.of(7L), view.refresh);
+        assertEquals(Set.of(8L), view.queue.keySet());
+        view.calibrate(5, true);
+        view.calibrate(6, false);
+        view.collect(1);
+        assertEquals(Set.of(5L, 6L, 7L), view.refresh);
+        view.reset(true);
+        assertTrue(view.refresh.isEmpty());
+        assertTrue(view.queue.isEmpty());
+        assertTrue(view.missing(5));
+    }
+
+    @Test void delayedRefreshRespectsViewChangesAndClockWrap() {
+        var view = new ChunkView();
+        view.move(0, 0, 32, 3);
+        view.schedule(10, Long.MAX_VALUE);
+        view.schedule(11, Long.MIN_VALUE);
+        view.schedule(80, Long.MIN_VALUE);
+        view.collect(Long.MAX_VALUE);
+        assertEquals(Set.of(10L), view.refresh);
+        view.collect(Long.MIN_VALUE);
+        assertEquals(Set.of(10L, 11L), view.refresh);
+        view.schedule(12, Long.MIN_VALUE + 5);
+        view.move(80, 0, 32, 3);
+        view.collect(Long.MIN_VALUE + 6);
+        assertTrue(view.refresh.isEmpty());
+    }
+
+    @Test void deadlinesSurviveNanoTimeWrap() {
+        long start = Long.MAX_VALUE - 5;
+        var index = new RegionPresenceIndex(null, Runnable::run);
+        index.observe(1, -2, true, start);
+        assertEquals(PRESENT, index.get(1, -2, start + 10));
+        assertEquals(UNKNOWN, index.get(1, -2, start + 30_000_000_000L));
+        var cache = new FrameCache(4096, 100, 10);
+        var key = new FrameCache.Key(null, 1);
+        cache.put(key, new ChunkFrame(null, 4, -1, null, 42), start);
+        assertNotNull(cache.get(key, start));
+        cache.dirty(key, start + 1);
+        assertNotNull(cache.get(key, start + 10));
+        assertNull(cache.get(key, start + 11));
+    }
+
+    @Test void frameIdentityDependsOnReadableContentOnly() {
+        var data = Unpooled.wrappedBuffer(new byte[]{5, 10, 20, 30}).readerIndex(1);
+        var copy = data.copy();
+        try {
+            long hash = ChunkFrame.fingerprint(data);
+            assertEquals(hash, ChunkFrame.fingerprint(copy));
+            assertNotEquals(ChunkFrame.AIR, hash);
+            assertNotEquals(ChunkFrame.NATIVE, hash);
+            assertEquals(1, data.readerIndex());
+            copy.setByte(1, 21);
+            assertNotEquals(hash, ChunkFrame.fingerprint(copy));
+        } finally {
+            data.release();
+            copy.release();
+        }
+    }
+
+    @Test void realLightDistinguishesMissingDarkAndPopulatedSections() {
+        var mask = new BitSet();
+        var dark = new BitSet();
+        var bytes = new byte[2048];
+        bytes[45] = 37;
+        var layers = new DataLayer[]{null, new DataLayer(), new DataLayer(bytes), null, new DataLayer(new byte[2048])};
+        var data = SkyChunkEncoder.lights(layers, mask, dark);
+        assertEquals(BitSet.valueOf(new long[]{4}), mask);
+        assertEquals(BitSet.valueOf(new long[]{18}), dark);
+        assertEquals(1, data.size());
+        assertArrayEquals(bytes, data.getFirst());
+    }
+
+    @Test void starlightStatesUseTheRuntimeConversion() {
+        var bytes = new byte[2048];
+        bytes[0] = 42;
+        var light = new SWMRNibbleArray(bytes);
+        var saved = light.getSaveState();
+        assertArrayEquals(bytes, SkyChunkEncoder.layer(new DataLayer(saved.data), saved.state).getData());
+        assertNull(SkyChunkEncoder.layer(null, saved.state));
+        light.setHidden();
+        light.updateVisible();
+        assertNull(SkyChunkEncoder.layer(new DataLayer(bytes), light.getSaveState().state));
+        assertNull(SkyChunkEncoder.layer(null, -1));
+        assertNull(SkyChunkEncoder.layer(null, Integer.MAX_VALUE));
+    }
+
+    public record TestLight(byte[] getBacking) {}
+    public record TestSection(TestLight getSkyLight, TestLight getBlockLight) {
+        public Object getBlockStatesTag() { return null; }
+        public Object getBiomeTag() { return null; }
+    }
+    public record TestSlime(TestSection[] getSections) {
+        public TestSlime getChunk(int x, int z) { return this; }
+        public Iterable<?> getTileEntities() { return null; }
+        public Object getHeightMaps() { return null; }
+    }
+
+    @Test void slimeAcceptsSparseSectionsAndMissingOptionalTags() throws ReflectiveOperationException {
+        var part = new TestSection(new TestLight(null), new TestLight(new byte[2048]));
+        var shortColumn = new TestSlime(new TestSection[]{null, part});
+        var longColumn = new TestSlime(new TestSection[]{null, part, part, part});
+        for (var source : List.of(shortColumn, longColumn)) {
+            var storage = new SlimeStorage(source, TestSlime.class, null, 1);
+            var tag = storage.read(1, 2, -4, 2 + (source == shortColumn ? 1 : 0));
+            assertFalse(tag.contains("Heightmaps"));
+            var sections = tag.getListOrEmpty("sections");
+            assertEquals(1, sections.size());
+            var section = sections.getCompoundOrEmpty(0);
+            assertEquals(-3, section.getIntOr("Y", 0));
+            assertFalse(section.contains("block_states"));
+            assertFalse(section.contains("biomes"));
+            assertFalse(section.contains("SkyLight"));
+            assertTrue(section.contains("BlockLight"));
+        }
     }
 
     @Test void strippingPreservesDecorations() {

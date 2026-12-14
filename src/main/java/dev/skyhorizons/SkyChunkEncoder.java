@@ -87,7 +87,8 @@ final class SkyChunkEncoder {
         });
         if (packetId < 0) throw new IllegalStateException("Chunk packet ID unavailable");
         var snapshot = new Snapshot(count);
-        if (hasSky) Arrays.fill(snapshot.sky, new DataLayer(FULL));
+        Arrays.fill(snapshot.sky, hasSky ? new DataLayer(FULL) : new DataLayer());
+        Arrays.fill(snapshot.block, new DataLayer());
         empty = pack(0, 0, snapshot, true);
     }
 
@@ -97,7 +98,7 @@ final class SkyChunkEncoder {
             buf.setInt(0, x).setInt(4, z);
             var packet = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(buf);
             packet.setReady(true);
-            return new ChunkFrame(packet, empty.bytes(), empty.threshold(), null, empty.id());
+            return new ChunkFrame(packet, empty.bytes(), empty.threshold(), null, ChunkFrame.AIR);
         } finally {
             buf.release();
         }
@@ -196,17 +197,22 @@ final class SkyChunkEncoder {
         return pack(x, z, snap, false);
     }
 
-    private static DataLayer layer(DataLayer data, int state) {
-        if (state <= 0 || state == 3) return null;
-        if (state == 1) return new DataLayer();
-        return new SWMRNibbleArray(data == null ? null : data.getData(), state).toVanillaNibble();
+    static DataLayer layer(DataLayer data, int state) {
+        if (state < 0) return data;
+        try {
+            return new SWMRNibbleArray(data == null ? null : data.getData(), state).toVanillaNibble();
+        } catch (IllegalArgumentException | IllegalStateException invalid) {
+            return null;
+        }
     }
 
-    private static List<byte[]> lights(DataLayer[] layers, BitSet mask, BitSet dark, boolean fillSky) {
+    static List<byte[]> lights(DataLayer[] layers, BitSet mask, BitSet dark) {
         List<byte[]> result = new ArrayList<>();
         for (int i = 0; i < layers.length; i++) {
             var layer = layers[i];
-            byte[] data = layer == null ? (fillSky ? FULL : null) : layer.isEmpty() ? null : layer.getData();
+            // Vanilla leaves both masks clear for missing layers.
+            if (layer == null) continue;
+            byte[] data = layer.isEmpty() ? null : layer.getData();
             if (data == null || Arrays.equals(data, ZERO)) dark.set(i);
             else {
                 mask.set(i);
@@ -244,10 +250,11 @@ final class SkyChunkEncoder {
                 ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(buf, Optional.ofNullable(e.tag));
             }
             BitSet sky = new BitSet(), block = new BitSet(), darkSky = new BitSet(), darkBlock = new BitSet();
-            PacketAccess.light(buf, sky, block, darkSky, darkBlock, lights(snap.sky, sky, darkSky, hasSky),
-                lights(snap.block, block, darkBlock, false));
+            PacketAccess.light(buf, sky, block, darkSky, darkBlock, lights(snap.sky, sky, darkSky),
+                lights(snap.block, block, darkBlock));
             int bytes = buf.writerIndex();
             if (template && threshold >= 0 && bytes >= threshold) compressedAir = new EmptyTemplate(buf, start);
+            long fingerprint = template ? ChunkFrame.AIR : ChunkFrame.fingerprint(buf);
             byte[] compressed = template ? null : ChunkFrame.compress(buf, threshold);
             if (template && !PacketAccess.MODERN) {
                 legacyAir = new byte[bytes - start];
@@ -257,7 +264,7 @@ final class SkyChunkEncoder {
             var packet = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(buf);
             if (buf.isReadable()) throw new IllegalStateException("Trailing chunk data");
             packet.setReady(true);
-            return new ChunkFrame(packet, bytes, threshold, compressed);
+            return new ChunkFrame(packet, bytes, threshold, compressed, fingerprint);
         } finally {
             buf.release();
         }

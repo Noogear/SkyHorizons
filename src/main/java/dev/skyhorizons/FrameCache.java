@@ -29,14 +29,14 @@ final class FrameCache {
     synchronized CompletableFuture<ChunkFrame> get(Key key, long now) {
         Entry entry = lru.get(key);
         if (entry == null) return null;
-        if (now < entry.expires) return entry.ready;
+        if (now - entry.expires < 0) return entry.ready;
         remove(key);
         return null;
     }
 
     synchronized void dirty(Key key, long now) {
         Entry entry = lru.get(key);
-        if (entry != null) entry.expires = Math.min(entry.expires, now + cooldown);
+        if (entry != null && entry.expires - now > cooldown) entry.expires = now + cooldown;
     }
 
     synchronized void remove(Key key) {

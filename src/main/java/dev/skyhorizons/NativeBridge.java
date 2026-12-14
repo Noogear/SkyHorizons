@@ -7,19 +7,22 @@ import net.minecraft.network.protocol.game.*;
 final class NativeBridge extends ChannelDuplexHandler {
     static final String NAME = "skyhorizons";
     private final SkyHorizons plugin;
-    private final HorizonPacer view;
+    private final HorizonPacer pacer;
     private int nativeRadius, advertised, target, client = 96;
     private ChannelHandlerContext context;
+    private ClientboundSetChunkCacheCenterPacket center;
 
     NativeBridge(SkyHorizons plugin) {
         this.plugin = plugin;
-        view = new HorizonPacer(plugin);
+        pacer = new HorizonPacer(plugin);
     }
 
     @Override public void handlerAdded(ChannelHandlerContext ctx) { context = ctx; }
 
+    @Override public void handlerRemoved(ChannelHandlerContext ctx) { pacer.reset(ctx, true); }
+
     void joined() {
-        view.direct = DirectPath.bind(context);
+        pacer.direct = DirectPath.bind(context);
     }
 
     @Override public void channelRead(ChannelHandlerContext ctx, Object msg) {
@@ -46,12 +49,15 @@ final class NativeBridge extends ChannelDuplexHandler {
             nativeRadius = update.getRadius();
             advertised = Math.max(nativeRadius, target);
             if (advertised != nativeRadius) msg = new ClientboundSetChunkCacheRadiusPacket(advertised);
+        } else if (msg instanceof ClientboundSetChunkCacheCenterPacket update) {
+            center = update;
         } else if (msg instanceof ClientboundRespawnPacket) {
-            view.reset(ctx, true);
+            center = null;
+            pacer.reset(ctx, true);
             target = advertised = 0;
         } else if (msg instanceof ClientboundLevelChunkWithLightPacket chunk) {
-            view.nativeChunk(PacketAccess.key(chunk));
-        } else if (msg instanceof ClientboundForgetLevelChunkPacket forget && view.forget(forget.pos().pack())) {
+            pacer.view.nativeChunk(PacketAccess.key(chunk));
+        } else if (msg instanceof ClientboundForgetLevelChunkPacket forget && pacer.view.forget(forget.pos().pack())) {
             promise.trySuccess();
             return;
         }
@@ -67,11 +73,12 @@ final class NativeBridge extends ChannelDuplexHandler {
             context.writeAndFlush(new ClientboundSetChunkCacheRadiusPacket(radius));
             advertised = radius;
         }
-        view.tick(context, source, x, z, target, nativeRadius);
+        // Player coordinates may advance before the client receives its new cache center.
+        pacer.tick(context, source, center == null ? x : center.getX(), center == null ? z : center.getZ(), target, nativeRadius);
     }
 
     void teleport() {
-        view.reset(context, false);
+        pacer.reset(context, false);
         context.flush();
     }
 

@@ -37,17 +37,17 @@ final class RegionPresenceIndex {
 
     private static final class Entry {
         Mask mask;
-        boolean pending;
-        long expires = Long.MIN_VALUE;
+        boolean pending, probed;
+        long expires;
         Mask observed, previous;
         long rotateAt, previousUntil;
 
         State observed(int x, int z, long now) {
-            if (observed != null && now < rotateAt + TTL / 2) {
+            if (observed != null && now - rotateAt < TTL / 2) {
                 State state = observed.get(x, z);
                 if (state != State.UNKNOWN) return state;
             }
-            return previous != null && now < previousUntil ? previous.get(x, z) : State.UNKNOWN;
+            return previous != null && now - previousUntil < 0 ? previous.get(x, z) : State.UNKNOWN;
         }
     }
 
@@ -71,7 +71,7 @@ final class RegionPresenceIndex {
     synchronized void observe(int x, int z, boolean exists, long now) {
         var entry = entry(x, z);
         // Keep the previous half-window so an edit just before rotation survives the boundary.
-        if (entry.observed == null || now >= entry.rotateAt) {
+        if (entry.observed == null || now - entry.rotateAt >= 0) {
             entry.previous = entry.observed;
             entry.previousUntil = entry.rotateAt + TTL / 2;
             entry.observed = new Mask();
@@ -90,7 +90,7 @@ final class RegionPresenceIndex {
         Entry entry = entry(x, z);
         State observation = entry.observed(x, z, now);
         if (observation != State.UNKNOWN) return observation;
-        if (directory != null && !entry.pending && now >= entry.expires && pending < 32) {
+        if (directory != null && !entry.pending && (!entry.probed || now - entry.expires >= 0) && pending < 32) {
             pending++;
             entry.pending = true;
             io.execute(() -> {
@@ -102,6 +102,7 @@ final class RegionPresenceIndex {
                 }
                 synchronized (this) {
                     entry.mask = result;
+                    entry.probed = true;
                     entry.pending = false;
                     pending--;
                     entry.expires = System.nanoTime() + TTL;

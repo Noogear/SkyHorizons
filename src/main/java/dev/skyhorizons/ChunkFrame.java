@@ -5,13 +5,22 @@ import io.netty.buffer.Unpooled;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 
+import java.util.zip.CRC32;
+import java.util.zip.CRC32C;
 import java.util.zip.Deflater;
 
-record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes, int threshold, byte[] compressed, long id) {
-    private static final java.util.concurrent.atomic.AtomicLong IDS = new java.util.concurrent.atomic.AtomicLong();
-    ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes, int threshold, byte[] compressed) {
-        this(packet, bytes, threshold, compressed, IDS.incrementAndGet());
+record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes, int threshold, byte[] compressed, long fingerprint) {
+    static final long AIR = 0, NATIVE = 1;
+
+    static long fingerprint(ByteBuf data) {
+        var crc = new CRC32();
+        var crcC = new CRC32C();
+        crc.update(data.nioBuffer());
+        crcC.update(data.nioBuffer());
+        long hash = crc.getValue() << 32 | crcC.getValue();
+        return hash == AIR || hash == NATIVE ? hash | Long.MIN_VALUE : hash;
     }
+
     int weight() { return bytes + (compressed == null ? 0 : compressed.length) + 256; }
 
     static byte[] compress(ByteBuf data, int threshold) {

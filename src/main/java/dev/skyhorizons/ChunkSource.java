@@ -7,12 +7,15 @@ import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.CraftWorld;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
 final class ChunkSource {
+    static final long RETRY = 30_000_000_000L;
+    private final HashSet<ChunkView> watchers = new HashSet<>();
     final ServerLevel level;
     final SkyChunkEncoder encoder;
     private final SkyHorizons plugin;
@@ -24,6 +27,7 @@ final class ChunkSource {
     private static final CompletableFuture<ChunkFrame> SKIP = CompletableFuture.completedFuture(null);
     private final CompletableFuture<ChunkFrame> air;
     private long lastWarning;
+    private boolean warned;
     volatile boolean closed;
 
     ChunkSource(SkyHorizons plugin, CraftWorld world) throws ReflectiveOperationException {
@@ -35,6 +39,14 @@ final class ChunkSource {
         index = new RegionPresenceIndex(slime == null ? world.getWorldPath().resolve("region") : null, plugin.io);
     }
 
+    synchronized void watch(ChunkView view) { if (!closed) watchers.add(view); }
+    synchronized void unwatch(ChunkView view) { watchers.remove(view); }
+
+    private void schedule(long pos, long firstEdit) {
+        long deadline = firstEdit + plugin.settings.cooldown();
+        for (var view : watchers) view.schedule(pos, deadline);
+    }
+
     synchronized void changed(int x, int z, boolean immediate, boolean present) {
         if (closed) return;
         long pos = HorizonPacer.key(x, z);
@@ -43,6 +55,7 @@ final class ChunkSource {
         var key = new FrameCache.Key(this, pos);
         index.observe(x, z, present, now);
         if (immediate) {
+            for (var view : watchers) view.calibrate(pos, present);
             dirtySince.remove(pos);
             var job = jobs.remove(pos);
             if (job != null) job.complete(null);
@@ -51,6 +64,7 @@ final class ChunkSource {
             // Continuous edits must not cancel every snapshot before it can finish.
             if (jobs.containsKey(pos)) dirtySince.putIfAbsent(pos, now);
             plugin.cache.dirty(key, now);
+            schedule(pos, now);
         }
     }
 
@@ -60,7 +74,7 @@ final class ChunkSource {
         if (job != null) return job;
         var after = retry.get(pos);
         if (after != null) {
-            if (now < after) return SKIP;
+            if (now - after < 0) return SKIP;
             retry.remove(pos);
         }
         int x = (int) pos, z = (int) (pos >> 32);
@@ -81,13 +95,16 @@ final class ChunkSource {
             synchronized (this) {
                 if (!jobs.remove(pos, future) || closed) return;
                 Long dirty = dirtySince.remove(pos);
+                // The deadline may have passed while this older snapshot was still in flight.
+                if (dirty != null) schedule(pos, dirty);
                 if (frame == null && dirty == null) {
                     // Incomplete generation and transient I/O failures are neither air nor renderable.
-                    retry.put(pos, System.nanoTime() + 30_000_000_000L);
+                    retry.put(pos, System.nanoTime() + RETRY);
                     if (retry.size() > 8192) retry.pollFirstEntry();
                 }
                 if (error != null) {
-                    if (System.nanoTime() - lastWarning > 10_000_000_000L || lastWarning == 0) {
+                    if (!warned || System.nanoTime() - lastWarning > 10_000_000_000L) {
+                        warned = true;
                         lastWarning = System.nanoTime();
                         plugin.getLogger().log(Level.WARNING, "Skipping chunk " + x + "," + z, error);
                     }
@@ -158,6 +175,7 @@ final class ChunkSource {
 
     synchronized void close() {
         closed = true;
+        watchers.clear();
         var pending = jobs.values().toArray(CompletableFuture[]::new);
         jobs.clear();
         dirtySince.clear();
