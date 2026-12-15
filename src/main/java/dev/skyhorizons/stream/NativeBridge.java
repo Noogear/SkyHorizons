@@ -223,7 +223,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
         } else if (msg instanceof ServerboundPongPacket pong && pacer.link.acknowledge(pong.getId())) {
             pacer.wake();
             return;
-        } else if (farPlayers.hasActiveReplicas() && farPlayers.isReplicaInteraction(msg)) {
+        } else if (farPlayers.isReplicaInteraction(msg)) {
             return;
         } else if (msg instanceof ServerboundMoveVehiclePacket vehicle) {
             var vpos = PacketAccess.vehiclePosition(vehicle);
@@ -407,7 +407,6 @@ public final class NativeBridge extends ChannelDuplexHandler {
 
     public void tickFarPlayers(FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
                         double vx, double vz, int horizonChunks, long tick, Settings.FarPlayers config) {
-        if (context == null || context.isRemoved()) return;
         int horizonBlocks = horizonChunks <= 0 ? 0 : horizonChunks << 4;
         farPlayers.sync(context, index, viewerUuid, worldUid, vx, vz, horizonBlocks, farMinDistSq, tick, config);
     }

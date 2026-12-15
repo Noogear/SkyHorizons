@@ -30,7 +30,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.IntPredicate;
 
 // Cross-version protocol helpers for vanilla-compatible far-player replicas (MC 26.1 / 26.2 / 26.3 / 26.4).
 // All version-specific NMS classes (EntityTypes vs EntityType, PositionPath vs PositionMoveRotation,
@@ -563,16 +562,6 @@ public final class FarPlayerPackets {
         }
         if (msg instanceof ServerboundAttackPacket attack) {
             return replicaIds.contains(attack.entityId());
-        }
-        return false;
-    }
-
-    static boolean isReplicaInteraction(Object msg, IntPredicate isReplicaId) {
-        if (msg instanceof ServerboundInteractPacket interact) {
-            return isReplicaId.test(interact.entityId());
-        }
-        if (msg instanceof ServerboundAttackPacket attack) {
-            return isReplicaId.test(attack.entityId());
         }
         return false;
     }

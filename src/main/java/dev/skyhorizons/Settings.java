@@ -43,8 +43,8 @@ public record Settings(int distance, int workers, Set<String> disabled, Strip st
         public static final Strip DEFAULT = new Strip(true, true, DEFAULT_LOGIC, DEFAULT_FAR, DEFAULT_NO_TAG);
     }
 
-    public record FarPlayers(boolean enabled, int maxPerViewer, int maxDistance, int equipmentDistance, int slowSampleTicks) {
-        static final FarPlayers DEFAULT = new FarPlayers(true, 16, 512, 200, 40);
+    public record FarPlayers(boolean enabled, int maxPerViewer, int maxDistance, int slowSampleTicks) {
+        static final FarPlayers DEFAULT = new FarPlayers(true, 16, 512, 40);
     }
 
     private static final Map<String, Integer> DISTANCES = new HashMap<>();
@@ -129,7 +129,6 @@ public record Settings(int distance, int workers, Set<String> disabled, Strip st
             c.getBoolean("far-players.enabled", FarPlayers.DEFAULT.enabled()),
             optionalNumber(c, "far-players.max-per-viewer", 1, 64, FarPlayers.DEFAULT.maxPerViewer()),
             optionalNumber(c, "far-players.max-distance", 32, 2048, FarPlayers.DEFAULT.maxDistance()),
-            optionalNumber(c, "far-players.equipment-distance", 0, 2048, FarPlayers.DEFAULT.equipmentDistance()),
             optionalNumber(c, "far-players.slow-sample-ticks", 1, 1200, FarPlayers.DEFAULT.slowSampleTicks())
         );
         return new Settings(

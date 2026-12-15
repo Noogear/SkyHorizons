@@ -287,14 +287,14 @@ public final class SkyHorizons extends JavaPlugin {
             public void accept(ScheduledTask task) {
                 if (!channel.isActive()) {
                     permissionDirty.remove(uuid, dirtyFlag);
-                    farPlayers.removeIfPresent(uuid);
+                    farPlayers.remove(uuid);
                     task.cancel();
                     return;
                 }
                 var fp = settings.farPlayers();
                 if (fp.enabled()) {
                     if (!worlds.containsKey(handle.level())) {
-                        farPlayers.removeIfPresent(uuid);
+                        farPlayers.remove(uuid);
                     } else if (bridges.size() > 1) {
                         boolean sampleSlow = false;
                         if (slowTicks <= 0) {
@@ -302,7 +302,7 @@ public final class SkyHorizons extends JavaPlugin {
                             slowTicks = fp.slowSampleTicks();
                         }
                         slowTicks -= periodTicks;
-                        farPlayers.update(handle, sampleSlow, fp.equipmentDistance() > 0);
+                        farPlayers.update(handle, sampleSlow);
                     }
                 }
                 if ((dirtyFlag.get() && dirtyFlag.getAndSet(false)) || (!permissions.eventDriven() && ++permTicks % permModulo == 0)) {
@@ -319,7 +319,7 @@ public final class SkyHorizons extends JavaPlugin {
             }
         }, () -> {
             permissionDirty.remove(uuid, dirtyFlag);
-            farPlayers.removeIfPresent(uuid);
+            farPlayers.remove(uuid);
         }, periodTicks, periodTicks);
     }
 

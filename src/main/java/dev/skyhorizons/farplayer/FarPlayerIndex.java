@@ -149,21 +149,22 @@ public final class FarPlayerIndex {
     }
 
     public void update(ServerPlayer handle) {
-        update(handle, true, true);
+        update(handle, true);
     }
 
     // Two-tier region-thread sampler:
     // - Fast path (every 5 ticks): pure primitive pos/rot/onGround + hot action flags/pose, deadband early-exit.
     // - Slow path (every slow-sample-ticks, default 40): vanished metadata, scale attribute, skinParts, mainHand, equipment.
-    public void update(ServerPlayer handle, boolean sampleSlow, boolean sampleEquipment) {
+    public void update(ServerPlayer handle, boolean sampleSlow) {
         UUID uuid = handle.getUUID();
         TargetState state = targets.get(uuid);
         if (!handle.isAlive() || handle.isRemoved() || handle.isSpectator()) {
             if (state != null) remove(uuid);
             return;
         }
-        boolean checkSlow = sampleSlow || state == null || state.snapshot == null;
-        if (checkSlow && isVanished(handle.getBukkitEntity())) {
+        Snapshot prev = state != null ? state.snapshot : null;
+        boolean doSlow = sampleSlow || prev == null;
+        if (doSlow && isVanished(handle.getBukkitEntity())) {
             if (state != null) remove(uuid);
             return;
         }
@@ -172,10 +173,8 @@ public final class FarPlayerIndex {
         if (state == null) {
             state = targets.computeIfAbsent(uuid,
                 id -> new TargetState(id, entityIdAllocator.applyAsInt(level)));
+            prev = state.snapshot;
         }
-
-        Snapshot prev = state.snapshot;
-        boolean doSlow = sampleSlow || prev == null;
 
         double x = handle.getX(), y = handle.getY(), z = handle.getZ();
         float yaw = handle.getYRot(), pitch = handle.getXRot(), headYaw = handle.getYHeadRot();
@@ -197,22 +196,14 @@ public final class FarPlayerIndex {
             skinParts = FarPlayerPackets.readSkinParts(handle);
             mainHand = handle.getMainArm();
             scale = FarPlayerPackets.readScale(handle);
-            if (sampleEquipment) {
-                hasEquip = false;
-                equipHash = 0xcbf29ce484222325L;
-                for (int i = 0; i < FarPlayerPackets.EQUIPMENT_SLOTS.length; i++) {
-                    ItemStack raw = handle.getItemBySlot(FarPlayerPackets.EQUIPMENT_SLOTS[i]);
-                    if (raw != null && !raw.isEmpty()) hasEquip = true;
-                    long slotHash = mixEquipment(0xcbf29ce484222325L, raw);
-                    state.scratchSlotHashes[i] = slotHash;
-                    equipHash = (equipHash ^ slotHash) * 0x100000001b3L;
-                }
-            } else if (prev != null) {
-                hasEquip = prev.hasEquipment;
-                equipHash = prev.equipHash;
-            } else {
-                hasEquip = false;
-                equipHash = 0xcbf29ce484222325L;
+            hasEquip = false;
+            equipHash = 0xcbf29ce484222325L;
+            for (int i = 0; i < FarPlayerPackets.EQUIPMENT_SLOTS.length; i++) {
+                ItemStack raw = handle.getItemBySlot(FarPlayerPackets.EQUIPMENT_SLOTS[i]);
+                if (raw != null && !raw.isEmpty()) hasEquip = true;
+                long slotHash = mixEquipment(0xcbf29ce484222325L, raw);
+                state.scratchSlotHashes[i] = slotHash;
+                equipHash = (equipHash ^ slotHash) * 0x100000001b3L;
             }
         } else {
             skinParts = prev.skinParts;
@@ -290,10 +281,6 @@ public final class FarPlayerIndex {
         );
         state.snapshot = next;
         updateCell(state, worldUid, cellKey(x, z));
-    }
-
-    public void removeIfPresent(UUID uuid) {
-        if (targets.containsKey(uuid)) remove(uuid);
     }
 
     public boolean hasTargetsInWorld(UUID worldUid) {
@@ -432,18 +419,6 @@ public final class FarPlayerIndex {
             }
         }
         return count;
-    }
-
-    List<Snapshot> nearest(UUID worldUid, UUID viewerUuid, double vx, double vz,
-                           double maxDistance, int limit, Predicate<UUID> eligible) {
-        if (limit <= 0 || maxDistance <= 0.0 || worldUid == null) return List.of();
-        Snapshot[] snaps = new Snapshot[limit];
-        double[] dists = new double[limit];
-        int count = nearestInto(worldUid, viewerUuid, vx, vz, maxDistance, limit, eligible, snaps, dists);
-        if (count == 0) return List.of();
-        List<Snapshot> result = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) result.add(snaps[i]);
-        return result;
     }
 
     private void updateCell(TargetState state, UUID worldUid, long cellKey) {

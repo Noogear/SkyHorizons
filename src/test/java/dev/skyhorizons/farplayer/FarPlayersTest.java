@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 class FarPlayersTest {
-    private static final Settings.FarPlayers CFG = new Settings.FarPlayers(true, 16, 512, 200, 40);
+    private static final Settings.FarPlayers CFG = new Settings.FarPlayers(true, 16, 512, 40);
 
     private static EmbeddedChannel newChannelWithTracker(FarPlayerTracker tracker, List<Object> outbound) {
         return new EmbeddedChannel(
@@ -313,7 +313,7 @@ class FarPlayersTest {
             grantProfile(tracker, viewer);
             index.putSynthetic(viewer, world, 0, 64, 0, 0f, 0f, 0f, true, 1L, 1L, false);
 
-            var capCfg = new Settings.FarPlayers(true, 16, 512, 200, 40);
+            var capCfg = new Settings.FarPlayers(true, 16, 512, 40);
             tracker.sync(ctx, index, viewer, world, 0, 0, 512, 5, capCfg);
             assertEquals(16, tracker.activeCount());
             assertFalse(tracker.isReplicaActive(viewer));
@@ -334,7 +334,6 @@ class FarPlayersTest {
             assertTrue(settings.farPlayers().enabled());
             assertEquals(16, settings.farPlayers().maxPerViewer());
             assertEquals(512, settings.farPlayers().maxDistance());
-            assertEquals(200, settings.farPlayers().equipmentDistance());
             assertEquals(40, settings.farPlayers().slowSampleTicks());
         } catch (Exception e) {
             fail(e);

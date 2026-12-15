@@ -232,10 +232,6 @@ public final class FarPlayerTracker {
             wrote = true;
         }
 
-        double equipDistSq = config.equipmentDistance() <= 0
-            ? -1.0
-            : (double) config.equipmentDistance() * config.equipmentDistance();
-
         // 2. Spawn new replicas and apply LOD-paced, deadband-filtered delta updates to existing ones.
         for (int i = 0; i < candidateCount; i++) {
             var snap = candidateSnaps[i];
@@ -248,14 +244,14 @@ public final class FarPlayerTracker {
                 tracked = new TrackedReplica(snap, tick + cadence);
                 active.put(snap.uuid(), tracked);
                 activeReplicaIds.add(snap.replicaId());
-                spawnReplica(ctx, snap, tracked, equipDistSq >= 0.0 && viewerDistSq <= equipDistSq);
+                spawnReplica(ctx, snap, tracked);
                 wrote = true;
                 continue;
             }
 
             if (tick < tracked.nextSyncTick) continue;
             tracked.nextSyncTick = tick + cadence;
-            if (updateReplica(ctx, snap, tracked, equipDistSq >= 0.0 && viewerDistSq <= equipDistSq)) {
+            if (updateReplica(ctx, snap, tracked)) {
                 wrote = true;
             } else {
                 suppressedUpdates++;
@@ -267,8 +263,7 @@ public final class FarPlayerTracker {
         if (wrote) ctx.flush();
     }
 
-    private void spawnReplica(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap,
-                              TrackedReplica tracked, boolean includeEquipment) {
+    private void spawnReplica(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap, TrackedReplica tracked) {
         List<Packet<? super ClientGamePacketListener>> bundle = new ArrayList<>(4);
         bundle.add(FarPlayerPackets.addEntity(
             snap.replicaId(), snap.uuid(), snap.x(), snap.y(), snap.z(),
@@ -279,20 +274,17 @@ public final class FarPlayerTracker {
             bundle.add(snap.scalePacket());
             tracked.sentScale = snap.scale();
         }
-        if (includeEquipment) {
-            tracked.sentEquipment = snap.equipment();
-            tracked.sentEquipHash = snap.equipHash();
-            if (snap.hasEquipment()) {
-                var equipPkt = FarPlayerPackets.equipmentSpawn(snap.replicaId(), snap.equipment());
-                if (equipPkt != null) bundle.add(equipPkt);
-            }
+        tracked.sentEquipment = snap.equipment();
+        tracked.sentEquipHash = snap.equipHash();
+        if (snap.hasEquipment()) {
+            var equipPkt = FarPlayerPackets.equipmentSpawn(snap.replicaId(), snap.equipment());
+            if (equipPkt != null) bundle.add(equipPkt);
         }
         ctx.write(FarPlayerPackets.bundle(bundle));
         packetsSent++;
     }
 
-    private boolean updateReplica(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap,
-                                  TrackedReplica tracked, boolean includeEquipment) {
+    private boolean updateReplica(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap, TrackedReplica tracked) {
         boolean sentAny = false;
         double dx = snap.x() - tracked.sentX;
         double dy = snap.y() - tracked.sentY;
@@ -383,28 +375,15 @@ public final class FarPlayerTracker {
             sentAny = true;
         }
 
-        if (includeEquipment) {
-            if (tracked.sentEquipment == null) {
-                if (snap.hasEquipment()) {
-                    var equipPkt = FarPlayerPackets.equipmentSpawn(snap.replicaId(), snap.equipment());
-                    if (equipPkt != null) {
-                        ctx.write(equipPkt);
-                        packetsSent++;
-                        sentAny = true;
-                    }
-                }
-                tracked.sentEquipment = snap.equipment();
-                tracked.sentEquipHash = snap.equipHash();
-            } else if (snap.equipHash() != tracked.sentEquipHash) {
-                var equipDiff = FarPlayerPackets.equipmentDiff(snap.replicaId(), tracked.sentEquipment, snap.equipment());
-                if (equipDiff != null) {
-                    ctx.write(equipDiff);
-                    packetsSent++;
-                    sentAny = true;
-                }
-                tracked.sentEquipment = snap.equipment();
-                tracked.sentEquipHash = snap.equipHash();
+        if (snap.equipHash() != tracked.sentEquipHash) {
+            var equipDiff = FarPlayerPackets.equipmentDiff(snap.replicaId(), tracked.sentEquipment, snap.equipment());
+            if (equipDiff != null) {
+                ctx.write(equipDiff);
+                packetsSent++;
+                sentAny = true;
             }
+            tracked.sentEquipment = snap.equipment();
+            tracked.sentEquipHash = snap.equipHash();
         }
         return sentAny;
     }
