@@ -96,6 +96,12 @@ public final class ChunkView {
         woken = true;
     }
 
+    // Fast EventLoop-only check: true when the client has received this chunk (native or horizon).
+    public boolean hasChunk(long pos) {
+        return (!nativeChunks.isEmpty() && nativeChunks.contains(pos))
+            || (!sent.isEmpty() && sent.containsKey(pos));
+    }
+
     // Check sent first (hits for >90% of in-radius chunks) and short-circuit empty queue/refresh.
     public boolean missing(long pos) {
         return (sent.isEmpty() || !sent.containsKey(pos))

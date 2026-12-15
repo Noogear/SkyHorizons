@@ -12,6 +12,7 @@ import net.minecraft.network.protocol.game.*;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Avatar;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -85,6 +86,49 @@ public final class FarPlayerPackets {
     private static final MethodHandle ROTATE_HEAD_CTOR = resolveRotateHeadCtor();
     private static final ThreadLocal<FriendlyByteBuf> ROTATE_HEAD_BUF =
         ThreadLocal.withInitial(() -> new FriendlyByteBuf(Unpooled.buffer(8)));
+
+    // Cross-version swing packets: 26.4 ClientboundSwingAnimationPacket/ServerboundPunchPacket vs 26.1-26.3 ClientboundAnimatePacket/ServerboundSwingPacket
+    private static final Class<?> SERVERBOUND_SWING_CLASS = findClassOrNull("net.minecraft.network.protocol.game.ServerboundSwingPacket");
+    private static final MethodHandle SERVERBOUND_SWING_HAND = resolveNoArgHandle(SERVERBOUND_SWING_CLASS, "getHand", InteractionHand.class);
+    private static final Class<?> SERVERBOUND_PUNCH_CLASS = findClassOrNull("net.minecraft.network.protocol.game.ServerboundPunchPacket");
+    private static final Class<?> CLIENTBOUND_SWING_CLASS = findClassOrNull("net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket");
+    private static final MethodHandle CLIENTBOUND_SWING_ID = resolveNoArgHandle(CLIENTBOUND_SWING_CLASS, "entityId", int.class);
+    private static final MethodHandle CLIENTBOUND_SWING_HAND = resolveNoArgHandle(CLIENTBOUND_SWING_CLASS, "hand", InteractionHand.class);
+    private static final Object DEFAULT_SWING_ANIMATION = resolveDefaultSwingAnimation();
+    private static final MethodHandle CLIENTBOUND_SWING_CTOR = resolveClientboundSwingCtor();
+
+    private static MethodHandle resolveNoArgHandle(Class<?> owner, String name, Class<?> ret) {
+        if (owner == null) return null;
+        try {
+            return MethodHandles.publicLookup()
+                .findVirtual(owner, name, MethodType.methodType(ret))
+                .asType(MethodType.methodType(ret, Object.class));
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
+    }
+
+    private static Object resolveDefaultSwingAnimation() {
+        Class<?> cls = findClassOrNull("net.minecraft.world.item.component.SwingAnimation");
+        if (cls == null) return null;
+        try {
+            return cls.getField("DEFAULT").get(null);
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
+    }
+
+    private static MethodHandle resolveClientboundSwingCtor() {
+        if (CLIENTBOUND_SWING_CLASS == null || DEFAULT_SWING_ANIMATION == null) return null;
+        try {
+            return MethodHandles.publicLookup().findConstructor(
+                CLIENTBOUND_SWING_CLASS,
+                MethodType.methodType(void.class, int.class, InteractionHand.class, DEFAULT_SWING_ANIMATION.getClass())
+            ).asType(MethodType.methodType(Packet.class, int.class, InteractionHand.class, Object.class));
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
+    }
 
     private FarPlayerPackets() {}
 
@@ -424,6 +468,58 @@ public final class FarPlayerPackets {
         var instance = new AttributeInstance(Attributes.SCALE, ignored -> {});
         instance.setBaseValue(scale);
         return new ClientboundUpdateAttributesPacket(replicaId, List.of(instance));
+    }
+
+    // Returns -1 if not an inbound swing packet, 0 for main hand, 1 for off hand.
+    public static int inboundSwingHand(Object msg) {
+        if (SERVERBOUND_SWING_CLASS != null && SERVERBOUND_SWING_CLASS.isInstance(msg) && SERVERBOUND_SWING_HAND != null) {
+            try {
+                return ((InteractionHand) SERVERBOUND_SWING_HAND.invokeExact(msg)) == InteractionHand.OFF_HAND ? 1 : 0;
+            } catch (Throwable ignored) {
+                return -1;
+            }
+        }
+        if (SERVERBOUND_PUNCH_CLASS != null && SERVERBOUND_PUNCH_CLASS.isInstance(msg)) {
+            return 0;
+        }
+        return -1;
+    }
+
+    // Returns -1 if not an outbound self-swing packet, 0 for main hand, 1 for off hand.
+    public static int outboundSelfSwingHand(Object msg, int selfEntityId) {
+        if (selfEntityId < 0) return -1;
+        if (CLIENTBOUND_SWING_CLASS != null && CLIENTBOUND_SWING_CLASS.isInstance(msg)
+            && CLIENTBOUND_SWING_ID != null && CLIENTBOUND_SWING_HAND != null) {
+            try {
+                if ((int) CLIENTBOUND_SWING_ID.invokeExact(msg) != selfEntityId) return -1;
+                return ((InteractionHand) CLIENTBOUND_SWING_HAND.invokeExact(msg)) == InteractionHand.OFF_HAND ? 1 : 0;
+            } catch (Throwable ignored) {
+                return -1;
+            }
+        }
+        if (msg instanceof ClientboundAnimatePacket anim && anim.getId() == selfEntityId) {
+            int action = anim.getAction();
+            if (action == 0) return 0; // SWING_MAIN_HAND
+            if (action == 3) return 1; // SWING_OFF_HAND
+        }
+        return -1;
+    }
+
+    static Packet<? super ClientGamePacketListener> swingPacket(int replicaId, boolean offHand) {
+        if (CLIENTBOUND_SWING_CTOR != null) {
+            try {
+                @SuppressWarnings("unchecked")
+                var pkt = (Packet<? super ClientGamePacketListener>) CLIENTBOUND_SWING_CTOR.invokeExact(
+                    replicaId, offHand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND, DEFAULT_SWING_ANIMATION
+                );
+                return pkt;
+            } catch (Throwable ignored) {}
+        }
+        FriendlyByteBuf buf = ROTATE_HEAD_BUF.get();
+        buf.clear();
+        buf.writeVarInt(replicaId);
+        buf.writeByte(offHand ? 3 : 0);
+        return ClientboundAnimatePacket.STREAM_CODEC.decode(buf);
     }
 
     static ClientboundRotateHeadPacket rotateHead(int replicaId, byte headYawByte) {

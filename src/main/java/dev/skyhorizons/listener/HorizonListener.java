@@ -77,14 +77,14 @@ public final class HorizonListener implements Listener {
     public void onHideEntity(PlayerHideEntityEvent event) {
         if (!(event.getEntity() instanceof Player hidden)) return;
         var bridge = plugin.bridgeOf(event.getPlayer());
-        if (bridge != null) bridge.farPlayers.setHidden(hidden.getUniqueId(), true);
+        if (bridge != null) bridge.setFarPlayerHidden(hidden.getUniqueId(), true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onShowEntity(PlayerShowEntityEvent event) {
         if (!(event.getEntity() instanceof Player shown)) return;
         var bridge = plugin.bridgeOf(event.getPlayer());
-        if (bridge != null) bridge.farPlayers.setHidden(shown.getUniqueId(), false);
+        if (bridge != null) bridge.setFarPlayerHidden(shown.getUniqueId(), false);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

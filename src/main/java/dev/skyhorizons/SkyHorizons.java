@@ -137,7 +137,14 @@ public final class SkyHorizons extends JavaPlugin {
         bridges.clear();
         worlds.values().forEach(ChunkSource::close);
         worlds.clear();
-        if (workers != null) workers.shutdownNow();
+        if (workers != null) {
+            workers.shutdownNow();
+            try {
+                workers.awaitTermination(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
         if (io != null) io.shutdownNow();
         ChunkFrame.closeCompressors();
     }
@@ -269,7 +276,7 @@ public final class SkyHorizons extends JavaPlugin {
             var bridge = bridges.get(channel);
             if (bridge != null) {
                 bridge.joined();
-                bridge.bindSession(uuid, initialLevel, initialSource, initX, initZ, initialDistance, initialVanilla);
+                bridge.bindSession(uuid, handle.getId(), initialLevel, initialSource, initX, initZ, initialDistance, initialVanilla);
             }
         });
         // Adaptive entity sampler: 5-tick fast path when far-players enabled, 20-tick low-frequency path when disabled.

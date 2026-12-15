@@ -3,6 +3,7 @@ package dev.skyhorizons.stream;
 import dev.skyhorizons.SkyHorizons;
 import dev.skyhorizons.chunk.ChunkFrame;
 import dev.skyhorizons.chunk.ChunkSource;
+import dev.skyhorizons.farplayer.FarPlayerTracker;
 import dev.skyhorizons.nms.PacketAccess;
 
 import io.netty.channel.ChannelHandlerContext;
@@ -237,7 +238,7 @@ public final class HorizonPacer {
         ctx.write(new ClientboundForgetLevelChunkPacket(new ChunkPos((int) pos, (int) (pos >> 32))));
     }
 
-    void tick(ChannelHandlerContext ctx, ChunkSource world, int x, int z, int distance, int vanilla, int dir) {
+    void tick(ChannelHandlerContext ctx, ChunkSource world, int x, int z, int distance, int vanilla, int dir, FarPlayerTracker farPlayers) {
         lastX = x;
         lastZ = z;
         lastDistance = distance;
@@ -263,14 +264,19 @@ public final class HorizonPacer {
                 var unloadPath = (direct != null && world.encoder.forgetPrefix != null)
                     ? direct.target(world.encoder.empty.threshold()) : null;
                 byte[] forgetPrefix = unloadPath != null ? world.encoder.forgetPrefix : null;
+                boolean unloadedAny = false;
                 for (var it = view.sent.keySet().iterator(); it.hasNext();) {
                     long pos = it.nextLong();
                     if (!view.inRadius(pos)) {
                         unload(ctx, unloadPath, forgetPrefix, pos);
                         view.removeSent(pos);
                         it.remove();
+                        unloadedAny = true;
                         needsFlush = true;
                     }
+                }
+                if (unloadedAny && farPlayers != null && farPlayers.hasActiveReplicas()) {
+                    farPlayers.evictWithoutChunk(ctx, view::hasChunk);
                 }
             }
             direction = dir;

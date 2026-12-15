@@ -6,6 +6,7 @@ import dev.skyhorizons.nms.PacketAccess;
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
 import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import com.mojang.serialization.Codec;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import it.unimi.dsi.fastutil.objects.Reference2ByteOpenHashMap;
 import net.minecraft.SharedConstants;
@@ -456,7 +457,7 @@ public final class SkyChunkEncoder {
     private static final byte[] ZERO = new byte[2048];
 
     ChunkFrame pack(int x, int z, Snapshot snap, boolean template) {
-        var buf = new RegistryFriendlyByteBuf(Unpooled.buffer(65536, 2_000_000), level.registryAccess());
+        var buf = new RegistryFriendlyByteBuf(PooledByteBufAllocator.DEFAULT.heapBuffer(65536, 2_000_000), level.registryAccess());
         try {
             buf.writeVarInt(packetId);
             int start = buf.writerIndex();
@@ -499,7 +500,7 @@ public final class SkyChunkEncoder {
                 buf.getBytes(start, legacyAir);
             }
             ClientboundLevelChunkWithLightPacket packet = null;
-            if (template || threshold >= 0) {
+            if (template) {
                 buf.readerIndex(start);
                 packet = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(buf);
                 if (buf.isReadable()) throw new IllegalStateException("Trailing chunk data");

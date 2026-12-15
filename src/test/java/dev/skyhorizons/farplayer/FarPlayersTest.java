@@ -646,4 +646,133 @@ class FarPlayersTest {
             ch.finishAndReleaseAll();
         }
     }
+
+    @Test void chunkGatingHysteresisImmediateHideAndCleanup() {
+        var ids = new AtomicInteger(95_000);
+        var index = new FarPlayerIndex(w -> ids.incrementAndGet());
+        var tracker = new FarPlayerTracker();
+        List<Object> outbound = new ArrayList<>();
+        EmbeddedChannel ch = newChannelWithTracker(tracker, outbound);
+        try {
+            ChannelHandlerContext ctx = ch.pipeline().lastContext();
+            UUID world = UUID.randomUUID();
+            UUID viewer = UUID.randomUUID();
+            UUID target = UUID.randomUUID();
+            grantProfile(tracker, target);
+
+            // Target at x=500 (chunk 31, 0), maxDistance=512, horizonBlocks=544
+            var view = new ChunkView();
+            long targetChunk = HorizonPacer.key(31, 0);
+            index.putSynthetic(target, world, 500, 64, 0, 0f, 0f, 0f, true, 1L, 1L, false);
+
+            // 1. Chunk not loaded yet -> must NOT spawn floating replica
+            tracker.sync(ctx, index, viewer, world, 0, 0, 544, FarPlayerTracker.DEFAULT_MIN_DIST_SQ, view::hasChunk, 5, CFG);
+            assertEquals(0, tracker.activeCount());
+            assertTrue(outbound.isEmpty());
+
+            // 2. Mark chunk delivered -> replica spawns
+            view.markSent(targetChunk, 12345L, true);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 544, FarPlayerTracker.DEFAULT_MIN_DIST_SQ, view::hasChunk, 10, CFG);
+            assertEquals(1, tracker.activeCount());
+            assertEquals(1, outbound.size());
+            outbound.clear();
+
+            // 3. Hysteresis: target moves to x=520 (> maxDistance 512, <= 512 + 16 = 528) on loaded chunk 32 -> stays active
+            view.markSent(HorizonPacer.key(32, 0), 12346L, true);
+            index.putSynthetic(target, world, 520, 64, 0, 0f, 0f, 0f, true, 1L, 1L, false);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 544, FarPlayerTracker.DEFAULT_MIN_DIST_SQ, view::hasChunk, 30, CFG);
+            assertEquals(1, tracker.activeCount(), "Active replica within exit hysteresis must stay spawned");
+            outbound.clear();
+
+            // 4. Chunk unload eviction: evictWithoutChunk removes replica whose chunk is no longer loaded
+            assertTrue(tracker.evictWithoutChunk(ctx, pos -> false));
+            assertEquals(0, tracker.activeCount());
+            assertEquals(1, outbound.size());
+            assertInstanceOf(ClientboundRemoveEntitiesPacket.class, outbound.getFirst());
+            outbound.clear();
+
+            // 5. Re-spawn inside enterMaxDistance, then immediate hide + hide->show race safety + cleanup
+            index.putSynthetic(target, world, 500, 64, 0, 0f, 0f, 0f, true, 1L, 1L, false);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 544, FarPlayerTracker.DEFAULT_MIN_DIST_SQ, view::hasChunk, 40, CFG);
+            assertEquals(1, tracker.activeCount());
+            outbound.clear();
+
+            // Hide -> Show before EventLoop runs despawnIfHidden: must NOT remove or re-hide
+            tracker.setHidden(target, true);
+            tracker.setHidden(target, false);
+            tracker.despawnIfHidden(ctx, target);
+            assertEquals(1, tracker.activeCount());
+            assertFalse(tracker.isHiddenForTest(target));
+            assertTrue(outbound.isEmpty());
+
+            // Real hide: immediately despawns replica
+            tracker.setHidden(target, true);
+            tracker.despawnIfHidden(ctx, target);
+            assertEquals(0, tracker.activeCount());
+            assertEquals(1, outbound.size());
+            assertInstanceOf(ClientboundRemoveEntitiesPacket.class, outbound.getFirst());
+            assertTrue(tracker.isHiddenForTest(target));
+            outbound.clear();
+
+            // PlayerInfoRemove clears hiddenTargets entry
+            ch.writeOutbound(new ClientboundPlayerInfoRemovePacket(List.of(target)));
+            assertFalse(tracker.isHiddenForTest(target));
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test void armSwingSyncsWithinTier1RespectsExpiryAndDeduplicates() {
+        var ids = new AtomicInteger(98_000);
+        var index = new FarPlayerIndex(w -> ids.incrementAndGet());
+        var tracker = new FarPlayerTracker();
+        List<Object> outbound = new ArrayList<>();
+        EmbeddedChannel ch = newChannelWithTracker(tracker, outbound);
+        try {
+            ChannelHandlerContext ctx = ch.pipeline().lastContext();
+            UUID world = UUID.randomUUID();
+            UUID viewer = UUID.randomUUID();
+            UUID near = UUID.randomUUID(); // 150 blocks -> Tier 1 (<= 200)
+            UUID far = UUID.randomUUID();  // 260 blocks -> Tier 2 (> 200)
+            grantProfile(tracker, near, far);
+
+            var nearSnap = index.putSynthetic(near, world, 150, 64, 0, 0f, 0f, 0f, true, 1L, 1L, false);
+            index.putSynthetic(far, world, 260, 64, 0, 0f, 0f, 0f, true, 1L, 1L, false);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 0, CFG);
+            assertEquals(2, tracker.activeCount());
+            outbound.clear();
+
+            // 1. Main-hand swing on standing-still Tier-1 target -> emits Animate(SWING_MAIN_HAND)
+            long now = System.nanoTime();
+            index.recordSwing(near, false, now);
+            index.recordSwing(near, false, now + 10_000_000L);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 5, CFG);
+            assertEquals(1, outbound.size());
+            assertEquals(0, FarPlayerPackets.outboundSelfSwingHand(outbound.getFirst(), nearSnap.replicaId()));
+            outbound.clear();
+
+            // 2. Next sync with no new swing -> 0 packets
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 10, CFG);
+            assertTrue(outbound.isEmpty());
+
+            // 3. Off-hand swing -> emits Animate(SWING_OFF_HAND)
+            index.recordSwing(near, true, System.nanoTime());
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 15, CFG);
+            assertEquals(1, outbound.size());
+            assertEquals(1, FarPlayerPackets.outboundSelfSwingHand(outbound.getFirst(), nearSnap.replicaId()));
+            outbound.clear();
+
+            // 4. Stale swing (> 400ms old) on Tier-1 target -> 0 packets
+            index.recordSwing(near, false, System.nanoTime() - 600_000_000L);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 20, CFG);
+            assertTrue(outbound.isEmpty(), "Expired swing must not be emitted");
+
+            // 5. Fresh swing on Tier-2 (> 200 blocks) target -> 0 packets
+            index.recordSwing(far, false, System.nanoTime());
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 30, CFG);
+            assertTrue(outbound.isEmpty(), "Tier-2/3 far targets must skip swing animation");
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
 }

@@ -3,6 +3,8 @@ package dev.skyhorizons.farplayer;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
@@ -19,6 +21,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.LongPredicate;
 import java.util.function.ToIntFunction;
 
 // O(P) region-thread-safe spatial index and shared packet cache for online far-player targets.
@@ -53,8 +56,13 @@ public final class FarPlayerIndex {
         ClientboundSetEntityDataPacket metaPacket,
         ClientboundUpdateAttributesPacket scalePacket,
         ItemStack[] equipment,
-        ClientboundRotateHeadPacket headPacket
-    ) {}
+        ClientboundRotateHeadPacket headPacket,
+        TargetState owner
+    ) {
+        int swingSeq() { return owner.swingSeq; }
+        long swingAtNanos() { return owner.swingAtNanos; }
+        Packet<? super ClientGamePacketListener> swingPacket() { return owner.swingPacket; }
+    }
 
     private static final class TargetState {
         final UUID uuid;
@@ -65,6 +73,12 @@ public final class FarPlayerIndex {
         volatile UUID worldUid;
         volatile long cellKey;
         volatile boolean indexed;
+        volatile int swingSeq;
+        volatile int swingHand = -1;
+        volatile long swingAtNanos;
+        volatile Packet<? super ClientGamePacketListener> swingPacket;
+        Packet<? super ClientGamePacketListener> mainSwingCache;
+        Packet<? super ClientGamePacketListener> offSwingCache;
 
         TargetState(UUID uuid, int replicaId) {
             this.uuid = uuid;
@@ -277,10 +291,35 @@ public final class FarPlayerIndex {
             uuid, state.replicaId, worldUid,
             x, y, z, yaw, pitch, yawByte, pitchByte, headYawByte, onGround,
             flags, livingFlags, pose, skinParts, mainHand, scale, metaHash, equipHash, hasEquip,
-            metaPacket, scalePacket, equipment, headPacket
+            metaPacket, scalePacket, equipment, headPacket, state
         );
         state.snapshot = next;
         updateCell(state, worldUid, cellKey(x, z));
+    }
+
+    // Lock-free, zero-allocation (after first swing per hand) Netty-thread swing recorder.
+    public void recordSwing(UUID uuid, boolean offHand) {
+        recordSwing(uuid, offHand, System.nanoTime());
+    }
+
+    void recordSwing(UUID uuid, boolean offHand, long nowNanos) {
+        if (uuid == null) return;
+        TargetState state = targets.get(uuid);
+        if (state == null) return;
+        int hand = offHand ? 1 : 0;
+        if (state.swingHand == hand && nowNanos - state.swingAtNanos < 50_000_000L) return;
+        Packet<? super ClientGamePacketListener> packet;
+        if (offHand) {
+            packet = state.offSwingCache;
+            if (packet == null) packet = state.offSwingCache = FarPlayerPackets.swingPacket(state.replicaId, true);
+        } else {
+            packet = state.mainSwingCache;
+            if (packet == null) packet = state.mainSwingCache = FarPlayerPackets.swingPacket(state.replicaId, false);
+        }
+        state.swingHand = hand;
+        state.swingAtNanos = nowNanos;
+        state.swingPacket = packet;
+        state.swingSeq = state.swingSeq + 1;
     }
 
     public boolean hasTargetsInWorld(UUID worldUid) {
@@ -326,7 +365,7 @@ public final class FarPlayerIndex {
             uuid, state.replicaId, worldUid,
             x, y, z, yaw, pitch, yawByte, pitchByte, headYawByte, onGround,
             flags, livingFlags, pose, skinParts, mainHand, scale, metaHash, equipHash, hasEquipment,
-            metaPacket, scalePacket, equipment != null ? equipment : EMPTY_EQUIPMENT, headPacket
+            metaPacket, scalePacket, equipment != null ? equipment : EMPTY_EQUIPMENT, headPacket, state
         );
         state.snapshot = next;
         updateCell(state, worldUid, cellKey(x, z));
@@ -375,18 +414,28 @@ public final class FarPlayerIndex {
     int nearestInto(UUID worldUid, UUID viewerUuid, double vx, double vz,
                     double minDistSq, double maxDistance, int limit, Predicate<UUID> eligible,
                     Snapshot[] outSnaps, double[] outDistSq) {
-        if (limit <= 0 || maxDistance <= 0.0 || worldUid == null) return 0;
+        return nearestInto(worldUid, viewerUuid, vx, vz, minDistSq, maxDistance, maxDistance, limit,
+            eligible, null, null, outSnaps, outDistSq);
+    }
+
+    int nearestInto(UUID worldUid, UUID viewerUuid, double vx, double vz,
+                    double minDistSq, double enterMaxDistance, double exitMaxDistance, int limit,
+                    Predicate<UUID> eligible, Predicate<UUID> active, LongPredicate chunkLoaded,
+                    Snapshot[] outSnaps, double[] outDistSq) {
+        if (limit <= 0 || enterMaxDistance <= 0.0 || worldUid == null) return 0;
         WorldGrid grid = worldGrids.get(worldUid);
         if (grid == null) return 0;
 
         int cap = Math.min(limit, Math.min(outSnaps.length, outDistSq.length));
         if (cap <= 0) return 0;
 
-        double maxDistSq = maxDistance * maxDistance;
-        int minCx = Mth.floor(vx - maxDistance) >> CELL_SHIFT;
-        int maxCx = Mth.floor(vx + maxDistance) >> CELL_SHIFT;
-        int minCz = Mth.floor(vz - maxDistance) >> CELL_SHIFT;
-        int maxCz = Mth.floor(vz + maxDistance) >> CELL_SHIFT;
+        double queryMaxDistance = Math.max(enterMaxDistance, exitMaxDistance);
+        double enterMaxDistSq = enterMaxDistance * enterMaxDistance;
+        double exitMaxDistSq = queryMaxDistance * queryMaxDistance;
+        int minCx = Mth.floor(vx - queryMaxDistance) >> CELL_SHIFT;
+        int maxCx = Mth.floor(vx + queryMaxDistance) >> CELL_SHIFT;
+        int minCz = Mth.floor(vz - queryMaxDistance) >> CELL_SHIFT;
+        int maxCz = Mth.floor(vz + queryMaxDistance) >> CELL_SHIFT;
 
         var cells = grid.cells;
         if (cells.isEmpty()) return 0;
@@ -404,7 +453,9 @@ public final class FarPlayerIndex {
                     double dx = snap.x - vx;
                     double dz = snap.z - vz;
                     double distSq = dx * dx + dz * dz;
-                    if (distSq < minDistSq || distSq > maxDistSq) continue;
+                    if (distSq < minDistSq || distSq > exitMaxDistSq) continue;
+                    if (distSq > enterMaxDistSq && (active == null || !active.test(targetId))) continue;
+                    if (chunkLoaded != null && !chunkLoaded.test(chunkKey(Mth.floor(snap.x) >> 4, Mth.floor(snap.z) >> 4))) continue;
                     if (count == cap && distSq >= outDistSq[cap - 1]) continue;
                     // In-place insertion into ascending top-K array (K is small, typically <= 32).
                     int pos = count < cap ? count++ : cap - 1;

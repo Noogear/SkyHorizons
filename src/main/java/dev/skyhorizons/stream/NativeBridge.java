@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
 
 public final class NativeBridge extends ChannelDuplexHandler {
     public static final String NAME = "skyhorizons";
@@ -35,6 +36,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
     private final SkyHorizons plugin;
     private final HorizonPacer pacer;
     public final FarPlayerTracker farPlayers = new FarPlayerTracker();
+    private final LongPredicate chunkLoaded;
     private volatile int nativeRadius, advertised, target, client = 96;
     private int farTrackingRange = -1;
     private int farFallbackRadius;
@@ -48,6 +50,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
 
     // Netty-driven session state (eliminates 1-tick EntityScheduler polling and cross-thread lambda churn).
     private volatile UUID playerUuid;
+    private volatile int selfEntityId = -1;
     private volatile ServerLevel sessionLevel;
     private volatile ChunkSource sessionSource;
     private volatile UUID sessionWorldUid;
@@ -63,6 +66,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
     public NativeBridge(SkyHorizons plugin) {
         this.plugin = plugin;
         pacer = new HorizonPacer(plugin);
+        chunkLoaded = pacer.view::hasChunk;
     }
 
     // Package-private test helper for verifying same-dimension vs cross-dimension respawn resets.
@@ -90,10 +94,11 @@ public final class NativeBridge extends ChannelDuplexHandler {
         }
     }
 
-    public void bindSession(UUID uuid, ServerLevel level, ChunkSource source,
+    public void bindSession(UUID uuid, int entityId, ServerLevel level, ChunkSource source,
                             double x, double z, int permittedDist, int vanillaDist) {
         if (context == null || context.isRemoved()) return;
         this.playerUuid = uuid;
+        this.selfEntityId = entityId;
         this.sessionLevel = level;
         this.sessionSource = source;
         this.sessionWorldUid = level != null ? level.uuid : null;
@@ -238,6 +243,14 @@ public final class NativeBridge extends ChannelDuplexHandler {
         } else if (msg instanceof ServerboundClientInformationPacket info && info.information().viewDistance() >= 2) {
             client = info.information().viewDistance();
             pacer.wake();
+        } else {
+            int swingHand = FarPlayerPackets.inboundSwingHand(msg);
+            if (swingHand >= 0) {
+                UUID uuid = playerUuid;
+                if (uuid != null && plugin.settings.farPlayers().enabled()) {
+                    plugin.farPlayers.recordSwing(uuid, swingHand == 1);
+                }
+            }
         }
         ctx.fireChannelRead(msg);
     }
@@ -294,6 +307,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
             if (remove != null) return FarPlayerPackets.bundle(List.of(remove, add));
         } else if (msg instanceof ClientboundRemoveEntitiesPacket remove) {
             farPlayers.onOutboundRemoveEntities(remove);
+
         } else if (msg instanceof ClientboundBlockUpdatePacket update) {
             var bp = update.getPos();
             pacer.notifyBlockChange(bp.getX(), bp.getY(), bp.getZ(), update.getBlockState());
@@ -362,6 +376,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
             farPlayers.reset(ctx, true, true);
             target = advertised = 0;
         } else if (msg instanceof ClientboundLoginPacket login) {
+            selfEntityId = login.playerId();
             networkDimension = login.commonPlayerSpawnInfo().dimension();
             nativeRadius = advertised = login.chunkRadius();
             recomputeFarMinDist();
@@ -374,6 +389,14 @@ public final class NativeBridge extends ChannelDuplexHandler {
                     } catch (ReflectiveOperationException e) {
                         plugin.getLogger().warning("Using post-login radius update: " + e);
                     }
+                }
+            }
+        } else if (selfEntityId >= 0) {
+            int swingHand = FarPlayerPackets.outboundSelfSwingHand(msg, selfEntityId);
+            if (swingHand >= 0) {
+                UUID uuid = playerUuid;
+                if (uuid != null && plugin.settings.farPlayers().enabled()) {
+                    plugin.farPlayers.recordSwing(uuid, swingHand == 1);
                 }
             }
         }
@@ -390,7 +413,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
             advertised = radius;
         }
         // Player coordinates may advance before the client receives its new cache center.
-        pacer.tick(context, source, center == null ? x : center.getX(), center == null ? z : center.getZ(), target, nativeRadius, direction);
+        pacer.tick(context, source, center == null ? x : center.getX(), center == null ? z : center.getZ(), target, nativeRadius, direction, farPlayers);
     }
 
     private void recomputeFarMinDist() {
@@ -408,7 +431,22 @@ public final class NativeBridge extends ChannelDuplexHandler {
     public void tickFarPlayers(FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
                         double vx, double vz, int horizonChunks, long tick, Settings.FarPlayers config) {
         int horizonBlocks = horizonChunks <= 0 ? 0 : horizonChunks << 4;
-        farPlayers.sync(context, index, viewerUuid, worldUid, vx, vz, horizonBlocks, farMinDistSq, tick, config);
+        farPlayers.sync(context, index, viewerUuid, worldUid, vx, vz, horizonBlocks, farMinDistSq, chunkLoaded, tick, config);
+    }
+
+    public void setFarPlayerHidden(UUID targetUuid, boolean hidden) {
+        if (!hidden) {
+            farPlayers.setHidden(targetUuid, false);
+            return;
+        }
+        farPlayers.setHidden(targetUuid, true);
+        if (farPlayers.activeCount() == 0) return;
+        var ctx = context;
+        if (ctx != null && !ctx.isRemoved()) {
+            ctx.executor().execute(() -> {
+                if (!ctx.isRemoved()) farPlayers.despawnIfHidden(ctx, targetUuid);
+            });
+        }
     }
 
     public void teleport() {

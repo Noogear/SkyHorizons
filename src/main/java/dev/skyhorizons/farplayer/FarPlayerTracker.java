@@ -18,6 +18,7 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 
 // Per-viewer Netty-thread tracker for far-player replicas.
@@ -34,6 +35,8 @@ public final class FarPlayerTracker {
     static final double POS_DEADBAND_SQ = 0.25 * 0.25; // 0.25 blocks
     static final int ROT_DEADBAND = 4;                 // ~5.6 degrees in packed byte units
     static final double SCALE_DEADBAND = 0.01;         // Ignore tiny floating-point scale noise
+    static final double EXIT_HYSTERESIS = 16.0;        // 1-chunk exit hysteresis at maxDistance boundary
+    static final long SWING_MAX_AGE_NANOS = 400_000_000L;
 
     private static final class TrackedReplica {
         final UUID uuid;
@@ -49,6 +52,7 @@ public final class FarPlayerTracker {
         long sentMetaHash;
         long sentEquipHash;
         ItemStack[] sentEquipment;
+        int sentSwingSeq;
         long nextSyncTick;
 
         TrackedReplica(FarPlayerIndex.Snapshot snap, long nextSyncTick) {
@@ -68,6 +72,7 @@ public final class FarPlayerTracker {
             this.sentSkinParts = snap.skinParts();
             this.sentMainHand = snap.mainHand();
             this.sentMetaHash = snap.metaHash();
+            this.sentSwingSeq = snap.swingSeq();
             this.nextSyncTick = nextSyncTick;
         }
     }
@@ -80,6 +85,7 @@ public final class FarPlayerTracker {
     private final IntOpenHashSet activeReplicaIds = new IntOpenHashSet(16);
     private final Object2ObjectOpenHashMap<UUID, FarPlayerIndex.Snapshot> desiredScratch = new Object2ObjectOpenHashMap<>(32);
     private final Predicate<UUID> eligiblePredicate = this::isEligible;
+    private final Predicate<UUID> activePredicate = active::containsKey;
 
     private FarPlayerIndex.Snapshot[] candidateSnaps = new FarPlayerIndex.Snapshot[32];
     private double[] candidateDistSq = new double[32];
@@ -115,6 +121,49 @@ public final class FarPlayerTracker {
     public void setHidden(UUID targetUuid, boolean hidden) {
         if (hidden) hiddenTargets.add(targetUuid);
         else hiddenTargets.remove(targetUuid);
+    }
+
+    // EventLoop-only immediate despawn if the target is still marked hidden (safe against hide->show races).
+    public void despawnIfHidden(ChannelHandlerContext ctx, UUID targetUuid) {
+        if (!hiddenTargets.contains(targetUuid)) return;
+        TrackedReplica replica = active.remove(targetUuid);
+        if (replica == null) return;
+        activeReplicaIds.remove(replica.replicaId);
+        activeCount = active.size();
+        if (ctx != null && !ctx.isRemoved()) {
+            ctx.writeAndFlush(FarPlayerPackets.removeEntities(replica.replicaId));
+            removePacketsSent++;
+            packetsSent++;
+        }
+    }
+
+    boolean isHiddenForTest(UUID targetUuid) {
+        return hiddenTargets.contains(targetUuid);
+    }
+
+    // EventLoop-only batched eviction when horizon chunks are unloaded outside the viewer's radius.
+    public boolean evictWithoutChunk(ChannelHandlerContext ctx, LongPredicate chunkLoaded) {
+        if (active.isEmpty() || chunkLoaded == null) return false;
+        IntArrayList toRemove = null;
+        var it = active.object2ObjectEntrySet().fastIterator();
+        while (it.hasNext()) {
+            TrackedReplica tracked = it.next().getValue();
+            long chunkPos = ((Mth.floor(tracked.sentX) >> 4) & 0xffffffffL) | ((long) (Mth.floor(tracked.sentZ) >> 4) << 32);
+            if (!chunkLoaded.test(chunkPos)) {
+                it.remove();
+                activeReplicaIds.remove(tracked.replicaId);
+                if (toRemove == null) toRemove = new IntArrayList(4);
+                toRemove.add(tracked.replicaId);
+            }
+        }
+        if (toRemove == null) return false;
+        activeCount = active.size();
+        if (ctx != null && !ctx.isRemoved()) {
+            ctx.write(FarPlayerPackets.removeEntities(toRemove));
+            removePacketsSent++;
+            packetsSent++;
+        }
+        return true;
     }
 
     public boolean hasActiveReplicas() {
@@ -161,6 +210,7 @@ public final class FarPlayerTracker {
         IntArrayList toRemove = null;
         for (UUID uuid : packet.profileIds()) {
             knownProfiles.remove(uuid);
+            hiddenTargets.remove(uuid);
             TrackedReplica replica = active.remove(uuid);
             if (replica != null) {
                 activeReplicaIds.remove(replica.replicaId);
@@ -184,6 +234,12 @@ public final class FarPlayerTracker {
 
     public void sync(ChannelHandlerContext ctx, FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
               double vx, double vz, int horizonBlocks, double minDistSq, long tick, Settings.FarPlayers config) {
+        sync(ctx, index, viewerUuid, worldUid, vx, vz, horizonBlocks, minDistSq, null, tick, config);
+    }
+
+    public void sync(ChannelHandlerContext ctx, FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
+              double vx, double vz, int horizonBlocks, double minDistSq, LongPredicate chunkLoaded,
+              long tick, Settings.FarPlayers config) {
         if (ctx == null || ctx.isRemoved()) return;
         if (config == null || !config.enabled() || worldUid == null || horizonBlocks <= 0) {
             despawnAll(ctx, false);
@@ -196,9 +252,11 @@ public final class FarPlayerTracker {
             candidateDistSq = new double[limit];
         }
 
-        double maxDist = Math.min(config.maxDistance(), horizonBlocks);
+        double enterMaxDist = Math.min(config.maxDistance(), horizonBlocks);
+        double exitMaxDist = active.isEmpty() ? enterMaxDist : Math.min(config.maxDistance() + EXIT_HYSTERESIS, horizonBlocks);
         int candidateCount = index.nearestInto(
-            worldUid, viewerUuid, vx, vz, minDistSq, maxDist, limit, eligiblePredicate,
+            worldUid, viewerUuid, vx, vz, minDistSq, enterMaxDist, exitMaxDist, limit,
+            eligiblePredicate, active.isEmpty() ? null : activePredicate, chunkLoaded,
             candidateSnaps, candidateDistSq
         );
 
@@ -251,7 +309,7 @@ public final class FarPlayerTracker {
 
             if (tick < tracked.nextSyncTick) continue;
             tracked.nextSyncTick = tick + cadence;
-            if (updateReplica(ctx, snap, tracked)) {
+            if (updateReplica(ctx, snap, tracked, viewerDistSq)) {
                 wrote = true;
             } else {
                 suppressedUpdates++;
@@ -284,7 +342,7 @@ public final class FarPlayerTracker {
         packetsSent++;
     }
 
-    private boolean updateReplica(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap, TrackedReplica tracked) {
+    private boolean updateReplica(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap, TrackedReplica tracked, double viewerDistSq) {
         boolean sentAny = false;
         double dx = snap.x() - tracked.sentX;
         double dy = snap.y() - tracked.sentY;
@@ -385,6 +443,20 @@ public final class FarPlayerTracker {
             tracked.sentEquipment = snap.equipment();
             tracked.sentEquipHash = snap.equipHash();
         }
+
+        int swingSeq = snap.swingSeq();
+        if (swingSeq != tracked.sentSwingSeq) {
+            tracked.sentSwingSeq = swingSeq;
+            if (viewerDistSq <= TIER1_MAX_DIST * TIER1_MAX_DIST
+                && System.nanoTime() - snap.swingAtNanos() <= SWING_MAX_AGE_NANOS) {
+                var swingPkt = snap.swingPacket();
+                if (swingPkt != null) {
+                    ctx.write(swingPkt);
+                    packetsSent++;
+                    sentAny = true;
+                }
+            }
+        }
         return sentAny;
     }
 
@@ -395,7 +467,10 @@ public final class FarPlayerTracker {
     public void reset(ChannelHandlerContext ctx, boolean clientClearsEntities, boolean clearProfiles) {
         nativePlayers.clear();
         nativeEntityIds.clear();
-        if (clearProfiles) knownProfiles.clear();
+        if (clearProfiles) {
+            knownProfiles.clear();
+            hiddenTargets.clear();
+        }
         despawnAll(ctx, clientClearsEntities);
     }
 

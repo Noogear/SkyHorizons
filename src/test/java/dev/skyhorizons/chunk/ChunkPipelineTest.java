@@ -483,4 +483,34 @@ class ChunkPipelineTest {
         statuses.add(net.minecraft.nbt.StringTag.valueOf("minecraft:light"));
         assertFalse(SkyChunkEncoder.isBiomeOnlyRetrogen(tag));
     }
+
+    @Test void decodeWirePayloadHandlesRawUncompressedAndCompressedModes() {
+        byte[] packetId = {0x27};
+        byte[] body = new byte[512];
+        for (int i = 0; i < body.length; i++) body[i] = (byte) ((i >>> 3) & 7);
+        ByteBuf full = Unpooled.buffer(packetId.length + body.length);
+        try {
+            full.writeBytes(packetId).writeBytes(body);
+
+            // 1. Raw mode (threshold < 0)
+            byte[] rawWire = ChunkFrame.encodeWire(full, -1, 4);
+            assertArrayEquals(body, ChunkFrame.decodeWirePayload(rawWire, -1, packetId.length));
+
+            // 2. Compression enabled, below threshold (VarInt(0) uncompressed frame)
+            byte[] belowWire = ChunkFrame.encodeWire(full, 1024, 4);
+            assertEquals(0, belowWire[0]);
+            assertArrayEquals(body, ChunkFrame.decodeWirePayload(belowWire, 1024, packetId.length));
+
+            // 3. Compression enabled, above threshold (VarInt(len) + zlib stream)
+            byte[] compWire = ChunkFrame.encodeWire(full, 256, 4);
+            assertTrue(compWire.length < full.readableBytes(), "Expected zlib compression to shrink payload");
+            assertArrayEquals(body, ChunkFrame.decodeWirePayload(compWire, 256, packetId.length));
+
+            // 4. Lazy frame weight counts only wire + overhead when packet == null
+            var lazyFrame = new ChunkFrame(null, full.readableBytes(), 256, packetId.length, compWire, 99L, true);
+            assertEquals(compWire.length + 256, lazyFrame.weight());
+        } finally {
+            full.release();
+        }
+    }
 }
