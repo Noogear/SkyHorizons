@@ -4,31 +4,32 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
-import it.unimi.dsi.fastutil.shorts.ShortOpenHashSet;
+import it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap;
+import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.ArrayList;
 import java.util.List;
 
-// Per-window coalesced block-change buffer with count and consecutive-window circuit breakers.
+// Per-window coalesced block-change buffer storing exact BlockStates for zero-main-thread packet synthesis.
 public final class BlockDeltaBuffer {
     static final int MAX_TRACKED_CHUNKS = 4096;
     static final int MAX_STREAK_CHUNKS = 8192;
 
     enum Result { QUEUED, TRIPPED, IGNORED }
 
-    record Batch(long chunkPos, Int2ObjectOpenHashMap<ShortOpenHashSet> sections, int totalBlocks) {}
+    record Batch(long chunkPos, Int2ObjectOpenHashMap<Short2ObjectOpenHashMap<BlockState>> sections, int totalBlocks) {}
 
     private static final class Entry {
-        final Int2ObjectOpenHashMap<ShortOpenHashSet> sections = new Int2ObjectOpenHashMap<>(2);
+        final Int2ObjectOpenHashMap<Short2ObjectOpenHashMap<BlockState>> sections = new Int2ObjectOpenHashMap<>(2);
         int count;
 
-        void add(int sectionY, short localPos) {
-            var set = sections.get(sectionY);
-            if (set == null) {
-                set = new ShortOpenHashSet(8);
-                sections.put(sectionY, set);
+        void put(int sectionY, short localPos, BlockState state) {
+            var map = sections.get(sectionY);
+            if (map == null) {
+                map = new Short2ObjectOpenHashMap<>(8);
+                sections.put(sectionY, map);
             }
-            if (set.add(localPos)) count++;
+            if (map.put(localPos, state) == null) count++;
         }
     }
 
@@ -47,11 +48,11 @@ public final class BlockDeltaBuffer {
         this.maxConsecutiveWindows = maxConsecutiveWindows;
     }
 
-    Result record(long chunkPos, int sectionY, short localPos) {
-        if (maxBlocksPerChunk <= 0) return Result.IGNORED;
+    Result record(long chunkPos, int sectionY, short localPos, BlockState state) {
+        if (maxBlocksPerChunk <= 0 || state == null) return Result.IGNORED;
         Entry entry = getOrCreate(chunkPos);
         if (entry == null) return Result.TRIPPED;
-        entry.add(sectionY, localPos);
+        entry.put(sectionY, localPos, state);
         if (entry.count > maxBlocksPerChunk) {
             pending.remove(chunkPos);
             return Result.TRIPPED;
@@ -59,12 +60,15 @@ public final class BlockDeltaBuffer {
         return Result.QUEUED;
     }
 
-    Result recordSection(long chunkPos, int sectionY, short[] positions) {
-        if (maxBlocksPerChunk <= 0 || positions == null || positions.length == 0) return Result.IGNORED;
+    Result recordSection(long chunkPos, int sectionY, short[] positions, BlockState[] states) {
+        if (maxBlocksPerChunk <= 0 || positions == null || states == null
+            || positions.length == 0 || positions.length != states.length) return Result.IGNORED;
         Entry entry = getOrCreate(chunkPos);
         if (entry == null) return Result.TRIPPED;
-        for (short localPos : positions) {
-            entry.add(sectionY, localPos);
+        for (int i = 0; i < positions.length; i++) {
+            BlockState state = states[i];
+            if (state == null) continue;
+            entry.put(sectionY, positions[i], state);
             if (entry.count > maxBlocksPerChunk) {
                 pending.remove(chunkPos);
                 return Result.TRIPPED;

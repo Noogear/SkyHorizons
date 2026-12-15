@@ -5,6 +5,7 @@ import dev.skyhorizons.SkyHorizons;
 import dev.skyhorizons.chunk.ChunkSource;
 import dev.skyhorizons.command.StatsFormatter;
 import dev.skyhorizons.farplayer.FarPlayerIndex;
+import dev.skyhorizons.farplayer.FarPlayerPackets;
 import dev.skyhorizons.farplayer.FarPlayerTracker;
 import dev.skyhorizons.nms.PacketAccess;
 
@@ -16,10 +17,16 @@ import net.minecraft.network.protocol.common.ServerboundClientInformationPacket;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Relative;
 import net.minecraft.world.level.Level;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 public final class NativeBridge extends ChannelDuplexHandler {
     public static final String NAME = "skyhorizons";
@@ -39,6 +46,20 @@ public final class NativeBridge extends ChannelDuplexHandler {
     private boolean inNativeBatch;
     private int suppressedInBatch;
 
+    // Netty-driven session state (eliminates 1-tick EntityScheduler polling and cross-thread lambda churn).
+    private volatile UUID playerUuid;
+    private volatile ServerLevel sessionLevel;
+    private volatile ChunkSource sessionSource;
+    private volatile UUID sessionWorldUid;
+    private volatile int permittedDistance;
+    private volatile int vanillaSendDistance = 2;
+    private double playerX, playerZ;
+    private double lastTickX, lastTickZ;
+    private boolean hasLastTickPos;
+    private ChunkSource lastTickSource;
+    private long farTickCounter;
+    private ScheduledFuture<?> nettyTickTask;
+
     public NativeBridge(SkyHorizons plugin) {
         this.plugin = plugin;
         pacer = new HorizonPacer(plugin);
@@ -55,9 +76,110 @@ public final class NativeBridge extends ChannelDuplexHandler {
     }
 
     @Override public void handlerRemoved(ChannelHandlerContext ctx) {
+        cancelNettyTick();
         removeFlushConsolidation(ctx.pipeline());
         pacer.reset(ctx, true);
         farPlayers.reset(ctx, true, true);
+    }
+
+    private void cancelNettyTick() {
+        var task = nettyTickTask;
+        if (task != null) {
+            task.cancel(false);
+            nettyTickTask = null;
+        }
+    }
+
+    public void bindSession(UUID uuid, ServerLevel level, ChunkSource source,
+                            double x, double z, int permittedDist, int vanillaDist) {
+        if (context == null || context.isRemoved()) return;
+        this.playerUuid = uuid;
+        this.sessionLevel = level;
+        this.sessionSource = source;
+        this.sessionWorldUid = level != null ? level.uuid : null;
+        this.permittedDistance = permittedDist;
+        this.vanillaSendDistance = Math.max(2, vanillaDist);
+        this.playerX = x;
+        this.playerZ = z;
+        this.lastTickX = x;
+        this.lastTickZ = z;
+        this.hasLastTickPos = true;
+        this.lastTickSource = source;
+        this.farTickCounter = Math.floorMod(uuid.hashCode(), FarPlayerTracker.TIER1_TICKS);
+        updateFarTrackingRange(source != null ? source.playerTrackingRange : 0, this.vanillaSendDistance);
+        pacer.wake();
+        if (nettyTickTask == null) {
+            nettyTickTask = context.executor().scheduleAtFixedRate(this::nettyTick, 50L, 50L, TimeUnit.MILLISECONDS);
+        }
+        nettyTick();
+    }
+
+    public void updateSessionWorld(ServerLevel level, ChunkSource source,
+                                   double x, double z, int permittedDist, int vanillaDist) {
+        if (context == null || context.isRemoved()) return;
+        this.sessionLevel = level;
+        this.sessionSource = source;
+        this.sessionWorldUid = level != null ? level.uuid : null;
+        this.permittedDistance = permittedDist;
+        this.vanillaSendDistance = Math.max(2, vanillaDist);
+        this.playerX = x;
+        this.playerZ = z;
+        this.hasLastTickPos = false;
+        this.lastTickSource = source;
+        updateFarTrackingRange(source != null ? source.playerTrackingRange : 0, this.vanillaSendDistance);
+        pacer.wake();
+    }
+
+    public void updateSessionPermission(int permittedDist, int vanillaDist) {
+        this.permittedDistance = permittedDist;
+        int v = Math.max(2, vanillaDist);
+        if (v != this.vanillaSendDistance) {
+            this.vanillaSendDistance = v;
+            var src = sessionSource;
+            updateFarTrackingRange(src != null ? src.playerTrackingRange : 0, v);
+        }
+        pacer.wake();
+    }
+
+    private void nettyTick() {
+        var ctx = context;
+        if (ctx == null || ctx.isRemoved() || !ctx.channel().isActive() || plugin.isStopped()) {
+            cancelNettyTick();
+            return;
+        }
+        UUID uuid = playerUuid;
+        if (uuid == null) return;
+
+        ChunkSource src = sessionSource;
+        ServerLevel lvl = sessionLevel;
+        if (lvl != null && (src == null || src.closed)) {
+            src = plugin.worldSource(lvl);
+            sessionSource = src;
+            updateFarTrackingRange(src != null ? src.playerTrackingRange : 0, vanillaSendDistance);
+        }
+        int vanilla = nativeRadius > 0 ? nativeRadius : vanillaSendDistance;
+        int horizonTarget = Math.min(permittedDistance, Math.max(2, client));
+        int cx = center != null ? center.getX() : (Mth.floor(playerX) >> 4);
+        int cz = center != null ? center.getZ() : (Mth.floor(playerZ) >> 4);
+
+        if (!pacer.canSkipTick(src, cx, cz, src == null ? 0 : horizonTarget, vanilla)) {
+            int dir = (!hasLastTickPos || src != lastTickSource)
+                ? 0 : ChunkOrder.direction(playerX - lastTickX, playerZ - lastTickZ);
+            lastTickX = playerX;
+            lastTickZ = playerZ;
+            hasLastTickPos = true;
+            lastTickSource = src;
+            tick(src, cx, cz, horizonTarget, vanilla, dir);
+        }
+
+        Settings.FarPlayers fpConfig = plugin.settings.farPlayers();
+        long currentFarTick = ++farTickCounter;
+        if (fpConfig.enabled() && (currentFarTick % FarPlayerTracker.TIER1_TICKS == 0)) {
+            UUID worldUid = src == null ? null : sessionWorldUid;
+            if (farPlayers.hasActiveReplicas() || (worldUid != null && plugin.farPlayers.hasTargetsInWorld(worldUid))) {
+                tickFarPlayers(plugin.farPlayers, uuid, worldUid, playerX, playerZ, horizonTarget, currentFarTick, fpConfig);
+            }
+        }
     }
 
     public void joined() {
@@ -87,20 +209,33 @@ public final class NativeBridge extends ChannelDuplexHandler {
         return ctx != null && ctx.isRemoved();
     }
 
-    public boolean canSkipTick(ChunkSource source, int x, int z, int horizon, int vanilla) {
-        return pacer.canSkipTick(source, center == null ? x : center.getX(), center == null ? z : center.getZ(),
-            source == null ? 0 : horizon, nativeRadius > 0 ? nativeRadius : vanilla);
-    }
-
     @Override public void channelRead(ChannelHandlerContext ctx, Object msg) {
-        if (msg instanceof ServerboundPongPacket pong && pacer.link.acknowledge(pong.getId())) {
+        if (msg instanceof ServerboundMovePlayerPacket move) {
+            if (move.hasPosition()) {
+                double nx = move.getX(playerX), nz = move.getZ(playerZ);
+                if ((Mth.floor(nx) >> 4) != (Mth.floor(playerX) >> 4)
+                    || (Mth.floor(nz) >> 4) != (Mth.floor(playerZ) >> 4)) {
+                    pacer.wake();
+                }
+                playerX = nx;
+                playerZ = nz;
+            }
+        } else if (msg instanceof ServerboundPongPacket pong && pacer.link.acknowledge(pong.getId())) {
             pacer.wake();
             return;
-        }
-        if (farPlayers.isReplicaInteraction(msg)) {
+        } else if (farPlayers.hasActiveReplicas() && farPlayers.isReplicaInteraction(msg)) {
             return;
-        }
-        if (msg instanceof ServerboundClientInformationPacket info && info.information().viewDistance() >= 2) {
+        } else if (msg instanceof ServerboundMoveVehiclePacket vehicle) {
+            var vpos = PacketAccess.vehiclePosition(vehicle);
+            if (vpos != null) {
+                if ((Mth.floor(vpos.x) >> 4) != (Mth.floor(playerX) >> 4)
+                    || (Mth.floor(vpos.z) >> 4) != (Mth.floor(playerZ) >> 4)) {
+                    pacer.wake();
+                }
+                playerX = vpos.x;
+                playerZ = vpos.z;
+            }
+        } else if (msg instanceof ServerboundClientInformationPacket info && info.information().viewDistance() >= 2) {
             client = info.information().viewDistance();
             pacer.wake();
         }
@@ -133,16 +268,10 @@ public final class NativeBridge extends ChannelDuplexHandler {
                         if (i++ == index) break;
                         kept.add(prev);
                     }
-                    if (out instanceof Packet<?> packet) {
-                        @SuppressWarnings("unchecked")
-                        var typed = (Packet<? super ClientGamePacketListener>) packet;
-                        kept.add(typed);
-                    }
+                    appendBundleOutput(kept, out);
                 }
-            } else if (out instanceof Packet<?> packet) {
-                @SuppressWarnings("unchecked")
-                var typed = (Packet<? super ClientGamePacketListener>) packet;
-                kept.add(typed);
+            } else {
+                appendBundleOutput(kept, out);
             }
             index++;
         }
@@ -150,18 +279,29 @@ public final class NativeBridge extends ChannelDuplexHandler {
         return kept.isEmpty() ? null : new ClientboundBundlePacket(kept);
     }
 
+    @SuppressWarnings("unchecked")
+    private static void appendBundleOutput(List<Packet<? super ClientGamePacketListener>> kept, Object out) {
+        if (out instanceof ClientboundBundlePacket inner) {
+            for (var p : inner.subPackets()) kept.add(p);
+        } else if (out instanceof Packet<?> packet) {
+            kept.add((Packet<? super ClientGamePacketListener>) packet);
+        }
+    }
+
     private Object observe(ChannelHandlerContext ctx, Object msg) {
         if (msg instanceof ClientboundAddEntityPacket add) {
-            farPlayers.onOutboundAddEntity(ctx, add);
+            var remove = farPlayers.onOutboundAddEntity(add);
+            if (remove != null) return FarPlayerPackets.bundle(List.of(remove, add));
         } else if (msg instanceof ClientboundRemoveEntitiesPacket remove) {
             farPlayers.onOutboundRemoveEntities(remove);
         } else if (msg instanceof ClientboundBlockUpdatePacket update) {
             var bp = update.getPos();
-            pacer.notifyBlockChange(bp.getX(), bp.getY(), bp.getZ());
+            pacer.notifyBlockChange(bp.getX(), bp.getY(), bp.getZ(), update.getBlockState());
         } else if (msg instanceof ClientboundSectionBlocksUpdatePacket update) {
             var section = PacketAccess.sectionPos(update);
             if (section != null) {
-                pacer.notifySectionChange(section.x(), section.z(), section.y(), PacketAccess.sectionPositions(update));
+                pacer.notifySectionChange(section.x(), section.z(), section.y(),
+                    PacketAccess.sectionPositions(update), PacketAccess.sectionStates(update));
             }
         } else if (msg instanceof ClientboundLevelChunkWithLightPacket chunk) {
             long pos = PacketAccess.key(chunk);
@@ -182,6 +322,12 @@ public final class NativeBridge extends ChannelDuplexHandler {
             int suppressed = suppressedInBatch;
             suppressedInBatch = 0;
             if (suppressed > 0) return new ClientboundChunkBatchFinishedPacket(Math.max(0, finished.batchSize() - suppressed));
+        } else if (msg instanceof ClientboundPlayerPositionPacket posPkt) {
+            var pos = posPkt.change().position();
+            var rel = posPkt.relatives();
+            playerX = rel.contains(Relative.X) ? playerX + pos.x : pos.x;
+            playerZ = rel.contains(Relative.Z) ? playerZ + pos.z : pos.z;
+            pacer.wake();
         } else if (msg instanceof ClientboundSetChunkCacheCenterPacket update) {
             center = update;
             pacer.wake();

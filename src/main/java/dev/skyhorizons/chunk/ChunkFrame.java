@@ -180,6 +180,14 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
             return new EmptyTemplate(rawBytes, idLength);
         }
 
+        public static EmptyTemplate uncompressed(ByteBuf data, int idLength) {
+            int len = data.readableBytes();
+            byte[] frame = new byte[len + 1];
+            frame[0] = 0; // VarInt(0) uncompressed marker for threshold >= 0
+            data.getBytes(data.readerIndex(), frame, 1, len);
+            return new EmptyTemplate(frame, idLength + 1);
+        }
+
         private EmptyTemplate(byte[] rawBytes, int idLength) {
             this.wire = rawBytes;
             this.coordinates = idLength;

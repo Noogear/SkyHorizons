@@ -44,8 +44,6 @@ import java.util.*;
 public final class SkyChunkEncoder {
     private static final String BLOCK_ENTITIES_TAG = "block_entities";
     private static final Types[] KEPT_HEIGHTMAPS = {Types.WORLD_SURFACE, Types.MOTION_BLOCKING};
-    private static final byte[] FULL = new byte[2048];
-    static { Arrays.fill(FULL, (byte) 0xff); }
 
     // Pre-resolved block entity actions for O(1) single-lookup dispatch on hot paths.
     private static final byte ACTION_KEEP = 0;
@@ -124,6 +122,8 @@ public final class SkyChunkEncoder {
     private final boolean hasSky;
     private final LevelChunkSection air;
     private int packetId = -1;
+    private int forgetPacketId = -1;
+    public final byte[] forgetPrefix;
     public final ChunkFrame empty;
     public ChunkFrame.EmptyTemplate airTemplate;
 
@@ -172,12 +172,55 @@ public final class SkyChunkEncoder {
         );
         GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> {
             if (type.equals(GamePacketTypes.CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT)) packetId = id;
+            else if (type.equals(GamePacketTypes.CLIENTBOUND_FORGET_LEVEL_CHUNK)) forgetPacketId = id;
         });
         if (packetId < 0) throw new IllegalStateException("Chunk packet ID unavailable");
+        if (forgetPacketId >= 0 && (threshold < 0 || threshold > 16)) {
+            var tmp = Unpooled.buffer(6);
+            try {
+                if (threshold >= 0) net.minecraft.network.VarInt.write(tmp, 0);
+                net.minecraft.network.VarInt.write(tmp, forgetPacketId);
+                byte[] prefix = new byte[tmp.readableBytes()];
+                tmp.readBytes(prefix);
+                forgetPrefix = prefix;
+            } finally {
+                tmp.release();
+            }
+        } else {
+            forgetPrefix = null;
+        }
+        empty = buildEmptyTemplate();
+    }
+
+
+    // Builds the shared empty-air chunk template starting from 0 heightmaps and Vanilla dual-zero light masks.
+    // Adds only the minimum client-visible heightmaps needed to cross the compression threshold for 9-level zlib,
+    // or falls back to 0 heightmaps when compression cannot be triggered (threshold exceeds max padded size).
+    private ChunkFrame buildEmptyTemplate() {
         var snapshot = new Snapshot(count);
-        Arrays.fill(snapshot.sky, hasSky ? new DataLayer(FULL) : new DataLayer());
-        Arrays.fill(snapshot.block, new DataLayer());
-        empty = pack(0, 0, snapshot, true);
+        if (threshold < 0) {
+            // Proxy/Velocity mode: 1 empty heightmap (~509 B) lets upstream proxy compress at default 256/512 thresholds.
+            snapshot.heights.put(Types.WORLD_SURFACE, emptyHeightmapArray());
+            return pack(0, 0, snapshot, true);
+        }
+        ChunkFrame candidate = pack(0, 0, snapshot, true);
+        if (candidate.bytes() >= threshold) return candidate;
+
+        long[] heightmap = emptyHeightmapArray();
+        for (Types type : Types.values()) {
+            if (!type.sendToClient()) continue;
+            snapshot.heights.put(type, heightmap);
+            candidate = pack(0, 0, snapshot, true);
+            if (candidate.bytes() >= threshold) return candidate;
+        }
+        snapshot.heights.clear();
+        return pack(0, 0, snapshot, true);
+    }
+
+    private long[] emptyHeightmapArray() {
+        int heightBits = net.minecraft.util.Mth.ceillog2(level.getHeight() + 1);
+        int valuesPerLong = 64 / heightBits;
+        return new long[(256 + valuesPerLong - 1) / valuesPerLong];
     }
 
     public boolean hasAntiXray() {
@@ -252,7 +295,7 @@ public final class SkyChunkEncoder {
         if (action == ACTION_KEEP) {
             var raw = entity.sanitizeSentNbt(blockEntityUpdateTag(entity, level.registryAccess()));
             if (raw != null && !raw.isEmpty()) {
-                tag = normalizeVolatileNbt(raw.copy());
+                tag = raw;
             }
         }
         snap.entities.add(new Entity(entity.getBlockPos().immutable(), type, tag == null || tag.isEmpty() ? null : tag));
@@ -437,7 +480,8 @@ public final class SkyChunkEncoder {
                 buf.writeByte((e.pos.getX() & 15) << 4 | (e.pos.getZ() & 15));
                 buf.writeShort(e.pos.getY());
                 entityCodec.encode(buf, e.type);
-                ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(buf, Optional.ofNullable(e.tag));
+                CompoundTag nbt = e.tag != null ? normalizeVolatileNbt(e.tag) : null;
+                ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(buf, Optional.ofNullable(nbt == null || nbt.isEmpty() ? null : nbt));
             }
             BitSet sky = new BitSet(), block = new BitSet(), darkSky = new BitSet(), darkBlock = new BitSet();
             PacketAccess.light(buf, sky, block, darkSky, darkBlock, lights(snap.sky, sky, darkSky),
@@ -446,6 +490,7 @@ public final class SkyChunkEncoder {
             if (template) {
                 if (threshold < 0) airTemplate = ChunkFrame.EmptyTemplate.raw(buf, start);
                 else if (bytes >= threshold) airTemplate = new ChunkFrame.EmptyTemplate(buf, start, airCompressionLevel);
+                else airTemplate = ChunkFrame.EmptyTemplate.uncompressed(buf, start);
             }
             long fingerprint = template ? ChunkFrame.AIR : ChunkFrame.fingerprint(buf);
             byte[] wire = template ? null : ChunkFrame.encodeWire(buf, threshold, chunkCompressionLevel);

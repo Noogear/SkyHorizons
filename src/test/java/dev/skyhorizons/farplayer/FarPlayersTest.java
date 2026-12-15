@@ -17,6 +17,8 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.HumanoidArm;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.phys.Vec3;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.Test;
@@ -30,7 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 class FarPlayersTest {
-    private static final Settings.FarPlayers CFG = new Settings.FarPlayers(true, 16, 512, 200);
+    private static final Settings.FarPlayers CFG = new Settings.FarPlayers(true, 16, 512, 200, 40);
 
     private static EmbeddedChannel newChannelWithTracker(FarPlayerTracker tracker, List<Object> outbound) {
         return new EmbeddedChannel(
@@ -43,7 +45,11 @@ class FarPlayersTest {
             new ChannelDuplexHandler() {
                 @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
                     if (msg instanceof ClientboundAddEntityPacket add) {
-                        tracker.onOutboundAddEntity(ctx, add);
+                        var remove = tracker.onOutboundAddEntity(add);
+                        if (remove != null) {
+                            ctx.write(FarPlayerPackets.bundle(List.of(remove, add)), promise);
+                            return;
+                        }
                     } else if (msg instanceof ClientboundRemoveEntitiesPacket rem) {
                         tracker.onOutboundRemoveEntities(rem);
                     } else if (msg instanceof ClientboundPlayerInfoRemovePacket rem) {
@@ -144,11 +150,15 @@ class FarPlayersTest {
             ch.writeOutbound(new ClientboundAddEntityPacket(
                 202, target, 40, 64, 0, 0f, 0f, EntityTypes.PLAYER, 0, Vec3.ZERO, 0.0
             ));
-            assertEquals(2, outbound.size(), "Expected RemoveEntities(replicaId) followed by native AddEntity");
-            var rem = assertInstanceOf(ClientboundRemoveEntitiesPacket.class, outbound.get(0));
+            assertEquals(1, outbound.size(), "Expected atomic BundlePacket(RemoveEntities(replicaId), native AddEntity)");
+            var handoffBundle = assertInstanceOf(ClientboundBundlePacket.class, outbound.getFirst());
+            List<Object> handoffSubs = new ArrayList<>();
+            handoffBundle.subPackets().forEach(handoffSubs::add);
+            assertEquals(2, handoffSubs.size());
+            var rem = assertInstanceOf(ClientboundRemoveEntitiesPacket.class, handoffSubs.get(0));
             assertEquals(1, rem.entityIds().size());
             assertEquals(snap.replicaId(), rem.entityIds().getInt(0));
-            assertInstanceOf(ClientboundAddEntityPacket.class, outbound.get(1));
+            assertInstanceOf(ClientboundAddEntityPacket.class, handoffSubs.get(1));
             assertFalse(tracker.isReplicaActive(target));
             assertTrue(tracker.isNativeTracked(target));
             assertEquals(1, tracker.removePacketsSent());
@@ -303,7 +313,7 @@ class FarPlayersTest {
             grantProfile(tracker, viewer);
             index.putSynthetic(viewer, world, 0, 64, 0, 0f, 0f, 0f, true, 1L, 1L, false);
 
-            var capCfg = new Settings.FarPlayers(true, 16, 512, 200);
+            var capCfg = new Settings.FarPlayers(true, 16, 512, 200, 40);
             tracker.sync(ctx, index, viewer, world, 0, 0, 512, 5, capCfg);
             assertEquals(16, tracker.activeCount());
             assertFalse(tracker.isReplicaActive(viewer));
@@ -325,6 +335,7 @@ class FarPlayersTest {
             assertEquals(16, settings.farPlayers().maxPerViewer());
             assertEquals(512, settings.farPlayers().maxDistance());
             assertEquals(200, settings.farPlayers().equipmentDistance());
+            assertEquals(40, settings.farPlayers().slowSampleTicks());
         } catch (Exception e) {
             fail(e);
         }
@@ -347,11 +358,29 @@ class FarPlayersTest {
             new ChannelDuplexHandler() {
                 @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
                     if (msg instanceof ClientboundBundlePacket bundle) {
+                        List<net.minecraft.network.protocol.Packet<? super ClientGamePacketListener>> rewritten = null;
+                        int idx = 0;
                         for (var sub : bundle.subPackets()) {
-                            if (sub instanceof ClientboundAddEntityPacket add) tracker.onOutboundAddEntity(ctx, add);
+                            ClientboundRemoveEntitiesPacket remove = null;
+                            if (sub instanceof ClientboundAddEntityPacket add) remove = tracker.onOutboundAddEntity(add);
                             else if (sub instanceof ClientboundRemoveEntitiesPacket rem) tracker.onOutboundRemoveEntities(rem);
                             else if (sub instanceof ClientboundPlayerInfoRemovePacket rem) tracker.onOutboundPlayerInfoRemove(ctx, rem);
+                            if (remove != null && rewritten == null) {
+                                rewritten = new ArrayList<>();
+                                int i = 0;
+                                for (var prev : bundle.subPackets()) {
+                                    if (i++ == idx) break;
+                                    rewritten.add(prev);
+                                }
+                            }
+                            if (rewritten != null) {
+                                if (remove != null) rewritten.add(remove);
+                                rewritten.add(sub);
+                            }
+                            idx++;
                         }
+                        ctx.write(rewritten == null ? bundle : new ClientboundBundlePacket(rewritten), promise);
+                        return;
                     }
                     ctx.write(msg, promise);
                 }
@@ -378,14 +407,18 @@ class FarPlayersTest {
             assertEquals(0, tracker.removePacketsSent());
             outbound.clear();
 
-            // Bundle with AddEntity for targetWithReplica -> emits exactly 1 RemoveEntities(replicaId) BEFORE the bundle.
+            // Bundle with AddEntity for targetWithReplica -> inserts RemoveEntities(replicaId) atomically inside the same bundle before AddEntity.
             var addWithReplica = new ClientboundAddEntityPacket(
                 302, targetWithReplica, 30, 64, 0, 0f, 0f, EntityTypes.PLAYER, 0, Vec3.ZERO, 0.0);
             ch.writeOutbound(new ClientboundBundlePacket(List.of(addWithReplica)));
-            assertEquals(2, outbound.size());
-            var rem = assertInstanceOf(ClientboundRemoveEntitiesPacket.class, outbound.get(0));
+            assertEquals(1, outbound.size());
+            var outBundle = assertInstanceOf(ClientboundBundlePacket.class, outbound.getFirst());
+            List<Object> subList = new ArrayList<>();
+            outBundle.subPackets().forEach(subList::add);
+            assertEquals(2, subList.size());
+            var rem = assertInstanceOf(ClientboundRemoveEntitiesPacket.class, subList.get(0));
             assertEquals(List.of(snap.replicaId()), rem.entityIds());
-            assertInstanceOf(ClientboundBundlePacket.class, outbound.get(1));
+            assertSame(addWithReplica, subList.get(1));
             assertEquals(1, tracker.removePacketsSent());
             outbound.clear();
 
@@ -490,12 +523,24 @@ class FarPlayersTest {
             new ChannelDuplexHandler() {
                 @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
                     if (msg instanceof ClientboundBundlePacket b) {
+                        List<net.minecraft.network.protocol.Packet<? super ClientGamePacketListener>> rewritten = new ArrayList<>();
                         for (var sub : b.subPackets()) {
-                            if (sub instanceof ClientboundAddEntityPacket add) tracker.onOutboundAddEntity(ctx, add);
-                            else if (sub instanceof ClientboundRemoveEntitiesPacket rem) tracker.onOutboundRemoveEntities(rem);
+                            if (sub instanceof ClientboundAddEntityPacket add) {
+                                var remove = tracker.onOutboundAddEntity(add);
+                                if (remove != null) rewritten.add(remove);
+                            } else if (sub instanceof ClientboundRemoveEntitiesPacket rem) {
+                                tracker.onOutboundRemoveEntities(rem);
+                            }
+                            rewritten.add(sub);
                         }
+                        ctx.write(new ClientboundBundlePacket(rewritten), promise);
+                        return;
                     } else if (msg instanceof ClientboundAddEntityPacket add) {
-                        tracker.onOutboundAddEntity(ctx, add);
+                        var remove = tracker.onOutboundAddEntity(add);
+                        if (remove != null) {
+                            ctx.write(FarPlayerPackets.bundle(List.of(remove, add)), promise);
+                            return;
+                        }
                     } else if (msg instanceof ClientboundRemoveEntitiesPacket rem) {
                         tracker.onOutboundRemoveEntities(rem);
                     }
@@ -549,6 +594,55 @@ class FarPlayersTest {
             assertEquals(18.0 * 18.0, FarPlayerTracker.effectiveMinDistSq(24, 6), 1e-6);
             assertEquals(24.0 * 24.0, FarPlayerTracker.effectiveMinDistSq(128, 2), 1e-6);
             assertEquals(0.0, FarPlayerTracker.effectiveMinDistSq(0, 6), 1e-6);
+        } finally {
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test void metadataUpdatesEmitOnlyChangedFields() {
+        var ids = new AtomicInteger(105_000);
+        var index = new FarPlayerIndex(w -> ids.incrementAndGet());
+        var tracker = new FarPlayerTracker();
+        List<Object> outbound = new ArrayList<>();
+        EmbeddedChannel ch = newChannelWithTracker(tracker, outbound);
+        try {
+            ChannelHandlerContext ctx = ch.pipeline().lastContext();
+            UUID world = UUID.randomUUID();
+            UUID viewer = UUID.randomUUID();
+            UUID target = UUID.randomUUID();
+            grantProfile(tracker, target);
+
+            // Spawn with standing pose, flags=0
+            index.putSynthetic(target, world, 150, 64, 0, 0f, 0f, 0f, true,
+                (byte) 0, (byte) 0, Pose.STANDING, (byte) 0x7f, HumanoidArm.RIGHT,
+                1.0, 10L, 0L, false, FarPlayerIndex.EMPTY_EQUIPMENT);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 0, CFG);
+            outbound.clear();
+
+            // Sprint toggle: only flags changes (1 field, NOT all 5!)
+            index.putSynthetic(target, world, 150, 64, 0, 0f, 0f, 0f, true,
+                (byte) 0x08, (byte) 0, Pose.STANDING, (byte) 0x7f, HumanoidArm.RIGHT,
+                1.0, 11L, 0L, false, FarPlayerIndex.EMPTY_EQUIPMENT);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 5, CFG);
+            var meta1 = outbound.stream().filter(ClientboundSetEntityDataPacket.class::isInstance)
+                .map(ClientboundSetEntityDataPacket.class::cast).findFirst().orElse(null);
+            assertNotNull(meta1);
+            assertEquals(1, meta1.packedItems().size(), "Only changed flags field should be sent");
+            outbound.clear();
+
+            // Crouch toggle: flags + pose change (2 fields, NOT all 5!)
+            index.putSynthetic(target, world, 150, 64, 0, 0f, 0f, 0f, true,
+                (byte) 0x02, (byte) 0, Pose.CROUCHING, (byte) 0x7f, HumanoidArm.RIGHT,
+                1.0, 12L, 0L, false, FarPlayerIndex.EMPTY_EQUIPMENT);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 10, CFG);
+            var meta2 = outbound.stream().filter(ClientboundSetEntityDataPacket.class::isInstance)
+                .map(ClientboundSetEntityDataPacket.class::cast).findFirst().orElse(null);
+            assertNotNull(meta2);
+            assertEquals(2, meta2.packedItems().size(), "Only changed flags + pose fields should be sent");
+
+            // Empty equipment spawn & diff must return null (zero packets)
+            assertNull(FarPlayerPackets.equipmentSpawn(105_001, FarPlayerIndex.EMPTY_EQUIPMENT));
+            assertNull(FarPlayerPackets.equipmentDiff(105_001, FarPlayerIndex.EMPTY_EQUIPMENT, FarPlayerIndex.EMPTY_EQUIPMENT));
         } finally {
             ch.finishAndReleaseAll();
         }

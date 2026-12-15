@@ -385,6 +385,34 @@ public final class FarPlayerPackets {
         return values.isEmpty() ? null : new ClientboundSetEntityDataPacket(replicaId, values);
     }
 
+    static ClientboundSetEntityDataPacket entityDataDiff(
+            int replicaId,
+            byte prevFlags, byte prevLivingFlags, Pose prevPose, HumanoidArm prevMainHand, byte prevSkinParts,
+            byte flags, byte livingFlags, Pose pose, HumanoidArm mainHand, byte skinParts) {
+        List<SynchedEntityData.DataValue<?>> values = null;
+        if (DATA_SHARED_FLAGS != null && flags != prevFlags) {
+            values = new ArrayList<>(4);
+            values.add(SynchedEntityData.DataValue.create(DATA_SHARED_FLAGS, flags));
+        }
+        if (DATA_LIVING_FLAGS != null && livingFlags != prevLivingFlags) {
+            if (values == null) values = new ArrayList<>(4);
+            values.add(SynchedEntityData.DataValue.create(DATA_LIVING_FLAGS, livingFlags));
+        }
+        if (DATA_POSE != null && pose != null && pose != prevPose) {
+            if (values == null) values = new ArrayList<>(3);
+            values.add(SynchedEntityData.DataValue.create(DATA_POSE, pose));
+        }
+        if (DATA_MAIN_HAND != null && mainHand != null && mainHand != prevMainHand) {
+            if (values == null) values = new ArrayList<>(2);
+            values.add(SynchedEntityData.DataValue.create(DATA_MAIN_HAND, mainHand));
+        }
+        if (DATA_SKIN_PARTS != null && skinParts != prevSkinParts) {
+            if (values == null) values = new ArrayList<>(1);
+            values.add(SynchedEntityData.DataValue.create(DATA_SKIN_PARTS, skinParts));
+        }
+        return values == null ? null : new ClientboundSetEntityDataPacket(replicaId, values);
+    }
+
     static ClientboundUpdateAttributesPacket scaleAttribute(int replicaId, double scale) {
         if (ATTRIBUTES_SNAPSHOT_CTOR != null) {
             try {
@@ -494,17 +522,38 @@ public final class FarPlayerPackets {
         return new ClientboundRemoveEntitiesPacket(replicaIds);
     }
 
-    static ClientboundSetEquipmentPacket equipment(int replicaId, ItemStack[] strippedSlots) {
-        List<Pair<EquipmentSlot, ItemStack>> list = new ArrayList<>(EQUIPMENT_SLOTS.length);
-        for (int i = 0; i < EQUIPMENT_SLOTS.length; i++) {
-            ItemStack item = (strippedSlots != null && i < strippedSlots.length && strippedSlots[i] != null)
-                ? strippedSlots[i] : ItemStack.EMPTY;
-            list.add(Pair.of(EQUIPMENT_SLOTS[i], item));
+    static ClientboundSetEquipmentPacket equipmentSpawn(int replicaId, ItemStack[] strippedSlots) {
+        if (strippedSlots == null) return null;
+        List<Pair<EquipmentSlot, ItemStack>> list = null;
+        int len = Math.min(EQUIPMENT_SLOTS.length, strippedSlots.length);
+        for (int i = 0; i < len; i++) {
+            ItemStack item = strippedSlots[i];
+            if (item != null && !item.isEmpty()) {
+                if (list == null) list = new ArrayList<>(len - i);
+                list.add(Pair.of(EQUIPMENT_SLOTS[i], item));
+            }
         }
-        return new ClientboundSetEquipmentPacket(replicaId, list);
+        return list == null ? null : new ClientboundSetEquipmentPacket(replicaId, list);
     }
 
-    static ClientboundBundlePacket bundle(List<Packet<? super ClientGamePacketListener>> packets) {
+    static ClientboundSetEquipmentPacket equipmentDiff(int replicaId, ItemStack[] prevSlots, ItemStack[] nextSlots) {
+        List<Pair<EquipmentSlot, ItemStack>> list = null;
+        for (int i = 0; i < EQUIPMENT_SLOTS.length; i++) {
+            ItemStack prev = (prevSlots != null && i < prevSlots.length) ? prevSlots[i] : null;
+            ItemStack next = (nextSlots != null && i < nextSlots.length) ? nextSlots[i] : null;
+            if (prev == next) continue;
+            boolean prevEmpty = prev == null || prev.isEmpty();
+            boolean nextEmpty = next == null || next.isEmpty();
+            if (prevEmpty && nextEmpty) continue;
+            if (prevEmpty || nextEmpty || !ItemStack.matches(prev, next)) {
+                if (list == null) list = new ArrayList<>(EQUIPMENT_SLOTS.length - i);
+                list.add(Pair.of(EQUIPMENT_SLOTS[i], nextEmpty ? ItemStack.EMPTY : next));
+            }
+        }
+        return list == null ? null : new ClientboundSetEquipmentPacket(replicaId, list);
+    }
+
+    public static ClientboundBundlePacket bundle(List<Packet<? super ClientGamePacketListener>> packets) {
         return new ClientboundBundlePacket(packets);
     }
 

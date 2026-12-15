@@ -5,7 +5,6 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
-import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -18,16 +17,16 @@ import org.bukkit.entity.Player;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.locks.StampedLock;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 
 // O(P) region-thread-safe spatial index and shared packet cache for online far-player targets.
-// Uses per-world primitive Long2ObjectOpenHashMap<TargetState[]> under StampedLock: zero Long boxing,
+// Uses copy-on-write immutable Long2ObjectOpenHashMap<TargetState[]> per world: 100% wait-free reads,
 // zero secondary ConcurrentHashMap lookups, and zero-allocation top-K spatial queries.
 public final class FarPlayerIndex {
     static final int CELL_SHIFT = 7; // 128x128 blocks (8x8 chunks) per spatial bucket
+    static final ItemStack[] EMPTY_EQUIPMENT = new ItemStack[6];
 
     record Snapshot(
         UUID uuid,
@@ -42,23 +41,30 @@ public final class FarPlayerIndex {
         byte pitchByte,
         byte headYawByte,
         boolean onGround,
+        byte flags,
+        byte livingFlags,
+        Pose pose,
+        byte skinParts,
+        HumanoidArm mainHand,
         double scale,
         long metaHash,
         long equipHash,
         boolean hasEquipment,
         ClientboundSetEntityDataPacket metaPacket,
         ClientboundUpdateAttributesPacket scalePacket,
-        ClientboundSetEquipmentPacket equipPacket,
+        ItemStack[] equipment,
         ClientboundRotateHeadPacket headPacket
     ) {}
 
     private static final class TargetState {
         final UUID uuid;
         final int replicaId;
+        final long[] equipSlotHashes = new long[FarPlayerPackets.EQUIPMENT_SLOTS.length];
+        final long[] scratchSlotHashes = new long[FarPlayerPackets.EQUIPMENT_SLOTS.length];
         volatile Snapshot snapshot;
-        UUID worldUid;
-        long cellKey;
-        boolean indexed;
+        volatile UUID worldUid;
+        volatile long cellKey;
+        volatile boolean indexed;
 
         TargetState(UUID uuid, int replicaId) {
             this.uuid = uuid;
@@ -67,59 +73,51 @@ public final class FarPlayerIndex {
     }
 
     private static final class WorldGrid {
-        final StampedLock lock = new StampedLock();
-        final Long2ObjectOpenHashMap<TargetState[]> cells = new Long2ObjectOpenHashMap<>(64);
+        private static final Long2ObjectOpenHashMap<TargetState[]> EMPTY = new Long2ObjectOpenHashMap<>(0);
+        volatile Long2ObjectOpenHashMap<TargetState[]> cells = EMPTY;
 
-        void add(long cellKey, TargetState state) {
-            long stamp = lock.writeLock();
-            try {
-                TargetState[] arr = cells.get(cellKey);
-                if (arr == null) {
-                    cells.put(cellKey, new TargetState[]{state});
-                    return;
-                }
+        synchronized void add(long cellKey, TargetState state) {
+            var cur = cells;
+            TargetState[] arr = cur.get(cellKey);
+            TargetState[] nextArr;
+            if (arr == null) {
+                nextArr = new TargetState[]{state};
+            } else {
                 for (TargetState existing : arr) {
                     if (existing == state) return;
                 }
-                TargetState[] next = Arrays.copyOf(arr, arr.length + 1);
-                next[arr.length] = state;
-                cells.put(cellKey, next);
-            } finally {
-                lock.unlockWrite(stamp);
+                nextArr = Arrays.copyOf(arr, arr.length + 1);
+                nextArr[arr.length] = state;
             }
+            var nextMap = cur.isEmpty() ? new Long2ObjectOpenHashMap<TargetState[]>(16) : cur.clone();
+            nextMap.put(cellKey, nextArr);
+            cells = nextMap;
         }
 
-        public void remove(long cellKey, TargetState state) {
-            long stamp = lock.writeLock();
-            try {
-                TargetState[] arr = cells.get(cellKey);
-                if (arr == null) return;
-                int len = arr.length;
-                for (int i = 0; i < len; i++) {
-                    if (arr[i] == state) {
-                        if (len == 1) {
-                            cells.remove(cellKey);
-                        } else {
-                            TargetState[] next = new TargetState[len - 1];
-                            if (i > 0) System.arraycopy(arr, 0, next, 0, i);
-                            if (i < len - 1) System.arraycopy(arr, i + 1, next, i, len - 1 - i);
-                            cells.put(cellKey, next);
-                        }
-                        return;
+        synchronized void remove(long cellKey, TargetState state) {
+            var cur = cells;
+            TargetState[] arr = cur.get(cellKey);
+            if (arr == null) return;
+            int len = arr.length;
+            for (int i = 0; i < len; i++) {
+                if (arr[i] == state) {
+                    var nextMap = cur.clone();
+                    if (len == 1) {
+                        nextMap.remove(cellKey);
+                    } else {
+                        TargetState[] nextArr = new TargetState[len - 1];
+                        if (i > 0) System.arraycopy(arr, 0, nextArr, 0, i);
+                        if (i < len - 1) System.arraycopy(arr, i + 1, nextArr, i, len - 1 - i);
+                        nextMap.put(cellKey, nextArr);
                     }
+                    cells = nextMap.isEmpty() ? EMPTY : nextMap;
+                    return;
                 }
-            } finally {
-                lock.unlockWrite(stamp);
             }
         }
 
         boolean isEmpty() {
-            long stamp = lock.readLock();
-            try {
-                return cells.isEmpty();
-            } finally {
-                lock.unlockRead(stamp);
-            }
+            return cells.isEmpty();
         }
     }
 
@@ -151,15 +149,33 @@ public final class FarPlayerIndex {
     }
 
     public void update(ServerPlayer handle) {
+        update(handle, true, true);
+    }
+
+    // Two-tier region-thread sampler:
+    // - Fast path (every 5 ticks): pure primitive pos/rot/onGround + hot action flags/pose, deadband early-exit.
+    // - Slow path (every slow-sample-ticks, default 40): vanished metadata, scale attribute, skinParts, mainHand, equipment.
+    public void update(ServerPlayer handle, boolean sampleSlow, boolean sampleEquipment) {
         UUID uuid = handle.getUUID();
-        if (!handle.isAlive() || handle.isRemoved() || handle.isSpectator() || isVanished(handle.getBukkitEntity())) {
-            remove(uuid);
+        TargetState state = targets.get(uuid);
+        if (!handle.isAlive() || handle.isRemoved() || handle.isSpectator()) {
+            if (state != null) remove(uuid);
+            return;
+        }
+        boolean checkSlow = sampleSlow || state == null || state.snapshot == null;
+        if (checkSlow && isVanished(handle.getBukkitEntity())) {
+            if (state != null) remove(uuid);
             return;
         }
         ServerLevel level = handle.level();
         UUID worldUid = level.uuid;
-        TargetState state = targets.computeIfAbsent(uuid,
-            id -> new TargetState(id, entityIdAllocator.applyAsInt(level)));
+        if (state == null) {
+            state = targets.computeIfAbsent(uuid,
+                id -> new TargetState(id, entityIdAllocator.applyAsInt(level)));
+        }
+
+        Snapshot prev = state.snapshot;
+        boolean doSlow = sampleSlow || prev == null;
 
         double x = handle.getX(), y = handle.getY(), z = handle.getZ();
         float yaw = handle.getYRot(), pitch = handle.getXRot(), headYaw = handle.getYHeadRot();
@@ -170,21 +186,58 @@ public final class FarPlayerIndex {
 
         byte flags = FarPlayerPackets.readSharedFlags(handle);
         byte livingFlags = FarPlayerPackets.readLivingFlags(handle);
-        byte skinParts = FarPlayerPackets.readSkinParts(handle);
         Pose pose = handle.getPose();
-        HumanoidArm mainHand = handle.getMainArm();
-        double scale = FarPlayerPackets.readScale(handle);
-        long metaHash = hashMeta(flags, livingFlags, skinParts, pose, mainHand);
 
-        boolean hasEquip = false;
-        long equipHash = 0xcbf29ce484222325L;
-        for (int i = 0; i < FarPlayerPackets.EQUIPMENT_SLOTS.length; i++) {
-            ItemStack raw = handle.getItemBySlot(FarPlayerPackets.EQUIPMENT_SLOTS[i]);
-            if (raw != null && !raw.isEmpty()) hasEquip = true;
-            equipHash = mixEquipment(equipHash, raw);
+        byte skinParts;
+        HumanoidArm mainHand;
+        double scale;
+        boolean hasEquip;
+        long equipHash;
+        if (doSlow) {
+            skinParts = FarPlayerPackets.readSkinParts(handle);
+            mainHand = handle.getMainArm();
+            scale = FarPlayerPackets.readScale(handle);
+            if (sampleEquipment) {
+                hasEquip = false;
+                equipHash = 0xcbf29ce484222325L;
+                for (int i = 0; i < FarPlayerPackets.EQUIPMENT_SLOTS.length; i++) {
+                    ItemStack raw = handle.getItemBySlot(FarPlayerPackets.EQUIPMENT_SLOTS[i]);
+                    if (raw != null && !raw.isEmpty()) hasEquip = true;
+                    long slotHash = mixEquipment(0xcbf29ce484222325L, raw);
+                    state.scratchSlotHashes[i] = slotHash;
+                    equipHash = (equipHash ^ slotHash) * 0x100000001b3L;
+                }
+            } else if (prev != null) {
+                hasEquip = prev.hasEquipment;
+                equipHash = prev.equipHash;
+            } else {
+                hasEquip = false;
+                equipHash = 0xcbf29ce484222325L;
+            }
+        } else {
+            skinParts = prev.skinParts;
+            mainHand = prev.mainHand;
+            scale = prev.scale;
+            hasEquip = prev.hasEquipment;
+            equipHash = prev.equipHash;
         }
 
-        Snapshot prev = state.snapshot;
+        long metaHash = hashMeta(flags, livingFlags, skinParts, pose, mainHand);
+        if (prev != null && state.indexed
+            && prev.worldUid.equals(worldUid)
+            && prev.onGround == onGround
+            && prev.metaHash == metaHash
+            && prev.equipHash == equipHash && prev.hasEquipment == hasEquip
+            && Math.abs(scale - prev.scale) < FarPlayerTracker.SCALE_DEADBAND
+            && FarPlayerTracker.angleDelta(yawByte, prev.yawByte) < FarPlayerTracker.ROT_DEADBAND
+            && FarPlayerTracker.angleDelta(pitchByte, prev.pitchByte) < FarPlayerTracker.ROT_DEADBAND
+            && FarPlayerTracker.angleDelta(headYawByte, prev.headYawByte) < FarPlayerTracker.ROT_DEADBAND) {
+            double dx = x - prev.x, dy = y - prev.y, dz = z - prev.z;
+            if (dx * dx + dy * dy + dz * dz < FarPlayerTracker.POS_DEADBAND_SQ) {
+                return;
+            }
+        }
+
         ClientboundSetEntityDataPacket metaPacket = (prev != null && prev.metaHash == metaHash && prev.metaPacket != null)
             ? prev.metaPacket
             : FarPlayerPackets.entityData(state.replicaId, flags, livingFlags, pose, mainHand, skinParts);
@@ -198,17 +251,26 @@ public final class FarPlayerIndex {
             scalePacket = FarPlayerPackets.scaleAttribute(state.replicaId, scale);
         }
 
-        ClientboundSetEquipmentPacket equipPacket;
+        ItemStack[] equipment;
         if (prev != null && prev.equipHash == equipHash && prev.hasEquipment == hasEquip) {
-            equipPacket = prev.equipPacket;
+            equipment = prev.equipment;
         } else if (hasEquip) {
-            ItemStack[] stripped = new ItemStack[FarPlayerPackets.EQUIPMENT_SLOTS.length];
+            ItemStack[] prevSlots = prev != null ? prev.equipment : null;
+            ItemStack[] nextSlots = new ItemStack[FarPlayerPackets.EQUIPMENT_SLOTS.length];
             for (int i = 0; i < FarPlayerPackets.EQUIPMENT_SLOTS.length; i++) {
-                stripped[i] = FarPlayerPackets.stripVisual(handle.getItemBySlot(FarPlayerPackets.EQUIPMENT_SLOTS[i]));
+                long slotHash = state.scratchSlotHashes[i];
+                if (prevSlots != null && state.equipSlotHashes[i] == slotHash) {
+                    nextSlots[i] = prevSlots[i];
+                } else {
+                    state.equipSlotHashes[i] = slotHash;
+                    ItemStack raw = handle.getItemBySlot(FarPlayerPackets.EQUIPMENT_SLOTS[i]);
+                    nextSlots[i] = (raw == null || raw.isEmpty()) ? null : FarPlayerPackets.stripVisual(raw);
+                }
             }
-            equipPacket = FarPlayerPackets.equipment(state.replicaId, stripped);
+            equipment = nextSlots;
         } else {
-            equipPacket = null;
+            Arrays.fill(state.equipSlotHashes, 0L);
+            equipment = EMPTY_EQUIPMENT;
         }
 
         ClientboundRotateHeadPacket headPacket;
@@ -223,10 +285,21 @@ public final class FarPlayerIndex {
         Snapshot next = new Snapshot(
             uuid, state.replicaId, worldUid,
             x, y, z, yaw, pitch, yawByte, pitchByte, headYawByte, onGround,
-            scale, metaHash, equipHash, hasEquip, metaPacket, scalePacket, equipPacket, headPacket
+            flags, livingFlags, pose, skinParts, mainHand, scale, metaHash, equipHash, hasEquip,
+            metaPacket, scalePacket, equipment, headPacket
         );
         state.snapshot = next;
         updateCell(state, worldUid, cellKey(x, z));
+    }
+
+    public void removeIfPresent(UUID uuid) {
+        if (targets.containsKey(uuid)) remove(uuid);
+    }
+
+    public boolean hasTargetsInWorld(UUID worldUid) {
+        if (worldUid == null || targets.size() <= 1) return false;
+        WorldGrid grid = worldGrids.get(worldUid);
+        return grid != null && !grid.cells.isEmpty();
     }
 
     // Package-private test helper to inject synthetic snapshots without a live ServerPlayer.
@@ -239,6 +312,15 @@ public final class FarPlayerIndex {
     Snapshot putSynthetic(UUID uuid, UUID worldUid, double x, double y, double z,
                           float yaw, float pitch, float headYaw, boolean onGround,
                           double scale, long metaHash, long equipHash, boolean hasEquipment) {
+        return putSynthetic(uuid, worldUid, x, y, z, yaw, pitch, headYaw, onGround,
+            (byte) 0, (byte) 0, Pose.STANDING, (byte) 0x7f, HumanoidArm.RIGHT,
+            scale, metaHash, equipHash, hasEquipment, EMPTY_EQUIPMENT);
+    }
+
+    Snapshot putSynthetic(UUID uuid, UUID worldUid, double x, double y, double z,
+                          float yaw, float pitch, float headYaw, boolean onGround,
+                          byte flags, byte livingFlags, Pose pose, byte skinParts, HumanoidArm mainHand,
+                          double scale, long metaHash, long equipHash, boolean hasEquipment, ItemStack[] equipment) {
         TargetState state = targets.computeIfAbsent(uuid, id -> new TargetState(id, entityIdAllocator.applyAsInt(null)));
         byte yawByte = Mth.packDegrees(yaw);
         byte pitchByte = Mth.packDegrees(pitch);
@@ -250,14 +332,14 @@ public final class FarPlayerIndex {
         ClientboundUpdateAttributesPacket scalePacket = Math.abs(scale - 1.0) < FarPlayerTracker.SCALE_DEADBAND
             ? null
             : FarPlayerPackets.scaleAttribute(state.replicaId, scale);
+        ClientboundSetEntityDataPacket metaPacket = (prev != null && prev.metaHash == metaHash && prev.metaPacket != null)
+            ? prev.metaPacket
+            : FarPlayerPackets.entityData(state.replicaId, flags, livingFlags, pose, mainHand, skinParts);
         Snapshot next = new Snapshot(
             uuid, state.replicaId, worldUid,
             x, y, z, yaw, pitch, yawByte, pitchByte, headYawByte, onGround,
-            scale, metaHash, equipHash, hasEquipment,
-            prev != null && prev.metaHash == metaHash ? prev.metaPacket : null,
-            scalePacket,
-            prev != null && prev.equipHash == equipHash ? prev.equipPacket : null,
-            headPacket
+            flags, livingFlags, pose, skinParts, mainHand, scale, metaHash, equipHash, hasEquipment,
+            metaPacket, scalePacket, equipment != null ? equipment : EMPTY_EQUIPMENT, headPacket
         );
         state.snapshot = next;
         updateCell(state, worldUid, cellKey(x, z));
@@ -319,40 +401,35 @@ public final class FarPlayerIndex {
         int minCz = Mth.floor(vz - maxDistance) >> CELL_SHIFT;
         int maxCz = Mth.floor(vz + maxDistance) >> CELL_SHIFT;
 
+        var cells = grid.cells;
+        if (cells.isEmpty()) return 0;
         int count = 0;
-        long stamp = grid.lock.readLock();
-        try {
-            var cells = grid.cells;
-            if (cells.isEmpty()) return 0;
-            for (int cx = minCx; cx <= maxCx; cx++) {
-                for (int cz = minCz; cz <= maxCz; cz++) {
-                    TargetState[] bucket = cells.get(chunkKey(cx, cz));
-                    if (bucket == null) continue;
-                    for (int i = 0, len = bucket.length; i < len; i++) {
-                        TargetState state = bucket[i];
-                        UUID targetId = state.uuid;
-                        if (targetId.equals(viewerUuid) || !eligible.test(targetId)) continue;
-                        Snapshot snap = state.snapshot;
-                        if (snap == null || !worldUid.equals(snap.worldUid)) continue;
-                        double dx = snap.x - vx;
-                        double dz = snap.z - vz;
-                        double distSq = dx * dx + dz * dz;
-                        if (distSq < minDistSq || distSq > maxDistSq) continue;
-                        if (count == cap && distSq >= outDistSq[cap - 1]) continue;
-                        // In-place insertion into ascending top-K array (K is small, typically <= 32).
-                        int pos = count < cap ? count++ : cap - 1;
-                        while (pos > 0 && distSq < outDistSq[pos - 1]) {
-                            outDistSq[pos] = outDistSq[pos - 1];
-                            outSnaps[pos] = outSnaps[pos - 1];
-                            pos--;
-                        }
-                        outDistSq[pos] = distSq;
-                        outSnaps[pos] = snap;
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                TargetState[] bucket = cells.get(chunkKey(cx, cz));
+                if (bucket == null) continue;
+                for (int i = 0, len = bucket.length; i < len; i++) {
+                    TargetState state = bucket[i];
+                    UUID targetId = state.uuid;
+                    if (targetId.equals(viewerUuid) || !eligible.test(targetId)) continue;
+                    Snapshot snap = state.snapshot;
+                    if (snap == null || !worldUid.equals(snap.worldUid)) continue;
+                    double dx = snap.x - vx;
+                    double dz = snap.z - vz;
+                    double distSq = dx * dx + dz * dz;
+                    if (distSq < minDistSq || distSq > maxDistSq) continue;
+                    if (count == cap && distSq >= outDistSq[cap - 1]) continue;
+                    // In-place insertion into ascending top-K array (K is small, typically <= 32).
+                    int pos = count < cap ? count++ : cap - 1;
+                    while (pos > 0 && distSq < outDistSq[pos - 1]) {
+                        outDistSq[pos] = outDistSq[pos - 1];
+                        outSnaps[pos] = outSnaps[pos - 1];
+                        pos--;
                     }
+                    outDistSq[pos] = distSq;
+                    outSnaps[pos] = snap;
                 }
             }
-        } finally {
-            grid.lock.unlockRead(stamp);
         }
         return count;
     }
@@ -370,6 +447,7 @@ public final class FarPlayerIndex {
     }
 
     private void updateCell(TargetState state, UUID worldUid, long cellKey) {
+        if (state.indexed && state.cellKey == cellKey && worldUid.equals(state.worldUid)) return;
         synchronized (state) {
             if (state.indexed && state.cellKey == cellKey && worldUid.equals(state.worldUid)) return;
             if (state.indexed && state.worldUid != null) {

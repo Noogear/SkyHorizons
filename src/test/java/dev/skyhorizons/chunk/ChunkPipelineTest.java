@@ -396,40 +396,47 @@ class ChunkPipelineTest {
     }
 
     @Test void blockDeltaBufferDeduplicatesAndTripsByCountAndStreak() {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+        var stone = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+        var dirt = net.minecraft.world.level.block.Blocks.DIRT.defaultBlockState();
         var buf = new BlockDeltaBuffer(4, 2);
         long pos = HorizonPacer.key(5, 6);
 
-        // Deduplicates repeated edits to same (sectionY, localPos)
-        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 1));
-        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 1));
-        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 2));
+        // Deduplicates repeated edits to same (sectionY, localPos) and preserves latest BlockState
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 1, stone));
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 1, dirt));
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 2, stone));
         List<Long> tripped = new ArrayList<>();
         var b1 = buf.drain(tripped);
         assertTrue(tripped.isEmpty());
         assertEquals(1, b1.size());
         assertEquals(2, b1.getFirst().totalBlocks());
+        assertSame(dirt, b1.getFirst().sections().get(4).get((short) 1));
+        assertSame(stone, b1.getFirst().sections().get(4).get((short) 2));
 
         // Second consecutive active window still allowed (streak=2 <= max=2)
-        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 3));
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 3, stone));
         assertEquals(1, buf.drain(tripped).size());
         assertTrue(tripped.isEmpty());
 
         // Third consecutive active window trips circuit breaker (streak=3 > max=2)
-        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 4));
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 4, stone));
         assertTrue(buf.drain(tripped).isEmpty());
         assertEquals(List.of(pos), tripped);
         tripped.clear();
 
         // Empty window breaks the streak -> next window starts fresh at streak=1
         assertTrue(buf.drain(tripped).isEmpty());
-        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 5));
+        assertEquals(BlockDeltaBuffer.Result.QUEUED, buf.record(pos, 4, (short) 5, stone));
         assertEquals(1, buf.drain(tripped).size());
         assertTrue(tripped.isEmpty());
 
         // Block-count burst (> maxBlocksPerChunk=4) trips immediately
         long burstPos = HorizonPacer.key(9, 9);
         assertEquals(BlockDeltaBuffer.Result.TRIPPED,
-            buf.recordSection(burstPos, 4, new short[]{1, 2, 3, 4, 5}));
+            buf.recordSection(burstPos, 4, new short[]{1, 2, 3, 4, 5},
+                new net.minecraft.world.level.block.state.BlockState[]{stone, stone, stone, stone, stone}));
         assertEquals(0, buf.pendingChunks());
     }
 

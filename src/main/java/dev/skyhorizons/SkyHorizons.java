@@ -4,13 +4,13 @@ import ca.spottedleaf.moonrise.common.PlatformHooks;
 import dev.skyhorizons.chunk.ChunkFrame;
 import dev.skyhorizons.chunk.ChunkSource;
 import dev.skyhorizons.chunk.FrameCache;
+import dev.skyhorizons.chunk.HorizonCoordinator;
 import dev.skyhorizons.command.SkyHorizonsCommand;
 import dev.skyhorizons.farplayer.FarPlayerIndex;
 import dev.skyhorizons.farplayer.FarPlayerTracker;
 import dev.skyhorizons.integration.BedrockDetector;
 import dev.skyhorizons.integration.PermissionTracker;
 import dev.skyhorizons.listener.HorizonListener;
-import dev.skyhorizons.stream.ChunkOrder;
 import dev.skyhorizons.stream.HorizonPacer;
 import dev.skyhorizons.stream.NativeBridge;
 import io.netty.channel.Channel;
@@ -19,7 +19,6 @@ import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.util.Mth;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
@@ -56,8 +55,9 @@ public final class SkyHorizons extends JavaPlugin {
     public final FarPlayerIndex farPlayers = new FarPlayerIndex();
     private volatile Predicate<UUID> bedrock = id -> false;
     private volatile boolean stopped;
+
+    public boolean isStopped() { return stopped; }
     private PermissionTracker permissions;
-    private ScheduledTask deltaTask;
     public final Semaphore slots = new Semaphore(256);
     public final LongAdder directSends = new LongAdder();
     public final LongAdder fallbackSends = new LongAdder();
@@ -71,6 +71,7 @@ public final class SkyHorizons extends JavaPlugin {
     public volatile FrameCache cache;
     public volatile HorizonPacer.Budget global;
     public ExecutorService workers, io;
+    public HorizonCoordinator coordinator;
 
     // Public API for skyblock plugins / FAWE scripts to force immediate refresh of modified chunks.
     public static void invalidate(World world, int chunkX, int chunkZ) {
@@ -109,6 +110,7 @@ public final class SkyHorizons extends JavaPlugin {
             Thread.ofPlatform().daemon().name("SkyHorizons-encoder-", 0)
                 .priority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1)).factory());
         io = Executors.newVirtualThreadPerTaskExecutor();
+        coordinator = new HorizonCoordinator(worlds::values, settings.deltaIntervalTicks() * 50_000_000L, getLogger());
 
         permissions = new PermissionTracker(this, this::markPermissionDirty, this::markAllPermissionsDirty);
         permissions.refreshProvider(Bukkit.getPluginManager().isPluginEnabled("LuckPerms"));
@@ -127,7 +129,7 @@ public final class SkyHorizons extends JavaPlugin {
     public void onDisable() {
         stopped = true;
         instance = null;
-        if (deltaTask != null) { deltaTask.cancel(); deltaTask = null; }
+        if (coordinator != null) { coordinator.close(); coordinator = null; }
         if (permissions != null) permissions.close();
         permissionDirty.clear();
         farPlayers.clear();
@@ -141,15 +143,9 @@ public final class SkyHorizons extends JavaPlugin {
     }
 
     private void scheduleDeltaFlush() {
-        if (deltaTask != null) {
-            deltaTask.cancel();
-            deltaTask = null;
+        if (coordinator != null) {
+            coordinator.setDeltaIntervalNs(settings.deltaIntervalTicks() * 50_000_000L);
         }
-        int interval = settings.deltaIntervalTicks();
-        if (interval <= 0) return;
-        deltaTask = Bukkit.getGlobalRegionScheduler().runAtFixedRate(this, task -> {
-            for (var source : worlds.values()) source.flushDeltas();
-        }, interval, interval);
     }
 
     public void onLuckPermsStateChanged(boolean available) {
@@ -258,91 +254,93 @@ public final class SkyHorizons extends JavaPlugin {
         var dirtyFlag = new AtomicBoolean(true);
         permissionDirty.put(uuid, dirtyFlag);
         channel.closeFuture().addListener(f -> permissionDirty.remove(uuid, dirtyFlag));
+        final ServerPlayer handle = ((CraftPlayer) player).getHandle();
+        final ServerLevel initialLevel = handle.level();
+        final ChunkSource initialSource = worlds.get(initialLevel);
+        final int initialDistance = permitted(player);
+        final int initialVanilla = Math.max(2, PlatformHooks.get().getSendViewDistance(handle));
+        final double initX = handle.getX(), initZ = handle.getZ();
+        dirtyFlag.set(false);
+        if (settings.farPlayers().enabled()) {
+            farPlayers.update(handle);
+        }
         channel.eventLoop().execute(() -> {
             attachChannel(channel);
             var bridge = bridges.get(channel);
-            if (bridge != null) bridge.joined();
+            if (bridge != null) {
+                bridge.joined();
+                bridge.bindSession(uuid, initialLevel, initialSource, initX, initZ, initialDistance, initialVanilla);
+            }
         });
-        final ServerPlayer handle = ((CraftPlayer) player).getHandle();
+        // Adaptive entity sampler: 5-tick fast path when far-players enabled, 20-tick low-frequency path when disabled.
+        // Skips disabled worlds and single-player servers with zero allocations; slow attributes run every slow-sample-ticks.
+        final int periodTicks = settings.farPlayers().enabled() ? FarPlayerTracker.TIER1_TICKS : 20;
+        final int permModulo = Math.max(1, 250 / periodTicks);
         player.getScheduler().runAtFixedRate(this, new java.util.function.Consumer<ScheduledTask>() {
-            int distance;
-            int ticks = Math.floorMod(uuid.hashCode(), 100);
-            long farTick = Math.floorMod(uuid.hashCode(), FarPlayerTracker.TIER1_TICKS);
-            ServerLevel lastLevel;
-            ChunkSource cachedSource;
+            int permTicks = Math.floorMod(uuid.hashCode(), permModulo);
+            int slowTicks = 0;
+            int lastDistance = initialDistance;
+            int lastVanilla = initialVanilla;
             NativeBridge cachedBridge;
-            int lastTrackRange = -1;
-            int lastVanilla = -1;
-            double lastX, lastZ;
-            boolean hasLast;
 
             @Override
             public void accept(ScheduledTask task) {
                 if (!channel.isActive()) {
                     permissionDirty.remove(uuid, dirtyFlag);
-                    farPlayers.remove(uuid);
+                    farPlayers.removeIfPresent(uuid);
                     task.cancel();
                     return;
                 }
-                ServerLevel level = handle.level();
-                boolean worldChanged = level != lastLevel;
-                if (dirtyFlag.getAndSet(false) || worldChanged
-                    || (!permissions.eventDriven() && ++ticks % 100 == 0)) {
-                    distance = permitted(player);
+                var fp = settings.farPlayers();
+                if (fp.enabled()) {
+                    if (!worlds.containsKey(handle.level())) {
+                        farPlayers.removeIfPresent(uuid);
+                    } else if (bridges.size() > 1) {
+                        boolean sampleSlow = false;
+                        if (slowTicks <= 0) {
+                            sampleSlow = true;
+                            slowTicks = fp.slowSampleTicks();
+                        }
+                        slowTicks -= periodTicks;
+                        farPlayers.update(handle, sampleSlow, fp.equipmentDistance() > 0);
+                    }
                 }
-                double px = handle.getX(), pz = handle.getZ();
-                double dx = px - lastX, dz = pz - lastZ;
-                boolean hadLast = hasLast;
-                lastLevel = level;
-                lastX = px;
-                lastZ = pz;
-                hasLast = true;
-                var source = cachedSource;
-                if (worldChanged || source == null || source.closed) {
-                    source = cachedSource = worlds.get(level);
+                if ((dirtyFlag.get() && dirtyFlag.getAndSet(false)) || (!permissions.eventDriven() && ++permTicks % permModulo == 0)) {
+                    int dist = permitted(player);
+                    int van = Math.max(2, PlatformHooks.get().getSendViewDistance(handle));
+                    if (dist != lastDistance || van != lastVanilla) {
+                        lastDistance = dist;
+                        lastVanilla = van;
+                        var bridge = cachedBridge;
+                        if (bridge == null || bridge.isRemoved()) bridge = cachedBridge = bridges.get(channel);
+                        if (bridge != null) bridge.updateSessionPermission(dist, van);
+                    }
                 }
-                int x = Mth.floor(px) >> 4, z = Mth.floor(pz) >> 4;
-                int target = Math.min(distance, Math.max(2, handle.requestedViewDistance()));
-                int vanilla = Math.max(2, PlatformHooks.get().getSendViewDistance(handle));
-
-                Settings.FarPlayers fpConfig = settings.farPlayers();
-                long currentFarTick = ++farTick;
-                boolean runFar = fpConfig.enabled() && (currentFarTick % FarPlayerTracker.TIER1_TICKS == 0);
-                if (runFar) {
-                    farPlayers.update(handle);
-                }
-
-                var current = cachedBridge;
-                if (current == null || current.isRemoved()) {
-                    current = cachedBridge = bridges.get(channel);
-                }
-                boolean runChunks = current == null
-                    || !current.canSkipTick(source, x, z, target, vanilla);
-                if (!runChunks && !runFar) {
-                    return;
-                }
-                int dir = (!runChunks || !hadLast || worldChanged) ? 0 : ChunkOrder.direction(dx, dz);
-                final var activeSource = source;
-                final var activeBridge = current;
-                int trackRange = activeSource == null ? 0 : activeSource.playerTrackingRange;
-                boolean trackChanged = activeBridge != null && (trackRange != lastTrackRange || vanilla != lastVanilla);
-                if (trackChanged) {
-                    lastTrackRange = trackRange;
-                    lastVanilla = vanilla;
-                }
-                UUID worldUid = activeSource == null ? null : level.uuid;
-                channel.eventLoop().execute(() -> {
-                    var bridge = activeBridge != null ? activeBridge : bridges.get(channel);
-                    if (stopped || bridge == null || bridge.isRemoved()) return;
-                    if (trackChanged) bridge.updateFarTrackingRange(trackRange, vanilla);
-                    if (runChunks) bridge.tick(activeSource, x, z, target, vanilla, dir);
-                    if (runFar) bridge.tickFarPlayers(farPlayers, uuid, worldUid, px, pz, target, currentFarTick, fpConfig);
-                });
             }
         }, () -> {
             permissionDirty.remove(uuid, dirtyFlag);
-            farPlayers.remove(uuid);
-        }, 1, 1);
+            farPlayers.removeIfPresent(uuid);
+        }, periodTicks, periodTicks);
+    }
+
+    public void onPlayerChangedWorld(Player player) {
+        Channel channel = channelOf(player);
+        if (channel == null || !channel.isActive()) return;
+        ServerPlayer handle = ((CraftPlayer) player).getHandle();
+        ServerLevel level = handle.level();
+        ChunkSource source = worlds.get(level);
+        int dist = permitted(player);
+        int vanilla = Math.max(2, PlatformHooks.get().getSendViewDistance(handle));
+        double px = handle.getX(), pz = handle.getZ();
+        if (settings.farPlayers().enabled()) {
+            farPlayers.update(handle);
+        }
+        channel.eventLoop().execute(() -> {
+            var bridge = bridges.get(channel);
+            if (bridge != null && !bridge.isRemoved()) {
+                bridge.updateSessionWorld(level, source, px, pz, dist, vanilla);
+            }
+        });
     }
 
     private int permitted(Player player) {

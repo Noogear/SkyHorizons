@@ -1,13 +1,11 @@
 package dev.skyhorizons.listener;
 
 import dev.skyhorizons.SkyHorizons;
-import dev.skyhorizons.chunk.SkyChunkEncoder;
 import dev.skyhorizons.nms.PacketAccess;
 import dev.skyhorizons.stream.HorizonPacer;
 import io.papermc.paper.connection.PaperCommonConnection;
 import io.papermc.paper.event.connection.configuration.PlayerConnectionInitialConfigureEvent;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import org.bukkit.Chunk;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.craftbukkit.CraftWorld;
@@ -23,6 +21,7 @@ import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
 import org.bukkit.event.player.PlayerBucketFillEvent;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerHideEntityEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
@@ -31,7 +30,6 @@ import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.server.PluginDisableEvent;
 import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
-import org.bukkit.event.world.ChunkUnloadEvent;
 import org.bukkit.event.world.StructureGrowEvent;
 import org.bukkit.event.world.WorldLoadEvent;
 import org.bukkit.event.world.WorldUnloadEvent;
@@ -107,6 +105,11 @@ public final class HorizonListener implements Listener {
         plugin.startPlayer(event.getPlayer());
     }
 
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void changedWorld(PlayerChangedWorldEvent event) {
+        plugin.onPlayerChangedWorld(event.getPlayer());
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void teleport(PlayerTeleportEvent event) {
         if (event.getTo() == null || event.getFrom().getWorld() == event.getTo().getWorld()) return;
@@ -120,34 +123,34 @@ public final class HorizonListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void load(ChunkLoadEvent event) {
-        calibrate(event.getChunk());
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void unload(ChunkUnloadEvent event) {
-        calibrate(event.getChunk());
-    }
-
-    private void calibrate(Chunk chunk) {
+        if (!event.isNewChunk()) return;
+        var chunk = event.getChunk();
         var source = plugin.worldSource(((CraftWorld) chunk.getWorld()).getHandle());
-        if (source == null) return;
-        int x = chunk.getX(), z = chunk.getZ();
-        var loaded = source.level.moonrise$getFullChunkIfLoaded(x, z);
-        source.changed(x, z, true, loaded == null || !SkyChunkEncoder.allAir(loaded));
+        if (source != null) source.enqueueChanged(chunk.getX(), chunk.getZ(), true, true);
     }
 
     private void dirty(Block block) {
         var source = plugin.worldSource(((CraftWorld) block.getWorld()).getHandle());
-        if (source != null) source.changed(block.getX() >> 4, block.getZ() >> 4, false, true);
+        if (source != null) source.enqueueChanged(block.getX() >> 4, block.getZ() >> 4, false, true);
     }
 
     private void invalidateBlocks(World world, List<Block> blocks) {
         var source = plugin.worldSource(((CraftWorld) world).getHandle());
         if (source == null || blocks.isEmpty()) return;
-        var seen = new LongOpenHashSet();
-        for (Block block : blocks) {
+        int size = blocks.size();
+        Block first = blocks.get(0);
+        int firstCx = first.getX() >> 4, firstCz = first.getZ() >> 4;
+        source.enqueueInvalidate(firstCx, firstCz);
+        if (size == 1) return;
+        long firstKey = HorizonPacer.key(firstCx, firstCz);
+        LongOpenHashSet seen = null;
+        for (int i = 1; i < size; i++) {
+            Block block = blocks.get(i);
             int cx = block.getX() >> 4, cz = block.getZ() >> 4;
-            if (seen.add(HorizonPacer.key(cx, cz))) source.invalidate(cx, cz);
+            long key = HorizonPacer.key(cx, cz);
+            if (key == firstKey) continue;
+            if (seen == null) seen = new LongOpenHashSet(4);
+            if (seen.add(key)) source.enqueueInvalidate(cx, cz);
         }
     }
 
@@ -157,11 +160,11 @@ public final class HorizonListener implements Listener {
         int size = states.size();
         if (size == 1) {
             var s = states.get(0);
-            source.changed(s.getX() >> 4, s.getZ() >> 4, false, true);
+            source.enqueueChanged(s.getX() >> 4, s.getZ() >> 4, false, true);
             return;
         }
         long firstKey = HorizonPacer.key(states.get(0).getX() >> 4, states.get(0).getZ() >> 4);
-        source.changed((int) firstKey, (int) (firstKey >> 32), false, true);
+        source.enqueueChanged((int) firstKey, (int) (firstKey >> 32), false, true);
         LongOpenHashSet seen = null;
         for (int i = 1; i < size; i++) {
             var s = states.get(i);
@@ -169,7 +172,7 @@ public final class HorizonListener implements Listener {
             long key = HorizonPacer.key(cx, cz);
             if (key == firstKey) continue;
             if (seen == null) seen = new LongOpenHashSet(4);
-            if (seen.add(key)) source.changed(cx, cz, false, true);
+            if (seen.add(key)) source.enqueueChanged(cx, cz, false, true);
         }
     }
 

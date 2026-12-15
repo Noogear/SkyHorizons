@@ -2,18 +2,18 @@ package dev.skyhorizons.stream;
 
 import net.minecraft.server.level.ChunkTrackingView;
 
-import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
-
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
-// Caches cylindrical, ring-first, movement-direction-biased chunk offset tables (stationary + 8 compass directions).
+// Wait-free flat table of cylindrical, ring-first, movement-direction-biased chunk offset tables.
 public final class ChunkOrder {
     private static final int MAX_RADIUS = 96;
-    private static final int MAX_CACHED = 32;
+    private static final int DIRECTIONS = 9;
     private static final int[] DIR_X = {0, 1, 1, 0, -1, -1, -1, 0, 1};
     private static final int[] DIR_Z = {0, 0, 1, 1, 1, 0, -1, -1, -1};
-    private static final Int2ObjectLinkedOpenHashMap<long[]> CACHE = new Int2ObjectLinkedOpenHashMap<>(16, 0.75f);
+    private static final AtomicReferenceArray<long[]> CACHE =
+        new AtomicReferenceArray<>((MAX_RADIUS + 1) * DIRECTIONS);
 
     private record Offset(int x, int z) {
         int distSq() { return x * x + z * z; }
@@ -64,11 +64,11 @@ public final class ChunkOrder {
         return Math.floorMod(sector, 8) + 1;
     }
 
-    public static synchronized long[] offsets(int radius, int direction) {
-        if (radius < 0 || radius > MAX_RADIUS || direction < 0 || direction > 8)
+    public static long[] offsets(int radius, int direction) {
+        if (radius < 0 || radius > MAX_RADIUS || direction < 0 || direction >= DIRECTIONS)
             throw new IllegalArgumentException("Invalid radius or direction: " + radius + ", " + direction);
-        int key = radius * 9 + direction;
-        long[] cached = CACHE.getAndMoveToLast(key);
+        int key = radius * DIRECTIONS + direction;
+        long[] cached = CACHE.get(key);
         if (cached != null) return cached;
 
         int width = radius * 2 + 1;
@@ -92,8 +92,6 @@ public final class ChunkOrder {
 
         long[] packed = new long[offsets.length];
         for (int i = 0; i < offsets.length; i++) packed[i] = HorizonPacer.key(offsets[i].x, offsets[i].z);
-        if (CACHE.size() >= MAX_CACHED) CACHE.removeFirst();
-        CACHE.put(key, packed);
-        return packed;
+        return CACHE.compareAndSet(key, null, packed) ? packed : CACHE.get(key);
     }
 }

@@ -4,7 +4,7 @@
 
 ## 运行环境
 
-* **服务端**：Paper / Folia 26.1
+* **服务端**：Paper / Folia 26.1+
 
 * **Java 版本**：Java 25
 
@@ -62,6 +62,7 @@ far-players:
   max-per-viewer: 16             # 单玩家最多显示的远景玩家数（1~64）
   max-distance: 512              # 最大显示距离（格，受玩家远景视距限制）
   equipment-distance: 200        # 超过此距离不再同步装备外观（格，0=始终关闭）
+  slow-sample-ticks: 40          # 低频属性（装备/缩放/皮肤/主手/隐身）主线程采样周期（tick，1~1200，默认 40=每 2 秒）
 
 pacing:
   real-chunks-per-tick: 6        # 实区块每 tick 发送上限

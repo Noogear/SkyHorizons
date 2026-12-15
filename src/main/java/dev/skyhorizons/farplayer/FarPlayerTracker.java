@@ -11,6 +11,9 @@ import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.util.Mth;
+import net.minecraft.world.entity.HumanoidArm;
+import net.minecraft.world.entity.Pose;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
@@ -39,10 +42,13 @@ public final class FarPlayerTracker {
         double sentX, sentY, sentZ;
         byte sentYaw, sentPitch, sentHeadYaw;
         boolean sentOnGround;
+        byte sentFlags, sentLivingFlags, sentSkinParts;
+        Pose sentPose;
+        HumanoidArm sentMainHand;
         double sentScale = 1.0;
         long sentMetaHash;
         long sentEquipHash;
-        boolean sentEquipment;
+        ItemStack[] sentEquipment;
         long nextSyncTick;
 
         TrackedReplica(FarPlayerIndex.Snapshot snap, long nextSyncTick) {
@@ -56,8 +62,12 @@ public final class FarPlayerTracker {
             this.sentPitch = snap.pitchByte();
             this.sentHeadYaw = snap.headYawByte();
             this.sentOnGround = snap.onGround();
+            this.sentFlags = snap.flags();
+            this.sentLivingFlags = snap.livingFlags();
+            this.sentPose = snap.pose();
+            this.sentSkinParts = snap.skinParts();
+            this.sentMainHand = snap.mainHand();
             this.sentMetaHash = snap.metaHash();
-            this.sentEquipHash = snap.equipHash();
             this.nextSyncTick = nextSyncTick;
         }
     }
@@ -107,24 +117,28 @@ public final class FarPlayerTracker {
         else hiddenTargets.remove(targetUuid);
     }
 
+    public boolean hasActiveReplicas() {
+        return !activeReplicaIds.isEmpty();
+    }
+
     public boolean isReplicaInteraction(Object inboundMsg) {
         return !activeReplicaIds.isEmpty() && FarPlayerPackets.isReplicaInteraction(inboundMsg, activeReplicaIds);
     }
 
-    public void onOutboundAddEntity(ChannelHandlerContext ctx, ClientboundAddEntityPacket packet) {
-        if (!FarPlayerPackets.isPlayer(packet)) return;
+    // Returns a RemoveEntities packet to be bundled atomically before the vanilla AddEntity packet
+    // when a far-player replica was active for this UUID, or null when no eviction is needed.
+    public ClientboundRemoveEntitiesPacket onOutboundAddEntity(ClientboundAddEntityPacket packet) {
+        if (!FarPlayerPackets.isPlayer(packet)) return null;
         UUID uuid = packet.getUUID();
         nativePlayers.add(uuid);
         nativeEntityIds.put(packet.getId(), uuid);
-        // Only emit RemoveEntities if a replica was actually spawned to this viewer.
         TrackedReplica replica = active.remove(uuid);
-        if (replica != null) {
-            activeReplicaIds.remove(replica.replicaId);
-            activeCount = active.size();
-            ctx.write(FarPlayerPackets.removeEntities(replica.replicaId));
-            removePacketsSent++;
-            packetsSent++;
-        }
+        if (replica == null) return null;
+        activeReplicaIds.remove(replica.replicaId);
+        activeCount = active.size();
+        removePacketsSent++;
+        packetsSent++;
+        return FarPlayerPackets.removeEntities(replica.replicaId);
     }
 
     public void onOutboundRemoveEntities(ClientboundRemoveEntitiesPacket packet) {
@@ -248,7 +262,8 @@ public final class FarPlayerTracker {
             }
         }
 
-        activeCount = active.size();
+        int sz = active.size();
+        if (sz != activeCount) activeCount = sz;
         if (wrote) ctx.flush();
     }
 
@@ -264,9 +279,13 @@ public final class FarPlayerTracker {
             bundle.add(snap.scalePacket());
             tracked.sentScale = snap.scale();
         }
-        if (includeEquipment && snap.equipPacket() != null) {
-            bundle.add(snap.equipPacket());
-            tracked.sentEquipment = true;
+        if (includeEquipment) {
+            tracked.sentEquipment = snap.equipment();
+            tracked.sentEquipHash = snap.equipHash();
+            if (snap.hasEquipment()) {
+                var equipPkt = FarPlayerPackets.equipmentSpawn(snap.replicaId(), snap.equipment());
+                if (equipPkt != null) bundle.add(equipPkt);
+            }
         }
         ctx.write(FarPlayerPackets.bundle(bundle));
         packetsSent++;
@@ -335,11 +354,23 @@ public final class FarPlayerTracker {
             sentAny = true;
         }
 
-        if (snap.metaHash() != tracked.sentMetaHash && snap.metaPacket() != null) {
-            ctx.write(snap.metaPacket());
+        if (snap.metaHash() != tracked.sentMetaHash) {
+            var metaDiff = FarPlayerPackets.entityDataDiff(
+                snap.replicaId(),
+                tracked.sentFlags, tracked.sentLivingFlags, tracked.sentPose, tracked.sentMainHand, tracked.sentSkinParts,
+                snap.flags(), snap.livingFlags(), snap.pose(), snap.mainHand(), snap.skinParts()
+            );
+            if (metaDiff != null) {
+                ctx.write(metaDiff);
+                packetsSent++;
+                sentAny = true;
+            }
+            tracked.sentFlags = snap.flags();
+            tracked.sentLivingFlags = snap.livingFlags();
+            tracked.sentPose = snap.pose();
+            tracked.sentMainHand = snap.mainHand();
+            tracked.sentSkinParts = snap.skinParts();
             tracked.sentMetaHash = snap.metaHash();
-            packetsSent++;
-            sentAny = true;
         }
 
         if (Math.abs(snap.scale() - tracked.sentScale) >= SCALE_DEADBAND) {
@@ -352,19 +383,28 @@ public final class FarPlayerTracker {
             sentAny = true;
         }
 
-        if (includeEquipment && (snap.equipHash() != tracked.sentEquipHash || (snap.equipPacket() != null && !tracked.sentEquipment))) {
-            if (snap.equipPacket() != null) {
-                ctx.write(snap.equipPacket());
-                tracked.sentEquipment = true;
-                packetsSent++;
-                sentAny = true;
-            } else if (tracked.sentEquipment) {
-                ctx.write(FarPlayerPackets.equipment(snap.replicaId(), null));
-                tracked.sentEquipment = false;
-                packetsSent++;
-                sentAny = true;
+        if (includeEquipment) {
+            if (tracked.sentEquipment == null) {
+                if (snap.hasEquipment()) {
+                    var equipPkt = FarPlayerPackets.equipmentSpawn(snap.replicaId(), snap.equipment());
+                    if (equipPkt != null) {
+                        ctx.write(equipPkt);
+                        packetsSent++;
+                        sentAny = true;
+                    }
+                }
+                tracked.sentEquipment = snap.equipment();
+                tracked.sentEquipHash = snap.equipHash();
+            } else if (snap.equipHash() != tracked.sentEquipHash) {
+                var equipDiff = FarPlayerPackets.equipmentDiff(snap.replicaId(), tracked.sentEquipment, snap.equipment());
+                if (equipDiff != null) {
+                    ctx.write(equipDiff);
+                    packetsSent++;
+                    sentAny = true;
+                }
+                tracked.sentEquipment = snap.equipment();
+                tracked.sentEquipHash = snap.equipHash();
             }
-            tracked.sentEquipHash = snap.equipHash();
         }
         return sentAny;
     }
