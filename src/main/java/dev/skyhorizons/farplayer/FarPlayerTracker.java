@@ -22,6 +22,7 @@ import java.util.function.Predicate;
 // previously spawned to this viewer and never on dimension changes or configuration resets.
 public final class FarPlayerTracker {
     static final double MIN_FAR_DIST = 32.0; // Avoid 1-tick replica churn at spawn/teleport within native range
+    public static final double DEFAULT_MIN_DIST_SQ = MIN_FAR_DIST * MIN_FAR_DIST;
     static final double TIER1_MAX_DIST = 200.0;
     static final double TIER2_MAX_DIST = 350.0;
     public static final int TIER1_TICKS = 5;  // 4 Hz (<= 200 blocks)
@@ -77,6 +78,15 @@ public final class FarPlayerTracker {
     private long packetsSent;
     private long removePacketsSent;
     private long suppressedUpdates;
+
+    public static double effectiveMinDistSq(int serverPlayerTrackingRange, int vanillaViewDistanceChunks) {
+        int nativeRange = Math.max(0, serverPlayerTrackingRange);
+        if (vanillaViewDistanceChunks > 0) {
+            nativeRange = Math.min(nativeRange, vanillaViewDistanceChunks << 4);
+        }
+        double d = Math.min(MIN_FAR_DIST, nativeRange * 0.75);
+        return d * d;
+    }
 
     static int cadenceTicks(double distSq) {
         if (distSq <= TIER1_MAX_DIST * TIER1_MAX_DIST) return TIER1_TICKS;
@@ -154,6 +164,12 @@ public final class FarPlayerTracker {
 
     public void sync(ChannelHandlerContext ctx, FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
               double vx, double vz, int horizonBlocks, long tick, Settings.FarPlayers config) {
+        sync(ctx, index, viewerUuid, worldUid, vx, vz, horizonBlocks,
+            MIN_FAR_DIST * MIN_FAR_DIST, tick, config);
+    }
+
+    public void sync(ChannelHandlerContext ctx, FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
+              double vx, double vz, int horizonBlocks, double minDistSq, long tick, Settings.FarPlayers config) {
         if (ctx == null || ctx.isRemoved()) return;
         if (config == null || !config.enabled() || worldUid == null || horizonBlocks <= 0) {
             despawnAll(ctx, false);
@@ -168,7 +184,7 @@ public final class FarPlayerTracker {
 
         double maxDist = Math.min(config.maxDistance(), horizonBlocks);
         int candidateCount = index.nearestInto(
-            worldUid, viewerUuid, vx, vz, maxDist, limit, eligiblePredicate,
+            worldUid, viewerUuid, vx, vz, minDistSq, maxDist, limit, eligiblePredicate,
             candidateSnaps, candidateDistSq
         );
 
@@ -351,6 +367,10 @@ public final class FarPlayerTracker {
             tracked.sentEquipHash = snap.equipHash();
         }
         return sentAny;
+    }
+
+    public void despawnReplicas(ChannelHandlerContext ctx) {
+        despawnAll(ctx, false);
     }
 
     public void reset(ChannelHandlerContext ctx, boolean clientClearsEntities, boolean clearProfiles) {

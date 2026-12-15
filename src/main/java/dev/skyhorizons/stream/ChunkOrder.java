@@ -2,10 +2,10 @@ package dev.skyhorizons.stream;
 
 import net.minecraft.server.level.ChunkTrackingView;
 
+import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
+
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
-import java.util.Map;
 
 // Caches cylindrical, ring-first, movement-direction-biased chunk offset tables (stationary + 8 compass directions).
 public final class ChunkOrder {
@@ -13,7 +13,7 @@ public final class ChunkOrder {
     private static final int MAX_CACHED = 32;
     private static final int[] DIR_X = {0, 1, 1, 0, -1, -1, -1, 0, 1};
     private static final int[] DIR_Z = {0, 0, 1, 1, 1, 0, -1, -1, -1};
-    private static final Map<Integer, long[]> CACHE = new LinkedHashMap<>(16, 0.75f, true);
+    private static final Int2ObjectLinkedOpenHashMap<long[]> CACHE = new Int2ObjectLinkedOpenHashMap<>(16, 0.75f);
 
     private record Offset(int x, int z) {
         int distSq() { return x * x + z * z; }
@@ -68,7 +68,7 @@ public final class ChunkOrder {
         if (radius < 0 || radius > MAX_RADIUS || direction < 0 || direction > 8)
             throw new IllegalArgumentException("Invalid radius or direction: " + radius + ", " + direction);
         int key = radius * 9 + direction;
-        long[] cached = CACHE.get(key);
+        long[] cached = CACHE.getAndMoveToLast(key);
         if (cached != null) return cached;
 
         int width = radius * 2 + 1;
@@ -92,7 +92,7 @@ public final class ChunkOrder {
 
         long[] packed = new long[offsets.length];
         for (int i = 0; i < offsets.length; i++) packed[i] = HorizonPacer.key(offsets[i].x, offsets[i].z);
-        if (CACHE.size() >= MAX_CACHED) CACHE.remove(CACHE.keySet().iterator().next());
+        if (CACHE.size() >= MAX_CACHED) CACHE.removeFirst();
         CACHE.put(key, packed);
         return packed;
     }

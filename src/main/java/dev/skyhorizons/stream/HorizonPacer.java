@@ -13,19 +13,26 @@ import net.minecraft.world.level.ChunkPos;
 // All view state belongs to one connection's EventLoop.
 public final class HorizonPacer {
     public static final class Budget {
-        private final long rate;
+        private final double initialTokens;
+        private final double maxTokens;
+        private final double bytesPerNs;
         private double tokens;
         private long last;
         private boolean initialized;
-        public Budget(long rate) { this.rate = rate; }
+
+        public Budget(long rate) {
+            this.initialTokens = rate / 20.0;
+            this.maxTokens = Math.max(rate, 2_097_152L);
+            this.bytesPerNs = rate * 1e-9;
+        }
 
         synchronized boolean spend(int bytes, long now) {
             if (!initialized) {
                 initialized = true;
-                tokens = rate / 20.0;
+                tokens = initialTokens;
                 last = now;
             } else if (now - last > 0) {
-                tokens = Math.min(Math.max(rate, 2_097_152), tokens + (now - last) * (rate / 1e9));
+                tokens = Math.min(maxTokens, tokens + (now - last) * bytesPerNs);
                 last = now;
             }
             if (bytes > tokens) return false;
@@ -242,8 +249,14 @@ public final class HorizonPacer {
     // Returns count sent (>= 0), or -1 if throttled by bandwidth/congestion budget.
     private int drain(ChannelHandlerContext ctx, ChannelHandlerContext target, boolean air, int remaining, long now) {
         int sent = 0;
+        var channel = ctx.channel();
+        var encoder = source.encoder;
+        var emptyFrame = encoder.empty;
+        var template = encoder.airTemplate;
+        boolean raw = emptyFrame.threshold() < 0;
+        var registryAccess = target == null ? encoder.registryAccess() : null;
         var it = view.queue.long2ObjectEntrySet().fastIterator();
-        while (remaining > 0 && it.hasNext() && ctx.channel().isWritable() && link.allows(now)) {
+        while (remaining > 0 && it.hasNext() && channel.isWritable() && link.allows(now)) {
             var entry = it.next();
             var future = entry.getValue();
             if (!future.isDone()) continue;
@@ -259,15 +272,13 @@ public final class HorizonPacer {
                 it.remove();
                 continue;
             }
-            var template = source.encoder.airTemplate;
-            if (air && target == null && !PacketAccess.MODERN && frame == source.encoder.empty) {
+            if (air && target == null && !PacketAccess.MODERN && frame == emptyFrame) {
                 var prepared = source.prepareLegacy(pos);
                 if (prepared == null) break;
                 entry.setValue(prepared);
                 remaining--;
                 continue;
             }
-            boolean raw = source.encoder.empty.threshold() < 0;
             int bytes = target == null ? frame.bytes() : air ? template.bytes() : frame.wire().length;
             if (!personal.spend(bytes, now)) return -1;
             if (!plugin.global.spend(bytes, now)) {
@@ -284,7 +295,7 @@ public final class HorizonPacer {
                 }
                 plugin.directSends.increment();
             } else {
-                var packet = frame.resolvePacket(source.encoder.registryAccess());
+                var packet = frame.resolvePacket(registryAccess);
                 ctx.write(air && PacketAccess.MODERN
                     ? PacketAccess.move(packet, (int) pos, (int) (pos >> 32)) : packet);
                 plugin.fallbackSends.increment();

@@ -534,6 +534,21 @@ class FarPlayersTest {
             // Cycle 5: native enters directly (non-Bundle) -> replica removed BEFORE native added
             ch.writeOutbound(new ClientboundAddEntityPacket(502, target, 25, 64, 0, 0f, 0f, EntityTypes.PLAYER, 0, Vec3.ZERO, 0.0));
             assertEquals(Set.of(502), uuidToEids.get(target));
+
+            // Cycle 6: /sh reload while native entity 502 is at 40 blocks (> MIN_FAR_DIST) must NOT duplicate UUID
+            index.putSynthetic(target, world, 40, 64, 0, 0f, 0f, 0f, true, 1.0, 1L, 1L, false);
+            tracker.despawnReplicas(ctx);
+            tracker.sync(ctx, index, viewer, world, 0, 0, 512, 15, CFG);
+            assertEquals(Set.of(502), uuidToEids.get(target));
+            assertTrue(tracker.isNativeTracked(target));
+            assertFalse(tracker.isReplicaActive(target));
+
+            // Dynamic min distance follows server playerTrackingRange & vanilla view distance without dead zones
+            assertEquals(32.0 * 32.0, FarPlayerTracker.effectiveMinDistSq(128, 8), 1e-6);
+            assertEquals(32.0 * 32.0, FarPlayerTracker.effectiveMinDistSq(48, 6), 1e-6);
+            assertEquals(18.0 * 18.0, FarPlayerTracker.effectiveMinDistSq(24, 6), 1e-6);
+            assertEquals(24.0 * 24.0, FarPlayerTracker.effectiveMinDistSq(128, 2), 1e-6);
+            assertEquals(0.0, FarPlayerTracker.effectiveMinDistSq(0, 6), 1e-6);
         } finally {
             ch.finishAndReleaseAll();
         }

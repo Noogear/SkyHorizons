@@ -85,6 +85,10 @@ public final class LinkPacer {
         return probeId;
     }
 
+    boolean acknowledge(int id) {
+        return probeBytes != 0 && probeId == id && acknowledge(id, System.nanoTime());
+    }
+
     boolean acknowledge(int id, long now) {
         if (probeBytes == 0 || probeId != id) return false;
         long rtt = Math.max(0L, now - probeSentAt);

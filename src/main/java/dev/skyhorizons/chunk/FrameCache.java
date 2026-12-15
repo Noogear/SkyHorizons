@@ -102,30 +102,37 @@ public final class FrameCache {
     }
 
     synchronized void put(ChunkSource source, long pos, ChunkFrame frame, long now) {
-        var map = bySource.get(source);
-        if (map != null) {
-            Node old = map.remove(pos);
-            if (old != null) {
-                unlink(old);
-                used -= old.weight;
-                count--;
-            }
-        }
         int weight = frame.weight();
-        if (weight > limit) return;
+        var map = bySource.get(source);
+        if (weight > limit) {
+            if (map != null) {
+                Node old = map.remove(pos);
+                if (old != null) {
+                    unlink(old);
+                    used -= old.weight;
+                    count--;
+                }
+            }
+            return;
+        }
         if (map == null) {
             map = new Long2ObjectOpenHashMap<>(256);
             bySource.put(source, map);
         }
         Node node = new Node(source, pos, frame, now + ttl);
-        map.put(pos, node);
+        Node old = map.put(pos, node);
+        if (old != null) {
+            unlink(old);
+            used -= old.weight;
+            count--;
+        }
         linkTail(node);
         used += weight;
         count++;
         while (used > limit && head != null) {
             Node oldest = head;
             unlink(oldest);
-            var oldestMap = bySource.get(oldest.source);
+            var oldestMap = oldest.source == source ? map : bySource.get(oldest.source);
             if (oldestMap != null) oldestMap.remove(oldest.pos);
             used -= oldest.weight;
             count--;

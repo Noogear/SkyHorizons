@@ -271,6 +271,8 @@ public final class SkyHorizons extends JavaPlugin {
             ServerLevel lastLevel;
             ChunkSource cachedSource;
             NativeBridge cachedBridge;
+            int lastTrackRange = -1;
+            int lastVanilla = -1;
             double lastX, lastZ;
             boolean hasLast;
 
@@ -289,7 +291,8 @@ public final class SkyHorizons extends JavaPlugin {
                     distance = permitted(player);
                 }
                 double px = handle.getX(), pz = handle.getZ();
-                int dir = (!hasLast || worldChanged) ? 0 : ChunkOrder.direction(px - lastX, pz - lastZ);
+                double dx = px - lastX, dz = pz - lastZ;
+                boolean hadLast = hasLast;
                 lastLevel = level;
                 lastX = px;
                 lastZ = pz;
@@ -318,12 +321,20 @@ public final class SkyHorizons extends JavaPlugin {
                 if (!runChunks && !runFar) {
                     return;
                 }
+                int dir = (!runChunks || !hadLast || worldChanged) ? 0 : ChunkOrder.direction(dx, dz);
                 final var activeSource = source;
                 final var activeBridge = current;
+                int trackRange = activeSource == null ? 0 : activeSource.playerTrackingRange;
+                boolean trackChanged = activeBridge != null && (trackRange != lastTrackRange || vanilla != lastVanilla);
+                if (trackChanged) {
+                    lastTrackRange = trackRange;
+                    lastVanilla = vanilla;
+                }
                 UUID worldUid = activeSource == null ? null : level.uuid;
                 channel.eventLoop().execute(() -> {
                     var bridge = activeBridge != null ? activeBridge : bridges.get(channel);
                     if (stopped || bridge == null || bridge.isRemoved()) return;
+                    if (trackChanged) bridge.updateFarTrackingRange(trackRange, vanilla);
                     if (runChunks) bridge.tick(activeSource, x, z, target, vanilla, dir);
                     if (runFar) bridge.tickFarPlayers(farPlayers, uuid, worldUid, px, pz, target, currentFarTick, fpConfig);
                 });

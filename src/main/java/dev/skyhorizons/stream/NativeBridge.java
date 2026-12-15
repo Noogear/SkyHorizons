@@ -29,6 +29,9 @@ public final class NativeBridge extends ChannelDuplexHandler {
     private final HorizonPacer pacer;
     public final FarPlayerTracker farPlayers = new FarPlayerTracker();
     private volatile int nativeRadius, advertised, target, client = 96;
+    private int farTrackingRange = -1;
+    private int farFallbackRadius;
+    private double farMinDistSq = FarPlayerTracker.DEFAULT_MIN_DIST_SQ;
     private ResourceKey<Level> networkDimension;
     private ChannelHandlerContext context;
     private ClientboundSetChunkCacheCenterPacket center;
@@ -90,7 +93,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
     }
 
     @Override public void channelRead(ChannelHandlerContext ctx, Object msg) {
-        if (msg instanceof ServerboundPongPacket pong && pacer.link.acknowledge(pong.getId(), System.nanoTime())) {
+        if (msg instanceof ServerboundPongPacket pong && pacer.link.acknowledge(pong.getId())) {
             pacer.wake();
             return;
         }
@@ -184,6 +187,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
             pacer.wake();
         } else if (msg instanceof ClientboundSetChunkCacheRadiusPacket update) {
             nativeRadius = update.getRadius();
+            recomputeFarMinDist();
             advertised = Math.max(nativeRadius, target);
             pacer.wake();
             if (advertised != nativeRadius) msg = new ClientboundSetChunkCacheRadiusPacket(advertised);
@@ -214,6 +218,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
         } else if (msg instanceof ClientboundLoginPacket login) {
             networkDimension = login.commonPlayerSpawnInfo().dimension();
             nativeRadius = advertised = login.chunkRadius();
+            recomputeFarMinDist();
             if (plugin.enabledDimension(networkDimension)) {
                 target = Math.min(plugin.settings.distance(), client);
                 if (target > nativeRadius) {
@@ -242,11 +247,23 @@ public final class NativeBridge extends ChannelDuplexHandler {
         pacer.tick(context, source, center == null ? x : center.getX(), center == null ? z : center.getZ(), target, nativeRadius, direction);
     }
 
+    private void recomputeFarMinDist() {
+        if (farTrackingRange < 0) return;
+        int radius = nativeRadius > 0 ? nativeRadius : farFallbackRadius;
+        farMinDistSq = FarPlayerTracker.effectiveMinDistSq(farTrackingRange, radius);
+    }
+
+    public void updateFarTrackingRange(int playerTrackingRange, int vanillaChunks) {
+        farTrackingRange = playerTrackingRange;
+        farFallbackRadius = vanillaChunks;
+        recomputeFarMinDist();
+    }
+
     public void tickFarPlayers(FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
                         double vx, double vz, int horizonChunks, long tick, Settings.FarPlayers config) {
         if (context == null || context.isRemoved()) return;
         int horizonBlocks = horizonChunks <= 0 ? 0 : horizonChunks << 4;
-        farPlayers.sync(context, index, viewerUuid, worldUid, vx, vz, horizonBlocks, tick, config);
+        farPlayers.sync(context, index, viewerUuid, worldUid, vx, vz, horizonBlocks, farMinDistSq, tick, config);
     }
 
     public void teleport() {
@@ -256,7 +273,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
 
     public void resetFarPlayers() {
         if (context == null || context.isRemoved()) return;
-        farPlayers.reset(context, false, false);
+        farPlayers.despawnReplicas(context);
     }
 
     public StatsFormatter.PlayerSnapshot snapshot(String name) {

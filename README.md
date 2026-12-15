@@ -4,9 +4,9 @@
 
 ## 运行环境
 
-* **服务端**：Paper / Folia 26.1+
+* **服务端**：Paper / Folia 26.1
 
-* **Java 版本**：Java 25+
+* **Java 版本**：Java 25
 
 * **前置插件**：无（可选自动适配 LuckPerms、Floodgate / Geyser、ASP / Slime）
 
@@ -16,24 +16,24 @@
 
 主命令 `/skyhorizons` 可简写为 `/sh`，管理员命令需要 `skyhorizons.admin` 权限。
 
-| 命令 | 说明 | 
-| ----- | ----- | 
-| `/sh` 或 `/sh stats` | 查看缓存命中率、在线会话、发送路径与远景玩家总览 | 
-| `/sh stats players` | 查看所有在线玩家的远景视距、队列、拥塞状态与远景副本数 | 
-| `/sh stats <player>` | 查看指定玩家的详细会话指标 | 
-| `/sh reload` | 热重载 `config.yml` 与 `strip.yml` | 
-| `/sh refresh` | 刷新当前世界（控制台执行时刷新全部世界）的远景缓存 | 
+| 命令 | 说明 |
+| ----- | ----- |
+| `/sh` 或 `/sh stats` | 查看缓存命中率、在线会话、发送路径与远景玩家总览 |
+| `/sh stats players` | 查看所有在线玩家的远景视距、队列、拥塞状态与远景副本数 |
+| `/sh stats <player>` | 查看指定玩家的详细会话指标 |
+| `/sh reload` | 热重载 `config.yml` 与 `strip.yml` |
+| `/sh refresh` | 刷新当前世界（控制台执行时刷新全部世界）的远景缓存 |
 
-| 权限节点 | 说明 | 
-| ----- | ----- | 
-| `skyhorizons.admin` | 使用 `/skyhorizons`（`/sh`）管理与统计命令（默认 OP） | 
-| `skyhorizons.distance.<N>` | 指定玩家最大远景视距（`N` 为 `2`\~`96`，取最高权限值） | 
+| 权限节点 | 说明 |
+| ----- | ----- |
+| `skyhorizons.admin` | 使用 `/skyhorizons`（`/sh`）管理与统计命令（默认 OP） |
+| `skyhorizons.distance.<N>` | 指定玩家最大远景视距（`N` 为 `2`\~`96`，取最高权限值） |
 
 ## 默认配置
 
 主配置文件为 `config.yml`，方块实体剥离列表独立保存在 `strip.yml` 中。
 
-```
+```yaml
 horizon-distance: 32             # 最大远景视距（2~96，支持权限 skyhorizons.distance.<N>）
 workers: 2                       # 异步编码线程数（1~16）
 disabled-worlds:                 # 禁用的世界
@@ -72,5 +72,4 @@ pacing:
   raw-global-mib-per-second: auto # 全服限速（直通，auto 或 1~8192）
 
 bedrock-skip: true               # 跳过 Geyser/Floodgate 基岩版玩家
-
 ```

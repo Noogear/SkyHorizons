@@ -298,6 +298,14 @@ public final class FarPlayerIndex {
     int nearestInto(UUID worldUid, UUID viewerUuid, double vx, double vz,
                     double maxDistance, int limit, Predicate<UUID> eligible,
                     Snapshot[] outSnaps, double[] outDistSq) {
+        return nearestInto(worldUid, viewerUuid, vx, vz,
+            FarPlayerTracker.MIN_FAR_DIST * FarPlayerTracker.MIN_FAR_DIST,
+            maxDistance, limit, eligible, outSnaps, outDistSq);
+    }
+
+    int nearestInto(UUID worldUid, UUID viewerUuid, double vx, double vz,
+                    double minDistSq, double maxDistance, int limit, Predicate<UUID> eligible,
+                    Snapshot[] outSnaps, double[] outDistSq) {
         if (limit <= 0 || maxDistance <= 0.0 || worldUid == null) return 0;
         WorldGrid grid = worldGrids.get(worldUid);
         if (grid == null) return 0;
@@ -306,7 +314,6 @@ public final class FarPlayerIndex {
         if (cap <= 0) return 0;
 
         double maxDistSq = maxDistance * maxDistance;
-        double minDistSq = FarPlayerTracker.MIN_FAR_DIST * FarPlayerTracker.MIN_FAR_DIST;
         int minCx = Mth.floor(vx - maxDistance) >> CELL_SHIFT;
         int maxCx = Mth.floor(vx + maxDistance) >> CELL_SHIFT;
         int minCz = Mth.floor(vz - maxDistance) >> CELL_SHIFT;

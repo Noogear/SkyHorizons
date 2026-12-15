@@ -33,6 +33,7 @@ public final class ChunkSource {
     private final ObjectOpenHashSet<ChunkView> watchers = new ObjectOpenHashSet<>();
     public final ServerLevel level;
     public final SkyChunkEncoder encoder;
+    public final int playerTrackingRange;
     private final SkyHorizons plugin;
     private final RegionPresenceIndex index;
     private final SlimeStorage slime;
@@ -59,6 +60,8 @@ public final class ChunkSource {
     public ChunkSource(SkyHorizons plugin, CraftWorld world) throws ReflectiveOperationException {
         this.plugin = plugin;
         level = world.getHandle();
+        int baseTrack = level.spigotConfig != null ? level.spigotConfig.playerTrackingRange : 48;
+        playerTrackingRange = Math.max(0, level.getServer().getScaledTrackingDistance(baseTrack));
         encoder = new SkyChunkEncoder(level, plugin.settings);
         dirtyPolicy = new DirtyPolicy(plugin.settings.refresh());
         deltaEnabled = plugin.settings.deltaIntervalTicks() > 0 && !encoder.hasAntiXray();
