@@ -7,7 +7,7 @@ import it.unimi.dsi.fastutil.longs.*;
 import java.util.concurrent.CompletableFuture;
 
 // Coordinator publishes changes under the monitor only after wait-free radius pre-filtering.
-// Only the EventLoop touches delivery state; empty-check guards avoid unnecessary hash lookups.
+// Only the EventLoop touches delivery state; loadRadius = R, retainRadius = R + UNLOAD_MARGIN (1-chunk anti-jitter hysteresis).
 public final class ChunkView {
     @FunctionalInterface
     public interface DeltaSink {
@@ -29,16 +29,21 @@ public final class ChunkView {
         due.defaultReturnValue(Long.MIN_VALUE);
     }
     private final Long2BooleanOpenHashMap presence = new Long2BooleanOpenHashMap();
-    private final LongPredicate outsideRadius = p -> !inRadius(p);
-    private final LongPredicate outsideOrInner = p -> !inRadius(p) || inInner(p);
+    private final LongPredicate outsideRetain = p -> !inRetainRadius(p);
+    private final LongPredicate outsideLoadOrInner = p -> !inLoadRadius(p) || inInner(p);
     private long nextDue = Long.MAX_VALUE;
     private volatile boolean hasInbox;
     volatile boolean woken;
-    volatile int x, z, radius = -1;
+    volatile int x, z, radius = -1, retainRadius = -1;
     int inner;
 
-    boolean inRadius(long pos) {
+    boolean inLoadRadius(long pos) {
         int r = radius;
+        return r >= 0 && ChunkOrder.within((int) pos - x, (int) (pos >> 32) - z, r);
+    }
+
+    boolean inRetainRadius(long pos) {
+        int r = retainRadius;
         return r >= 0 && ChunkOrder.within((int) pos - x, (int) (pos >> 32) - z, r);
     }
 
@@ -48,17 +53,17 @@ public final class ChunkView {
 
     // Wait-free radius pre-filter avoids acquiring monitor for out-of-range players.
     public boolean watchesHorizon(long pos) {
-        if (!inRadius(pos)) return false;
+        if (!inRetainRadius(pos)) return false;
         synchronized (this) {
-            return inRadius(pos) && !nativeChunks.contains(pos);
+            return inRetainRadius(pos) && !nativeChunks.contains(pos);
         }
     }
 
     // Wait-free radius pre-filter before checking delivered horizon frame state.
     public boolean hasDeliveredHorizon(long pos) {
-        if (!inRadius(pos)) return false;
+        if (!inRetainRadius(pos)) return false;
         synchronized (this) {
-            if (!inRadius(pos) || nativeChunks.contains(pos)) return false;
+            if (!inRetainRadius(pos) || nativeChunks.contains(pos)) return false;
             long fp = sent.get(pos);
             return fp != Long.MIN_VALUE && fp != ChunkFrame.NATIVE;
         }
@@ -68,21 +73,23 @@ public final class ChunkView {
         this.x = x;
         this.z = z;
         this.radius = radius;
+        this.retainRadius = radius < 0 ? -1 : radius + ChunkOrder.UNLOAD_MARGIN;
         this.inner = inner;
         if (hasInbox) {
-            if (!due.isEmpty()) due.keySet().removeIf(outsideRadius);
-            if (!presence.isEmpty()) presence.keySet().removeIf(outsideRadius);
+            if (!due.isEmpty()) due.keySet().removeIf(outsideRetain);
+            if (!presence.isEmpty()) presence.keySet().removeIf(outsideRetain);
             if (due.isEmpty()) nextDue = Long.MAX_VALUE;
             hasInbox = !due.isEmpty() || !presence.isEmpty();
         }
-        if (!queue.isEmpty()) queue.keySet().removeIf(outsideOrInner);
-        if (!refresh.isEmpty()) refresh.removeIf(outsideRadius);
+        if (!queue.isEmpty()) queue.keySet().removeIf(outsideLoadOrInner);
+        if (!refresh.isEmpty()) refresh.removeIf(outsideRetain);
         woken = true;
     }
 
     synchronized void reset(boolean dimension) {
         if (dimension) nativeChunks.clear();
         radius = -1;
+        retainRadius = -1;
         sent.clear();
         exactSent.clear();
         queue.clear();
@@ -120,8 +127,12 @@ public final class ChunkView {
         else exactSent.remove(pos);
     }
 
-    synchronized void removeSent(long pos) {
-        exactSent.remove(pos);
+    // Single-lock batch cleanup of exactSent flags for all chunks unloaded in a movement step.
+    synchronized void removeExactSentBatch(LongArrayList removed) {
+        if (exactSent.isEmpty()) return;
+        for (int i = 0, n = removed.size(); i < n; i++) {
+            exactSent.remove(removed.getLong(i));
+        }
     }
 
     // Handles an outbound native chunk packet: detects resends (island reset/refresh)
@@ -148,7 +159,7 @@ public final class ChunkView {
 
     synchronized boolean forget(long pos) {
         boolean nativeChunk = nativeChunks.remove(pos);
-        if (!inRadius(pos)) return false;
+        if (!inRetainRadius(pos)) return false;
         if (!nativeChunk) return sent.containsKey(pos);
         if (hasInbox) {
             due.remove(pos);
@@ -162,13 +173,13 @@ public final class ChunkView {
     }
 
     public void calibrate(long pos, boolean present) {
-        if (!inRadius(pos)) return;
+        if (!inRetainRadius(pos)) return;
         synchronized (this) {
             long fp = sent.get(pos);
             if (fp != Long.MIN_VALUE && fp != ChunkFrame.NATIVE && (fp == ChunkFrame.AIR) == present) {
                 exactSent.remove(pos);
             }
-            if (inRadius(pos)) {
+            if (inRetainRadius(pos)) {
                 presence.put(pos, present);
                 hasInbox = true;
                 woken = true;
@@ -178,10 +189,10 @@ public final class ChunkView {
 
     // Earliest-wins scheduling for immediate invalidations and retries.
     public void schedule(long pos, long when) {
-        if (!inRadius(pos)) return;
+        if (!inRetainRadius(pos)) return;
         synchronized (this) {
             exactSent.remove(pos);
-            if (!inRadius(pos)) return;
+            if (!inRetainRadius(pos)) return;
             if (due.isEmpty() || when - nextDue < 0) nextDue = when;
             long existing = due.get(pos);
             if (existing == Long.MIN_VALUE || when - existing < 0) due.put(pos, when);

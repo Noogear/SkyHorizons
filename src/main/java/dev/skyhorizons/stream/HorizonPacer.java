@@ -7,6 +7,8 @@ import dev.skyhorizons.farplayer.FarPlayerTracker;
 import dev.skyhorizons.nms.PacketAccess;
 
 import io.netty.channel.ChannelHandlerContext;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.world.level.ChunkPos;
@@ -118,10 +120,14 @@ public final class HorizonPacer {
     final ChunkView view = new ChunkView();
     final LongPredicate chunkLoaded = view::hasChunk;
     DirectPath direct;
+    private static final int MAX_INCREMENTAL_STEP = 4;
     private volatile ChunkSource source;
     private long[] order;
-    private int direction;
+    private int originX, originZ;
     private int cursor;
+    private int pullCounter;
+    private final LongLinkedOpenHashSet pending = new LongLinkedOpenHashSet(256);
+    private final LongArrayList unloadScratch = new LongArrayList(128);
     private volatile long sleepUntil;
     private volatile int lastX, lastZ, lastDistance, lastVanilla;
     private volatile int statSent, statQueue, statRefresh;
@@ -207,8 +213,11 @@ public final class HorizonPacer {
         link.reset();
         source = null;
         order = null;
-        direction = 0;
+        originX = originZ = 0;
         cursor = 0;
+        pullCounter = 0;
+        pending.clear();
+        unloadScratch.clear();
         statSent = statQueue = statRefresh = 0;
         sleepUntil = 0;
     }
@@ -240,7 +249,7 @@ public final class HorizonPacer {
         ctx.write(new ClientboundForgetLevelChunkPacket(new ChunkPos((int) pos, (int) (pos >> 32))));
     }
 
-    void tick(ChannelHandlerContext ctx, ChunkSource world, int x, int z, int distance, int vanilla, int dir, FarPlayerTracker farPlayers) {
+    void tick(ChannelHandlerContext ctx, ChunkSource world, int x, int z, int distance, int vanilla, double moveDx, double moveDz, FarPlayerTracker farPlayers) {
         lastX = x;
         lastZ = z;
         lastDistance = distance;
@@ -258,36 +267,107 @@ public final class HorizonPacer {
         boolean needsFlush = false;
         boolean moved = source != world || x != view.x || z != view.z || distance != view.radius || vanilla != view.inner;
         if (moved) {
-            if (source != null && source != world) reset(ctx, true);
+            boolean worldChanged = source != world;
+            int oldX = view.x, oldZ = view.z;
+            int oldRadius = view.radius, oldRetain = view.retainRadius, oldVanilla = view.inner;
+            int maxStep = Math.max(Math.abs(x - oldX), Math.abs(z - oldZ));
+            boolean incremental = source != null && !worldChanged
+                && distance == oldRadius && vanilla == oldVanilla
+                && maxStep > 0 && maxStep <= MAX_INCREMENTAL_STEP;
+
+            if (worldChanged && source != null) reset(ctx, true);
             view.move(x, z, distance, vanilla);
             if (source == null) world.watch(view);
             source = world;
-            if (!view.sent.isEmpty()) {
-                var unloadPath = (direct != null && world.encoder.forgetPrefix != null)
-                    ? direct.target(world.encoder.empty.threshold()) : null;
-                byte[] forgetPrefix = unloadPath != null ? world.encoder.forgetPrefix : null;
-                boolean unloadedAny = false;
-                for (var it = view.sent.keySet().iterator(); it.hasNext();) {
-                    long pos = it.nextLong();
-                    if (!view.inRadius(pos)) {
-                        unload(ctx, unloadPath, forgetPrefix, pos);
-                        view.removeSent(pos);
-                        it.remove();
-                        unloadedAny = true;
-                        needsFlush = true;
+
+            var unloadPath = (!view.sent.isEmpty() && direct != null && world.encoder.forgetPrefix != null)
+                ? direct.target(world.encoder.empty.threshold()) : null;
+            byte[] forgetPrefix = unloadPath != null ? world.encoder.forgetPrefix : null;
+
+            int retainRadius = distance + ChunkOrder.UNLOAD_MARGIN;
+            if (incremental) {
+                int curX = oldX, curZ = oldZ;
+                boolean singleStep = maxStep == 1;
+                boolean checkEnterInner = distance <= vanilla + 1;
+                boolean checkNativeBounds = !singleStep || distance < vanilla + 2;
+                while (curX != x || curZ != z) {
+                    int sx = Integer.compare(x, curX);
+                    int sz = Integer.compare(z, curZ);
+                    int nextX = curX + sx;
+                    int nextZ = curZ + sz;
+
+                    // 1. O(R) trailing crescent unload outside retainRadius (R + UNLOAD_MARGIN)
+                    boolean hasSent = !view.sent.isEmpty();
+                    boolean hasPending = !pending.isEmpty();
+                    if (hasSent || hasPending) {
+                        long[] exitOffsets = ChunkOrder.enterOffsets(oldRetain, -sx, -sz);
+                        for (int i = 0, len = exitOffsets.length; i < len; i++) {
+                            long off = exitOffsets[i];
+                            int px = curX + (int) off;
+                            int pz = curZ + (int) (off >> 32);
+                            if (!singleStep && ChunkOrder.within(px - x, pz - z, retainRadius)) continue;
+                            long pos = key(px, pz);
+                            if (hasPending) pending.remove(pos);
+                            if (hasSent && view.sent.remove(pos) != Long.MIN_VALUE) {
+                                unload(ctx, unloadPath, forgetPrefix, pos);
+                                unloadScratch.add(pos);
+                            }
+                        }
+                    }
+
+                    // 2. O(R) leading crescent load inside loadRadius (R)
+                    long[] enterOffsets = ChunkOrder.enterOffsets(distance, sx, sz);
+                    for (int i = 0, len = enterOffsets.length; i < len; i++) {
+                        long off = enterOffsets[i];
+                        int px = nextX + (int) off;
+                        int pz = nextZ + (int) (off >> 32);
+                        if (!singleStep && !ChunkOrder.within(px - x, pz - z, distance)) continue;
+                        if (checkEnterInner && ChunkOrder.inNativeRange(px - x, pz - z, vanilla)) continue;
+                        long pos = key(px, pz);
+                        if (view.missing(pos)) pending.add(pos);
+                    }
+
+                    // 3. O(r_native) native-exit backfill to prevent holes if Paper skipped a chunk before it left native range
+                    long[] nativeExit = ChunkOrder.nativeExitOffsets(vanilla, sx, sz);
+                    for (int i = 0, len = nativeExit.length; i < len; i++) {
+                        long off = nativeExit[i];
+                        int px = curX + (int) off;
+                        int pz = curZ + (int) (off >> 32);
+                        if (checkNativeBounds && (!ChunkOrder.within(px - x, pz - z, distance)
+                            || ChunkOrder.inNativeRange(px - x, pz - z, vanilla))) continue;
+                        long pos = key(px, pz);
+                        if (view.missing(pos)) pending.add(pos);
+                    }
+
+                    curX = nextX;
+                    curZ = nextZ;
+                }
+            } else {
+                pending.clear();
+                if (!view.sent.isEmpty()) {
+                    for (var it = view.sent.keySet().iterator(); it.hasNext();) {
+                        long pos = it.nextLong();
+                        if (!ChunkOrder.within((int) pos - x, (int) (pos >> 32) - z, retainRadius)) {
+                            unload(ctx, unloadPath, forgetPrefix, pos);
+                            unloadScratch.add(pos);
+                            it.remove();
+                        }
                     }
                 }
-                if (unloadedAny && farPlayers != null && farPlayers.hasActiveReplicas()) {
+                originX = x;
+                originZ = z;
+                order = ChunkOrder.offsets(distance, ChunkOrder.direction(moveDx, moveDz));
+                cursor = ChunkOrder.startCursor(order, vanilla);
+            }
+
+            if (!unloadScratch.isEmpty()) {
+                view.removeExactSentBatch(unloadScratch);
+                unloadScratch.clear();
+                needsFlush = true;
+                if (farPlayers != null && farPlayers.hasActiveReplicas()) {
                     farPlayers.evictWithoutChunk(ctx, chunkLoaded);
                 }
             }
-            direction = dir;
-            order = ChunkOrder.offsets(distance, direction);
-            cursor = ChunkOrder.startCursor(order, vanilla);
-        } else if (order != null && cursor < order.length && dir != 0 && dir != direction) {
-            direction = dir;
-            order = ChunkOrder.offsets(distance, direction);
-            cursor = ChunkOrder.startCursor(order, vanilla);
         }
 
         if (!ctx.channel().isWritable()) {
@@ -301,7 +381,7 @@ public final class HorizonPacer {
         view.collect(now);
         var queue = view.queue;
         var refresh = view.refresh;
-        int end = order.length;
+        int end = order != null ? order.length : 0;
         int limit = Math.max(48, plugin.settings.real() + plugin.settings.air());
 
         long deadline = now + MAX_TICK_NANOS;
@@ -315,16 +395,37 @@ public final class HorizonPacer {
             refresh.removeFirstLong();
             refreshOps++;
         }
-        for (int i = 0; i < 256 && cursor < end && queue.size() < limit; i++) {
+        boolean orderAtOrigin = originX == x && originZ == z;
+        for (int i = 0; i < 256 && queue.size() < limit; i++) {
             if (i >= 32 && (i & 31) == 31 && System.nanoTime() - deadline >= 0) break;
-            long offset = order[cursor];
-            long pos = key(x + (int) offset, z + (int) (offset >> 32));
-            if (!view.inInner(pos) && view.missing(pos)) {
-                var result = source.request(pos, now);
-                if (result == null) break;
-                queue.put(pos, result);
+            boolean hasPending = !pending.isEmpty();
+            boolean hasOrder = cursor < end;
+            if (!hasPending && !hasOrder) break;
+            // Dual-track 3:1 interleaving: prioritize newly exposed movement chunks without starving initial sweep.
+            if (hasPending && (!hasOrder || (pullCounter++ & 3) != 3)) {
+                long pos = pending.firstLong();
+                int dx = (int) pos - x, dz = (int) (pos >> 32) - z;
+                if (ChunkOrder.within(dx, dz, distance) && !ChunkOrder.inNativeRange(dx, dz, vanilla) && view.missing(pos)) {
+                    var result = source.request(pos, now);
+                    if (result == null) break;
+                    queue.put(pos, result);
+                }
+                pending.removeFirstLong();
+            } else {
+                long offset = order[cursor];
+                int px = originX + (int) offset, pz = originZ + (int) (offset >> 32);
+                int dx = px - x, dz = pz - z;
+                if ((orderAtOrigin || ChunkOrder.within(dx, dz, distance))
+                    && !ChunkOrder.inNativeRange(dx, dz, vanilla)) {
+                    long pos = key(px, pz);
+                    if (view.missing(pos)) {
+                        var result = source.request(pos, now);
+                        if (result == null) break;
+                        queue.put(pos, result);
+                    }
+                }
+                cursor++;
             }
-            cursor++;
         }
 
         if (!queue.isEmpty() && link.allows(now)) {
@@ -347,11 +448,11 @@ public final class HorizonPacer {
 
         int curSent = view.sent.size();
         if (curSent != statSent) statSent = curSent;
-        int curQueue = queue.size();
+        int curQueue = queue.size() + pending.size();
         if (curQueue != statQueue) statQueue = curQueue;
         int curRefresh = refresh.size();
         if (curRefresh != statRefresh) statRefresh = curRefresh;
-        boolean idle = queue.isEmpty() && refresh.isEmpty() && cursor >= end
+        boolean idle = queue.isEmpty() && refresh.isEmpty() && pending.isEmpty() && cursor >= end
             && link.outstanding() == 0 && !view.hasPendingEvents();
         sleepUntil = idle ? view.nextDueNanos() : 0;
     }

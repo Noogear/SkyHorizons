@@ -358,4 +358,114 @@ class StreamPipelineTest {
         assertFalse(view.queue.containsKey(edgePos));
     }
 
+    @Test void crescentEnterExitAndNativeExitTablesMatchExactSetDifference() {
+        int[] radii = {8, 16, 32};
+        for (int r : radii) {
+            int retain = r + ChunkOrder.UNLOAD_MARGIN;
+            for (int sx = -1; sx <= 1; sx++) {
+                for (int sz = -1; sz <= 1; sz++) {
+                    if (sx == 0 && sz == 0) continue;
+
+                    // 1. enterOffsets(r, sx, sz) == C(x1, z1, r) \ C(x0, z0, r)
+                    var expectedEnter = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+                    for (int ox = -r; ox <= r; ox++) {
+                        for (int oz = -r; oz <= r; oz++) {
+                            if (ChunkOrder.within(ox, oz, r) && !ChunkOrder.within(ox + sx, oz + sz, r)) {
+                                expectedEnter.add(HorizonPacer.key(ox, oz));
+                            }
+                        }
+                    }
+                    long[] actualEnter = ChunkOrder.enterOffsets(r, sx, sz);
+                    assertEquals(expectedEnter.size(), actualEnter.length, "enter size mismatch r=" + r);
+                    int prevDist = -1;
+                    for (long off : actualEnter) {
+                        assertTrue(expectedEnter.remove(off), "unexpected enter offset");
+                        int ox = (int) off, oz = (int) (off >> 32);
+                        int d = ox * ox + oz * oz;
+                        assertTrue(d >= prevDist, "enterOffsets must be sorted by distSq");
+                        prevDist = d;
+                    }
+                    assertTrue(expectedEnter.isEmpty());
+
+                    // 2. enterOffsets(retain, -sx, -sz) == C(x0, z0, retain) \ C(x1, z1, retain)
+                    var expectedExit = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+                    for (int ox = -retain; ox <= retain; ox++) {
+                        for (int oz = -retain; oz <= retain; oz++) {
+                            if (ChunkOrder.within(ox, oz, retain) && !ChunkOrder.within(ox - sx, oz - sz, retain)) {
+                                expectedExit.add(HorizonPacer.key(ox, oz));
+                            }
+                        }
+                    }
+                    long[] actualExit = ChunkOrder.enterOffsets(retain, -sx, -sz);
+                    assertEquals(expectedExit.size(), actualExit.length, "exit size mismatch retain=" + retain);
+                    for (long off : actualExit) {
+                        assertTrue(expectedExit.remove(off), "unexpected exit offset");
+                    }
+                    assertTrue(expectedExit.isEmpty());
+                }
+            }
+        }
+
+        // 3. nativeExitOffsets(v, sx, sz) == inNativeRange(0,0,v) \ inNativeRange(sx,sz,v)
+        for (int v : new int[]{4, 10}) {
+            int limit = v + 1;
+            for (int sx = -1; sx <= 1; sx++) {
+                for (int sz = -1; sz <= 1; sz++) {
+                    if (sx == 0 && sz == 0) continue;
+                    var expected = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+                    for (int ox = -limit; ox <= limit; ox++) {
+                        for (int oz = -limit; oz <= limit; oz++) {
+                            if (ChunkOrder.inNativeRange(ox, oz, v) && !ChunkOrder.inNativeRange(ox - sx, oz - sz, v)) {
+                                expected.add(HorizonPacer.key(ox, oz));
+                            }
+                        }
+                    }
+                    long[] actual = ChunkOrder.nativeExitOffsets(v, sx, sz);
+                    assertEquals(expected.size(), actual.length, "nativeExit size mismatch v=" + v);
+                    for (long off : actual) {
+                        assertTrue(expected.remove(off), "unexpected nativeExit offset");
+                    }
+                    assertTrue(expected.isEmpty());
+                }
+            }
+        }
+    }
+
+    @Test void unloadMarginRetainsBoundaryRingAndAdvertisesPlusOne() {
+        assertEquals(10, NativeBridge.advertisedRadius(10, 10));
+        assertEquals(10, NativeBridge.advertisedRadius(10, 0));
+        assertEquals(20 + ChunkOrder.UNLOAD_MARGIN, NativeBridge.advertisedRadius(10, 20));
+        assertEquals(ChunkOrder.MAX_RADIUS + ChunkOrder.UNLOAD_MARGIN,
+            NativeBridge.advertisedRadius(10, ChunkOrder.MAX_RADIUS));
+
+        var view = new ChunkView();
+        int r = 16;
+        view.move(0, 0, r, 6);
+        long westEdge = HorizonPacer.key(-r, 0);
+        view.markSent(westEdge, 42L, true);
+        assertTrue(view.inLoadRadius(westEdge));
+        assertTrue(view.inRetainRadius(westEdge));
+
+        // 1-chunk step east: westEdge is at distance r+1 -> outside loadRadius, still inside retainRadius (0 unload!)
+        view.move(1, 0, r, 6);
+        assertFalse(view.inLoadRadius(westEdge));
+        assertTrue(view.inRetainRadius(westEdge));
+        assertTrue(view.watchesHorizon(westEdge));
+
+        // Stepping back west: westEdge is back in loadRadius with zero resend needed
+        view.move(0, 0, r, 6);
+        assertTrue(view.inLoadRadius(westEdge));
+        assertTrue(view.hasChunk(westEdge));
+
+        // 2-chunk step east: westEdge is at distance r+2 -> outside retainRadius, eligible for batch unload
+        view.move(2, 0, r, 6);
+        assertFalse(view.inRetainRadius(westEdge));
+        var removed = new it.unimi.dsi.fastutil.longs.LongArrayList();
+        removed.add(westEdge);
+        view.sent.remove(westEdge);
+        view.removeExactSentBatch(removed);
+        assertFalse(view.hasChunk(westEdge));
+        assertEquals(ChunkView.NATIVE_FORWARD, view.onNativeChunk(westEdge));
+    }
+
 }

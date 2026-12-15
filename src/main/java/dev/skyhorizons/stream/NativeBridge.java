@@ -71,6 +71,11 @@ public final class NativeBridge extends ChannelDuplexHandler {
         return current == null || !current.equals(next);
     }
 
+    static int advertisedRadius(int nativeRad, int horizonTarget) {
+        if (horizonTarget <= nativeRad) return nativeRad;
+        return Math.min(ChunkOrder.MAX_RADIUS + ChunkOrder.UNLOAD_MARGIN, horizonTarget + ChunkOrder.UNLOAD_MARGIN);
+    }
+
     @Override public void handlerAdded(ChannelHandlerContext ctx) {
         context = ctx;
         pacer.bindDeltaSink(ctx);
@@ -165,13 +170,13 @@ public final class NativeBridge extends ChannelDuplexHandler {
         int cz = center != null ? center.getZ() : (Mth.floor(playerZ) >> 4);
 
         if (!pacer.canSkipTick(src, cx, cz, src == null ? 0 : horizonTarget, vanilla)) {
-            int dir = (!hasLastTickPos || src != lastTickSource)
-                ? 0 : ChunkOrder.direction(playerX - lastTickX, playerZ - lastTickZ);
+            double moveDx = (!hasLastTickPos || src != lastTickSource) ? 0.0 : (playerX - lastTickX);
+            double moveDz = (!hasLastTickPos || src != lastTickSource) ? 0.0 : (playerZ - lastTickZ);
             lastTickX = playerX;
             lastTickZ = playerZ;
             hasLastTickPos = true;
             lastTickSource = src;
-            tick(src, cx, cz, horizonTarget, vanilla, dir);
+            tick(src, cx, cz, horizonTarget, vanilla, moveDx, moveDz);
         }
 
         long currentFarTick = ++farTickCounter;
@@ -344,7 +349,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
         } else if (msg instanceof ClientboundSetChunkCacheRadiusPacket update) {
             nativeRadius = update.getRadius();
             recomputeFarMinDist();
-            advertised = Math.max(nativeRadius, target);
+            advertised = advertisedRadius(nativeRadius, target);
             pacer.wake();
             if (advertised != nativeRadius) msg = new ClientboundSetChunkCacheRadiusPacket(advertised);
         } else if (msg instanceof ClientboundPlayerInfoUpdatePacket info) {
@@ -378,10 +383,11 @@ public final class NativeBridge extends ChannelDuplexHandler {
             recomputeFarMinDist();
             if (plugin.enabledDimension(networkDimension)) {
                 target = Math.min(plugin.settings.distance(), client);
-                if (target > nativeRadius) {
+                int want = advertisedRadius(nativeRadius, target);
+                if (want > nativeRadius) {
                     try {
-                        msg = PacketAccess.radius(login, target);
-                        advertised = target;
+                        msg = PacketAccess.radius(login, want);
+                        advertised = want;
                     } catch (ReflectiveOperationException e) {
                         plugin.getLogger().warning("Using post-login radius update: " + e);
                     }
@@ -399,17 +405,17 @@ public final class NativeBridge extends ChannelDuplexHandler {
         return msg;
     }
 
-    public void tick(ChunkSource source, int x, int z, int horizon, int vanilla, int direction) {
+    public void tick(ChunkSource source, int x, int z, int horizon, int vanilla, double moveDx, double moveDz) {
         if (context.isRemoved()) return;
         if (nativeRadius <= 0) nativeRadius = vanilla;
         target = source == null ? 0 : horizon;
-        int radius = Math.max(nativeRadius, target);
+        int radius = advertisedRadius(nativeRadius, target);
         if (advertised != radius) {
             context.writeAndFlush(new ClientboundSetChunkCacheRadiusPacket(radius));
             advertised = radius;
         }
         // Player coordinates may advance before the client receives its new cache center.
-        pacer.tick(context, source, center == null ? x : center.getX(), center == null ? z : center.getZ(), target, nativeRadius, direction, farPlayers);
+        pacer.tick(context, source, center == null ? x : center.getX(), center == null ? z : center.getZ(), target, nativeRadius, moveDx, moveDz, farPlayers);
     }
 
     private void recomputeFarMinDist() {
