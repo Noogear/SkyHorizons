@@ -53,11 +53,13 @@ public final class FarPlayerTracker {
         long sentEquipHash;
         ItemStack[] sentEquipment;
         int sentSwingSeq;
+        FarPlayerIndex.Snapshot lastSnap;
         long nextSyncTick;
 
         TrackedReplica(FarPlayerIndex.Snapshot snap, long nextSyncTick) {
             this.uuid = snap.uuid();
             this.replicaId = snap.replicaId();
+            this.lastSnap = snap;
             this.posCodec.setBase(new Vec3(snap.x(), snap.y(), snap.z()));
             this.sentX = snap.x();
             this.sentY = snap.y();
@@ -115,7 +117,9 @@ public final class FarPlayerTracker {
     }
 
     private boolean isEligible(UUID id) {
-        return knownProfiles.contains(id) && !nativePlayers.contains(id) && !hiddenTargets.contains(id);
+        return !knownProfiles.isEmpty() && knownProfiles.contains(id)
+            && (nativePlayers.isEmpty() || !nativePlayers.contains(id))
+            && (hiddenTargets.isEmpty() || !hiddenTargets.contains(id));
     }
 
     public void setHidden(UUID targetUuid, boolean hidden) {
@@ -148,8 +152,7 @@ public final class FarPlayerTracker {
         var it = active.object2ObjectEntrySet().fastIterator();
         while (it.hasNext()) {
             TrackedReplica tracked = it.next().getValue();
-            long chunkPos = ((Mth.floor(tracked.sentX) >> 4) & 0xffffffffL) | ((long) (Mth.floor(tracked.sentZ) >> 4) << 32);
-            if (!chunkLoaded.test(chunkPos)) {
+            if (!chunkLoaded.test(tracked.lastSnap.chunkPos())) {
                 it.remove();
                 activeReplicaIds.remove(tracked.replicaId);
                 if (toRemove == null) toRemove = new IntArrayList(4);
@@ -252,18 +255,22 @@ public final class FarPlayerTracker {
             candidateDistSq = new double[limit];
         }
 
+        boolean hasActive = !active.isEmpty();
         double enterMaxDist = Math.min(config.maxDistance(), horizonBlocks);
-        double exitMaxDist = active.isEmpty() ? enterMaxDist : Math.min(config.maxDistance() + EXIT_HYSTERESIS, horizonBlocks);
+        double exitMaxDist = hasActive ? Math.min(config.maxDistance() + EXIT_HYSTERESIS, horizonBlocks) : enterMaxDist;
         int candidateCount = index.nearestInto(
             worldUid, viewerUuid, vx, vz, minDistSq, enterMaxDist, exitMaxDist, limit,
-            eligiblePredicate, active.isEmpty() ? null : activePredicate, chunkLoaded,
+            eligiblePredicate, hasActive ? activePredicate : null, chunkLoaded,
             candidateSnaps, candidateDistSq
         );
+        if (candidateCount == 0) {
+            if (hasActive) despawnAll(ctx, false);
+            return;
+        }
 
         // 1. Batched despawn of any active replica that is no longer desired or changed replicaId.
         IntArrayList toRemove = null;
-        if (!active.isEmpty()) {
-            desiredScratch.clear();
+        if (hasActive) {
             for (int i = 0; i < candidateCount; i++) {
                 var snap = candidateSnaps[i];
                 desiredScratch.put(snap.uuid(), snap);
@@ -343,6 +350,10 @@ public final class FarPlayerTracker {
     }
 
     private boolean updateReplica(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap, TrackedReplica tracked, double viewerDistSq) {
+        if (snap == tracked.lastSnap) {
+            return maybeEmitSwing(ctx, snap, tracked, viewerDistSq);
+        }
+        tracked.lastSnap = snap;
         boolean sentAny = false;
         double dx = snap.x() - tracked.sentX;
         double dy = snap.y() - tracked.sentY;
@@ -444,20 +455,26 @@ public final class FarPlayerTracker {
             tracked.sentEquipHash = snap.equipHash();
         }
 
-        int swingSeq = snap.swingSeq();
-        if (swingSeq != tracked.sentSwingSeq) {
-            tracked.sentSwingSeq = swingSeq;
-            if (viewerDistSq <= TIER1_MAX_DIST * TIER1_MAX_DIST
-                && System.nanoTime() - snap.swingAtNanos() <= SWING_MAX_AGE_NANOS) {
-                var swingPkt = snap.swingPacket();
-                if (swingPkt != null) {
-                    ctx.write(swingPkt);
-                    packetsSent++;
-                    sentAny = true;
-                }
-            }
+        if (maybeEmitSwing(ctx, snap, tracked, viewerDistSq)) {
+            sentAny = true;
         }
         return sentAny;
+    }
+
+    private boolean maybeEmitSwing(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap, TrackedReplica tracked, double viewerDistSq) {
+        int swingSeq = snap.swingSeq();
+        if (swingSeq == tracked.sentSwingSeq) return false;
+        tracked.sentSwingSeq = swingSeq;
+        if (viewerDistSq <= TIER1_MAX_DIST * TIER1_MAX_DIST
+            && System.nanoTime() - snap.swingAtNanos() <= SWING_MAX_AGE_NANOS) {
+            var swingPkt = snap.swingPacket();
+            if (swingPkt != null) {
+                ctx.write(swingPkt);
+                packetsSent++;
+                return true;
+            }
+        }
+        return false;
     }
 
     public void despawnReplicas(ChannelHandlerContext ctx) {

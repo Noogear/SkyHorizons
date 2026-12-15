@@ -27,7 +27,6 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.LongPredicate;
 
 public final class NativeBridge extends ChannelDuplexHandler {
     public static final String NAME = "skyhorizons";
@@ -36,7 +35,6 @@ public final class NativeBridge extends ChannelDuplexHandler {
     private final SkyHorizons plugin;
     private final HorizonPacer pacer;
     public final FarPlayerTracker farPlayers = new FarPlayerTracker();
-    private final LongPredicate chunkLoaded;
     private volatile int nativeRadius, advertised, target, client = 96;
     private int farTrackingRange = -1;
     private int farFallbackRadius;
@@ -66,7 +64,6 @@ public final class NativeBridge extends ChannelDuplexHandler {
     public NativeBridge(SkyHorizons plugin) {
         this.plugin = plugin;
         pacer = new HorizonPacer(plugin);
-        chunkLoaded = pacer.view::hasChunk;
     }
 
     // Package-private test helper for verifying same-dimension vs cross-dimension respawn resets.
@@ -177,12 +174,14 @@ public final class NativeBridge extends ChannelDuplexHandler {
             tick(src, cx, cz, horizonTarget, vanilla, dir);
         }
 
-        Settings.FarPlayers fpConfig = plugin.settings.farPlayers();
         long currentFarTick = ++farTickCounter;
-        if (fpConfig.enabled() && (currentFarTick % FarPlayerTracker.TIER1_TICKS == 0)) {
-            UUID worldUid = src == null ? null : sessionWorldUid;
-            if (farPlayers.hasActiveReplicas() || (worldUid != null && plugin.farPlayers.hasTargetsInWorld(worldUid))) {
-                tickFarPlayers(plugin.farPlayers, uuid, worldUid, playerX, playerZ, horizonTarget, currentFarTick, fpConfig);
+        if ((currentFarTick % FarPlayerTracker.TIER1_TICKS) == 0) {
+            Settings.FarPlayers fpConfig = plugin.settings.farPlayers();
+            if (fpConfig.enabled()) {
+                UUID worldUid = src == null ? null : sessionWorldUid;
+                if (farPlayers.hasActiveReplicas() || (worldUid != null && plugin.farPlayers.hasTargetsInWorld(worldUid))) {
+                    tickFarPlayers(plugin.farPlayers, uuid, worldUid, playerX, playerZ, horizonTarget, currentFarTick, fpConfig);
+                }
             }
         }
     }
@@ -243,13 +242,10 @@ public final class NativeBridge extends ChannelDuplexHandler {
         } else if (msg instanceof ServerboundClientInformationPacket info && info.information().viewDistance() >= 2) {
             client = info.information().viewDistance();
             pacer.wake();
-        } else {
-            int swingHand = FarPlayerPackets.inboundSwingHand(msg);
-            if (swingHand >= 0) {
-                UUID uuid = playerUuid;
-                if (uuid != null && plugin.settings.farPlayers().enabled()) {
-                    plugin.farPlayers.recordSwing(uuid, swingHand == 1);
-                }
+        } else if (msg.getClass() == FarPlayerPackets.INBOUND_SWING_CLASS) {
+            UUID uuid = playerUuid;
+            if (uuid != null && plugin.settings.farPlayers().enabled()) {
+                plugin.farPlayers.recordSwing(uuid, FarPlayerPackets.isInboundSwingOffHand(msg));
             }
         }
         ctx.fireChannelRead(msg);
@@ -391,7 +387,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
                     }
                 }
             }
-        } else if (selfEntityId >= 0) {
+        } else if (msg.getClass() == FarPlayerPackets.OUTBOUND_SWING_CLASS && selfEntityId >= 0) {
             int swingHand = FarPlayerPackets.outboundSelfSwingHand(msg, selfEntityId);
             if (swingHand >= 0) {
                 UUID uuid = playerUuid;
@@ -431,7 +427,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
     public void tickFarPlayers(FarPlayerIndex index, UUID viewerUuid, UUID worldUid,
                         double vx, double vz, int horizonChunks, long tick, Settings.FarPlayers config) {
         int horizonBlocks = horizonChunks <= 0 ? 0 : horizonChunks << 4;
-        farPlayers.sync(context, index, viewerUuid, worldUid, vx, vz, horizonBlocks, farMinDistSq, chunkLoaded, tick, config);
+        farPlayers.sync(context, index, viewerUuid, worldUid, vx, vz, horizonBlocks, farMinDistSq, pacer.chunkLoaded, tick, config);
     }
 
     public void setFarPlayerHidden(UUID targetUuid, boolean hidden) {

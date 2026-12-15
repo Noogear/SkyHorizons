@@ -38,6 +38,7 @@ public final class FarPlayerIndex {
         double x,
         double y,
         double z,
+        long chunkPos,
         float yaw,
         float pitch,
         byte yawByte,
@@ -146,12 +147,6 @@ public final class FarPlayerIndex {
     // Package-private test constructor with custom entity ID allocator.
     public FarPlayerIndex(Function<World, Integer> entityIdAllocator) {
         this.entityIdAllocator = level -> entityIdAllocator.apply(level != null ? level.getWorld() : null);
-    }
-
-    static long cellKey(double x, double z) {
-        int cx = Mth.floor(x) >> CELL_SHIFT;
-        int cz = Mth.floor(z) >> CELL_SHIFT;
-        return chunkKey(cx, cz);
     }
 
     static boolean isVanished(Player player) {
@@ -287,25 +282,34 @@ public final class FarPlayerIndex {
             headPacket = FarPlayerPackets.rotateHead(state.replicaId, headYawByte);
         }
 
+        int chunkX = Mth.floor(x) >> 4;
+        int chunkZ = Mth.floor(z) >> 4;
         Snapshot next = new Snapshot(
             uuid, state.replicaId, worldUid,
-            x, y, z, yaw, pitch, yawByte, pitchByte, headYawByte, onGround,
+            x, y, z, chunkKey(chunkX, chunkZ), yaw, pitch, yawByte, pitchByte, headYawByte, onGround,
             flags, livingFlags, pose, skinParts, mainHand, scale, metaHash, equipHash, hasEquip,
             metaPacket, scalePacket, equipment, headPacket, state
         );
         state.snapshot = next;
-        updateCell(state, worldUid, cellKey(x, z));
+        updateCell(state, worldUid, chunkKey(chunkX >> 3, chunkZ >> 3));
     }
 
     // Lock-free, zero-allocation (after first swing per hand) Netty-thread swing recorder.
     public void recordSwing(UUID uuid, boolean offHand) {
-        recordSwing(uuid, offHand, System.nanoTime());
+        if (uuid == null) return;
+        TargetState state = targets.get(uuid);
+        if (state == null) return;
+        recordSwingState(state, offHand, System.nanoTime());
     }
 
     void recordSwing(UUID uuid, boolean offHand, long nowNanos) {
         if (uuid == null) return;
         TargetState state = targets.get(uuid);
         if (state == null) return;
+        recordSwingState(state, offHand, nowNanos);
+    }
+
+    private static void recordSwingState(TargetState state, boolean offHand, long nowNanos) {
         int hand = offHand ? 1 : 0;
         if (state.swingHand == hand && nowNanos - state.swingAtNanos < 50_000_000L) return;
         Packet<? super ClientGamePacketListener> packet;
@@ -361,14 +365,16 @@ public final class FarPlayerIndex {
         ClientboundSetEntityDataPacket metaPacket = (prev != null && prev.metaHash == metaHash && prev.metaPacket != null)
             ? prev.metaPacket
             : FarPlayerPackets.entityData(state.replicaId, flags, livingFlags, pose, mainHand, skinParts);
+        int chunkX = Mth.floor(x) >> 4;
+        int chunkZ = Mth.floor(z) >> 4;
         Snapshot next = new Snapshot(
             uuid, state.replicaId, worldUid,
-            x, y, z, yaw, pitch, yawByte, pitchByte, headYawByte, onGround,
+            x, y, z, chunkKey(chunkX, chunkZ), yaw, pitch, yawByte, pitchByte, headYawByte, onGround,
             flags, livingFlags, pose, skinParts, mainHand, scale, metaHash, equipHash, hasEquipment,
             metaPacket, scalePacket, equipment != null ? equipment : EMPTY_EQUIPMENT, headPacket, state
         );
         state.snapshot = next;
-        updateCell(state, worldUid, cellKey(x, z));
+        updateCell(state, worldUid, chunkKey(chunkX >> 3, chunkZ >> 3));
         return next;
     }
 
@@ -447,16 +453,17 @@ public final class FarPlayerIndex {
                 for (int i = 0, len = bucket.length; i < len; i++) {
                     TargetState state = bucket[i];
                     UUID targetId = state.uuid;
-                    if (targetId.equals(viewerUuid) || !eligible.test(targetId)) continue;
+                    if (targetId.equals(viewerUuid)) continue;
                     Snapshot snap = state.snapshot;
                     if (snap == null || !worldUid.equals(snap.worldUid)) continue;
                     double dx = snap.x - vx;
                     double dz = snap.z - vz;
                     double distSq = dx * dx + dz * dz;
                     if (distSq < minDistSq || distSq > exitMaxDistSq) continue;
-                    if (distSq > enterMaxDistSq && (active == null || !active.test(targetId))) continue;
-                    if (chunkLoaded != null && !chunkLoaded.test(chunkKey(Mth.floor(snap.x) >> 4, Mth.floor(snap.z) >> 4))) continue;
                     if (count == cap && distSq >= outDistSq[cap - 1]) continue;
+                    if (distSq > enterMaxDistSq && (active == null || !active.test(targetId))) continue;
+                    if (!eligible.test(targetId)) continue;
+                    if (chunkLoaded != null && !chunkLoaded.test(snap.chunkPos)) continue;
                     // In-place insertion into ascending top-K array (K is small, typically <= 32).
                     int pos = count < cap ? count++ : cap - 1;
                     while (pos > 0 && distSq < outDistSq[pos - 1]) {

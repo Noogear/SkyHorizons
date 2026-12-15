@@ -91,9 +91,18 @@ public final class FarPlayerPackets {
     private static final Class<?> SERVERBOUND_SWING_CLASS = findClassOrNull("net.minecraft.network.protocol.game.ServerboundSwingPacket");
     private static final MethodHandle SERVERBOUND_SWING_HAND = resolveNoArgHandle(SERVERBOUND_SWING_CLASS, "getHand", InteractionHand.class);
     private static final Class<?> SERVERBOUND_PUNCH_CLASS = findClassOrNull("net.minecraft.network.protocol.game.ServerboundPunchPacket");
+    public static final Class<?> INBOUND_SWING_CLASS =
+        (SERVERBOUND_SWING_CLASS != null && SERVERBOUND_SWING_HAND != null) ? SERVERBOUND_SWING_CLASS : SERVERBOUND_PUNCH_CLASS;
+    private static final boolean INBOUND_SWING_HAS_HAND =
+        SERVERBOUND_SWING_CLASS != null && SERVERBOUND_SWING_HAND != null;
+
     private static final Class<?> CLIENTBOUND_SWING_CLASS = findClassOrNull("net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket");
     private static final MethodHandle CLIENTBOUND_SWING_ID = resolveNoArgHandle(CLIENTBOUND_SWING_CLASS, "entityId", int.class);
     private static final MethodHandle CLIENTBOUND_SWING_HAND = resolveNoArgHandle(CLIENTBOUND_SWING_CLASS, "hand", InteractionHand.class);
+    private static final boolean OUTBOUND_USES_SWING_PACKET =
+        CLIENTBOUND_SWING_CLASS != null && CLIENTBOUND_SWING_ID != null && CLIENTBOUND_SWING_HAND != null;
+    public static final Class<?> OUTBOUND_SWING_CLASS =
+        OUTBOUND_USES_SWING_PACKET ? CLIENTBOUND_SWING_CLASS : ClientboundAnimatePacket.class;
     private static final Object DEFAULT_SWING_ANIMATION = resolveDefaultSwingAnimation();
     private static final MethodHandle CLIENTBOUND_SWING_CTOR = resolveClientboundSwingCtor();
 
@@ -470,26 +479,26 @@ public final class FarPlayerPackets {
         return new ClientboundUpdateAttributesPacket(replicaId, List.of(instance));
     }
 
+    // Caller has already verified msg.getClass() == INBOUND_SWING_CLASS.
+    public static boolean isInboundSwingOffHand(Object msg) {
+        if (!INBOUND_SWING_HAS_HAND) return false;
+        try {
+            return ((InteractionHand) SERVERBOUND_SWING_HAND.invokeExact(msg)) == InteractionHand.OFF_HAND;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     // Returns -1 if not an inbound swing packet, 0 for main hand, 1 for off hand.
     public static int inboundSwingHand(Object msg) {
-        if (SERVERBOUND_SWING_CLASS != null && SERVERBOUND_SWING_CLASS.isInstance(msg) && SERVERBOUND_SWING_HAND != null) {
-            try {
-                return ((InteractionHand) SERVERBOUND_SWING_HAND.invokeExact(msg)) == InteractionHand.OFF_HAND ? 1 : 0;
-            } catch (Throwable ignored) {
-                return -1;
-            }
-        }
-        if (SERVERBOUND_PUNCH_CLASS != null && SERVERBOUND_PUNCH_CLASS.isInstance(msg)) {
-            return 0;
-        }
-        return -1;
+        if (msg == null || msg.getClass() != INBOUND_SWING_CLASS) return -1;
+        return isInboundSwingOffHand(msg) ? 1 : 0;
     }
 
     // Returns -1 if not an outbound self-swing packet, 0 for main hand, 1 for off hand.
     public static int outboundSelfSwingHand(Object msg, int selfEntityId) {
-        if (selfEntityId < 0) return -1;
-        if (CLIENTBOUND_SWING_CLASS != null && CLIENTBOUND_SWING_CLASS.isInstance(msg)
-            && CLIENTBOUND_SWING_ID != null && CLIENTBOUND_SWING_HAND != null) {
+        if (selfEntityId < 0 || msg == null || msg.getClass() != OUTBOUND_SWING_CLASS) return -1;
+        if (OUTBOUND_USES_SWING_PACKET) {
             try {
                 if ((int) CLIENTBOUND_SWING_ID.invokeExact(msg) != selfEntityId) return -1;
                 return ((InteractionHand) CLIENTBOUND_SWING_HAND.invokeExact(msg)) == InteractionHand.OFF_HAND ? 1 : 0;
@@ -497,20 +506,21 @@ public final class FarPlayerPackets {
                 return -1;
             }
         }
-        if (msg instanceof ClientboundAnimatePacket anim && anim.getId() == selfEntityId) {
-            int action = anim.getAction();
-            if (action == 0) return 0; // SWING_MAIN_HAND
-            if (action == 3) return 1; // SWING_OFF_HAND
-        }
+        ClientboundAnimatePacket anim = (ClientboundAnimatePacket) msg;
+        if (anim.getId() != selfEntityId) return -1;
+        int action = anim.getAction();
+        if (action == 0) return 0; // SWING_MAIN_HAND
+        if (action == 3) return 1; // SWING_OFF_HAND
         return -1;
     }
 
     static Packet<? super ClientGamePacketListener> swingPacket(int replicaId, boolean offHand) {
         if (CLIENTBOUND_SWING_CTOR != null) {
             try {
+                InteractionHand hand = offHand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
                 @SuppressWarnings("unchecked")
                 var pkt = (Packet<? super ClientGamePacketListener>) CLIENTBOUND_SWING_CTOR.invokeExact(
-                    replicaId, offHand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND, DEFAULT_SWING_ANIMATION
+                    replicaId, hand, DEFAULT_SWING_ANIMATION
                 );
                 return pkt;
             } catch (Throwable ignored) {}

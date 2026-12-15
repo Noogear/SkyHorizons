@@ -13,6 +13,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongPredicate;
 
 // All view state belongs to one connection's EventLoop.
 public final class HorizonPacer {
@@ -115,6 +116,7 @@ public final class HorizonPacer {
     private boolean drainSawAir;
     final LinkPacer link = new LinkPacer();
     final ChunkView view = new ChunkView();
+    final LongPredicate chunkLoaded = view::hasChunk;
     DirectPath direct;
     private volatile ChunkSource source;
     private long[] order;
@@ -276,7 +278,7 @@ public final class HorizonPacer {
                     }
                 }
                 if (unloadedAny && farPlayers != null && farPlayers.hasActiveReplicas()) {
-                    farPlayers.evictWithoutChunk(ctx, view::hasChunk);
+                    farPlayers.evictWithoutChunk(ctx, chunkLoaded);
                 }
             }
             direction = dir;
