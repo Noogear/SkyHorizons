@@ -1,6 +1,7 @@
 package dev.skyhorizons.chunk;
 
 import com.velocitypowered.natives.compression.VelocityCompressor;
+import com.velocitypowered.natives.util.BufferPreference;
 import com.velocitypowered.natives.util.MoreByteBufUtils;
 import com.velocitypowered.natives.util.Natives;
 import io.netty.buffer.ByteBuf;
@@ -19,8 +20,8 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 
-public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes, int threshold, int idLength, byte[] wire,
-                  long fingerprint, boolean exact) {
+public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes, int threshold, int idLength,
+                  byte[] wire, int wireOffset, long fingerprint, boolean exact) {
     public static final long AIR = 0, NATIVE = 1;
 
     private static final ConcurrentLinkedQueue<VelocityCompressor> ALLOCATED_COMPRESSORS = new ConcurrentLinkedQueue<>();
@@ -75,9 +76,38 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
         }
     }
 
+    public ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes, int threshold, int idLength, byte[] wire,
+               long fingerprint, boolean exact) {
+        this(packet, bytes, threshold, idLength, wire, wire == null ? 0 : varIntPrefixLength(wire), fingerprint, exact);
+    }
+
     ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes, int threshold, byte[] wire,
                long fingerprint, boolean exact) {
-        this(packet, bytes, threshold, 0, wire, fingerprint, exact);
+        this(packet, bytes, threshold, 0, wire, wire == null ? 0 : varIntPrefixLength(wire), fingerprint, exact);
+    }
+
+    static int writeVarInt(byte[] dest, int value) {
+        int i = 0;
+        while ((value & ~0x7F) != 0) {
+            dest[i++] = (byte) ((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        dest[i++] = (byte) value;
+        return i;
+    }
+
+    static byte[] prependLength(byte[] body, int bodyLength) {
+        int prefixLen = VarInt.getByteSize(bodyLength);
+        byte[] framed = new byte[prefixLen + body.length];
+        writeVarInt(framed, bodyLength);
+        System.arraycopy(body, 0, framed, prefixLen, body.length);
+        return framed;
+    }
+
+    private static int varIntPrefixLength(byte[] framed) {
+        int i = 0;
+        while (i < framed.length && (framed[i] & 0x80) != 0) i++;
+        return i < framed.length ? i + 1 : 0;
     }
 
     static long fingerprint(ByteBuf data) {
@@ -96,9 +126,13 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
         return (packet == null ? 0 : bytes) + (wire == null ? 0 : wire.length) + 256;
     }
 
+    public int wireBodyLength() {
+        return wire.length - wireOffset;
+    }
+
     public ClientboundLevelChunkWithLightPacket resolvePacket(RegistryAccess registryAccess) {
         if (packet != null) return packet;
-        byte[] payload = decodeWirePayload(wire, threshold, idLength);
+        byte[] payload = decodeWirePayload(wire, wireOffset, threshold, idLength);
         var buf = new RegistryFriendlyByteBuf(Unpooled.wrappedBuffer(payload), registryAccess);
         try {
             var decoded = ClientboundLevelChunkWithLightPacket.STREAM_CODEC.decode(buf);
@@ -110,16 +144,21 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
     }
 
     static byte[] decodeWirePayload(byte[] wire, int threshold, int idLength) {
-        if (wire == null || idLength < 0)
+        return decodeWirePayload(wire, 0, threshold, idLength);
+    }
+
+    static byte[] decodeWirePayload(byte[] wire, int offset, int threshold, int idLength) {
+        if (wire == null || offset < 0 || offset > wire.length || idLength < 0)
             throw new IllegalStateException("Cannot decode chunk frame without wire payload");
+        int bodyLen = wire.length - offset;
         if (threshold < 0) {
-            if (idLength >= wire.length)
+            if (idLength >= bodyLen)
                 throw new IllegalStateException("Invalid raw chunk frame wire length");
-            byte[] payload = new byte[wire.length - idLength];
-            System.arraycopy(wire, idLength, payload, 0, payload.length);
+            byte[] payload = new byte[bodyLen - idLength];
+            System.arraycopy(wire, offset + idLength, payload, 0, payload.length);
             return payload;
         }
-        ByteBuf in = Unpooled.wrappedBuffer(wire);
+        ByteBuf in = Unpooled.wrappedBuffer(wire, offset, bodyLen);
         try {
             int dataLength = VarInt.read(in);
             if (dataLength == 0) {
@@ -135,17 +174,17 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
             byte[] inflated = new byte[dataLength];
             Inflater inflater = new Inflater();
             try {
-                inflater.setInput(wire, in.readerIndex(), in.readableBytes());
-                int offset = 0;
-                while (offset < dataLength && !inflater.finished()) {
-                    int n = inflater.inflate(inflated, offset, dataLength - offset);
+                inflater.setInput(wire, offset + in.readerIndex(), in.readableBytes());
+                int pos = 0;
+                while (pos < dataLength && !inflater.finished()) {
+                    int n = inflater.inflate(inflated, pos, dataLength - pos);
                     if (n == 0) {
                         if (inflater.needsInput() || inflater.needsDictionary()) break;
                     }
-                    offset += n;
+                    pos += n;
                 }
-                if (offset != dataLength)
-                    throw new IllegalStateException("Truncated compressed chunk frame: " + offset + "/" + dataLength);
+                if (pos != dataLength)
+                    throw new IllegalStateException("Truncated compressed chunk frame: " + pos + "/" + dataLength);
             } catch (DataFormatException e) {
                 throw new IllegalStateException("Corrupted compressed chunk frame", e);
             } finally {
@@ -159,21 +198,43 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
         }
     }
 
+    // Allocates a ByteBuf matching the active compressor's preferred buffer type (Direct for native libdeflate),
+    // eliminating the 30-60 KiB heap->direct copy in MoreByteBufUtils.ensureCompatible on every cold chunk encode.
+    static ByteBuf allocateEncodeBuffer(int initialCapacity, int maxCapacity, int threshold, int level) {
+        var alloc = PooledByteBufAllocator.DEFAULT;
+        if (threshold >= 0) {
+            VelocityCompressor nativeComp = ENCODERS.get().velocityFor(level);
+            if (nativeComp != null && nativeComp.preferredBufferType() == BufferPreference.DIRECT_REQUIRED) {
+                return alloc.directBuffer(initialCapacity, maxCapacity);
+            }
+            if (nativeComp != null && nativeComp.preferredBufferType() == BufferPreference.DIRECT_PREFERRED) {
+                return alloc.directBuffer(initialCapacity, maxCapacity);
+            }
+        }
+        return alloc.heapBuffer(initialCapacity, maxCapacity);
+    }
+
     static byte[] encodeWire(ByteBuf data, int threshold) {
         return encodeWire(data, threshold, Deflater.DEFAULT_COMPRESSION);
     }
 
+    // Encodes length-prefixed wire frame: [VarInt(bodyLen)][body] in a single allocation.
     static byte[] encodeWire(ByteBuf data, int threshold, int level) {
         int size = data.readableBytes();
         if (threshold < 0) {
-            byte[] raw = new byte[size];
-            data.getBytes(data.readerIndex(), raw);
+            int prefixLen = VarInt.getByteSize(size);
+            byte[] raw = new byte[prefixLen + size];
+            writeVarInt(raw, size);
+            data.getBytes(data.readerIndex(), raw, prefixLen, size);
             return raw;
         }
         if (size < threshold) {
-            byte[] result = new byte[size + 1];
-            result[0] = 0; // VarInt(0) = uncompressed marker
-            data.getBytes(data.readerIndex(), result, 1, size);
+            int bodyLen = size + 1;
+            int prefixLen = VarInt.getByteSize(bodyLen);
+            byte[] result = new byte[prefixLen + bodyLen];
+            writeVarInt(result, bodyLen);
+            result[prefixLen] = 0; // VarInt(0) = uncompressed marker
+            data.getBytes(data.readerIndex(), result, prefixLen + 1, size);
             return result;
         }
 
@@ -188,8 +249,11 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
                 dst = MoreByteBufUtils.preferredBuffer(alloc, nativeComp, size + 16);
                 VarInt.write(dst, size);
                 nativeComp.deflate(src, dst);
-                byte[] result = new byte[dst.readableBytes()];
-                dst.readBytes(result);
+                int bodyLen = dst.readableBytes();
+                int prefixLen = VarInt.getByteSize(bodyLen);
+                byte[] result = new byte[prefixLen + bodyLen];
+                writeVarInt(result, bodyLen);
+                dst.readBytes(result, prefixLen, bodyLen);
                 return result;
             } catch (DataFormatException | RuntimeException | LinkageError ignored) {
                 enc.velocityDisabled = true;
@@ -210,8 +274,11 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
                 int written = zlib.deflate(block);
                 if (written > 0) dst.writeBytes(block, 0, written);
             }
-            byte[] result = new byte[dst.readableBytes()];
-            dst.readBytes(result);
+            int bodyLen = dst.readableBytes();
+            int prefixLen = VarInt.getByteSize(bodyLen);
+            byte[] result = new byte[prefixLen + bodyLen];
+            writeVarInt(result, bodyLen);
+            dst.readBytes(result, prefixLen, bodyLen);
             return result;
         } finally {
             dst.release();
@@ -219,28 +286,38 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
     }
 
     public static final class EmptyTemplate {
-        private final byte[] wire;
+        private final byte[] wire; // preframed: [VarInt(bodyBytes)][body (minus 4-byte adler when compressed)]
+        private final int prefixLen, bodyBytes, framedBytes;
         private final int coordinates, suffixLength, start;
         private final long checksum;
         private final boolean raw;
 
         public static EmptyTemplate raw(ByteBuf data, int idLength) {
-            byte[] rawBytes = new byte[data.readableBytes()];
-            data.getBytes(data.readerIndex(), rawBytes);
-            return new EmptyTemplate(rawBytes, idLength);
+            int bodyLen = data.readableBytes();
+            int prefixLen = VarInt.getByteSize(bodyLen);
+            byte[] framed = new byte[prefixLen + bodyLen];
+            writeVarInt(framed, bodyLen);
+            data.getBytes(data.readerIndex(), framed, prefixLen, bodyLen);
+            return new EmptyTemplate(framed, prefixLen, bodyLen, prefixLen + idLength);
         }
 
         public static EmptyTemplate uncompressed(ByteBuf data, int idLength) {
             int len = data.readableBytes();
-            byte[] frame = new byte[len + 1];
-            frame[0] = 0; // VarInt(0) uncompressed marker for threshold >= 0
-            data.getBytes(data.readerIndex(), frame, 1, len);
-            return new EmptyTemplate(frame, idLength + 1);
+            int bodyLen = len + 1;
+            int prefixLen = VarInt.getByteSize(bodyLen);
+            byte[] framed = new byte[prefixLen + bodyLen];
+            writeVarInt(framed, bodyLen);
+            framed[prefixLen] = 0; // VarInt(0) uncompressed marker for threshold >= 0
+            data.getBytes(data.readerIndex(), framed, prefixLen + 1, len);
+            return new EmptyTemplate(framed, prefixLen, bodyLen, prefixLen + 1 + idLength);
         }
 
-        private EmptyTemplate(byte[] rawBytes, int idLength) {
-            this.wire = rawBytes;
-            this.coordinates = idLength;
+        private EmptyTemplate(byte[] framedBytesArr, int prefixLen, int bodyBytes, int coordinates) {
+            this.wire = framedBytesArr;
+            this.prefixLen = prefixLen;
+            this.bodyBytes = bodyBytes;
+            this.framedBytes = prefixLen + bodyBytes;
+            this.coordinates = coordinates;
             this.suffixLength = 0;
             this.start = 0;
             this.checksum = 0;
@@ -266,15 +343,23 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
                     size >>>= 7;
                 }
                 buf.writeByte(size).writeShort(0x7801).writeByte(0).writeShortLE(prefix).writeShortLE(~prefix);
-                start = buf.writerIndex();
+                int bodyStart = buf.writerIndex();
                 buf.writeBytes(data, 0, prefix);
-                coordinates = buf.writerIndex() - 8;
+                int bodyCoordinates = buf.writerIndex() - 8;
                 zlib.setInput(data.nioBuffer(prefix, suffixLength));
                 zlib.finish();
                 var block = new byte[4096];
                 while (!zlib.finished()) buf.writeBytes(block, 0, zlib.deflate(block));
-                wire = new byte[buf.readableBytes()];
-                buf.readBytes(wire);
+                int bodyWithoutAdler = buf.readableBytes();
+                this.bodyBytes = bodyWithoutAdler + 4;
+                this.prefixLen = VarInt.getByteSize(this.bodyBytes);
+                this.framedBytes = this.prefixLen + this.bodyBytes;
+                this.start = this.prefixLen + bodyStart;
+                this.coordinates = this.prefixLen + bodyCoordinates;
+                byte[] framed = new byte[this.prefixLen + bodyWithoutAdler];
+                writeVarInt(framed, this.bodyBytes);
+                buf.readBytes(framed, this.prefixLen, bodyWithoutAdler);
+                this.wire = framed;
             } finally {
                 buf.release();
             }
@@ -282,11 +367,24 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
 
         public boolean isRaw() { return raw; }
 
-        public int bytes() { return raw ? wire.length : wire.length + 4; }
+        public int bytes() { return bodyBytes; }
+
+        public int framedBytes() { return framedBytes; }
+
+        public ByteBuf writeFramed(ByteBuf out, int x, int z) {
+            int base = out.writerIndex();
+            out.writeBytes(wire);
+            return patchAndFinish(out, base, x, z);
+        }
 
         public ByteBuf write(ByteBuf out, int x, int z) {
-            int base = out.writerIndex();
-            out.writeBytes(wire).setInt(base + coordinates, x).setInt(base + coordinates + 4, z);
+            int base = out.writerIndex() - prefixLen;
+            out.writeBytes(wire, prefixLen, wire.length - prefixLen);
+            return patchAndFinish(out, base, x, z);
+        }
+
+        private ByteBuf patchAndFinish(ByteBuf out, int base, int x, int z) {
+            out.setInt(base + coordinates, x).setInt(base + coordinates + 4, z);
             if (raw) return out;
             // RFC 1950 Adler-32 concatenation, including the id before the two coordinates.
             int a = 1, b = 0;

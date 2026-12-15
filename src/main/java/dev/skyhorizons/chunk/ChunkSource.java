@@ -44,6 +44,8 @@ public final class ChunkSource {
     public final SkyChunkEncoder encoder;
     public final int playerTrackingRange;
     private final SkyHorizons plugin;
+    private final FrameCache.SourceTable cacheTable;
+    private volatile long invalidationSeq;
     private final RegionPresenceIndex index;
     private final SlimeStorage slime;
     private final DirtyPolicy dirtyPolicy;
@@ -71,6 +73,7 @@ public final class ChunkSource {
 
     public ChunkSource(SkyHorizons plugin, CraftWorld world) throws ReflectiveOperationException {
         this.plugin = plugin;
+        this.cacheTable = plugin.cache.register(this);
         level = world.getHandle();
         int baseTrack = level.spigotConfig != null ? level.spigotConfig.playerTrackingRange : 48;
         playerTrackingRange = Math.max(0, level.getServer().getScaledTrackingDistance(baseTrack));
@@ -115,7 +118,7 @@ public final class ChunkSource {
     private void tripCircuitBreaker(long pos, long now) {
         long deadline = dirtyPolicy.trip(pos, now);
         if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, deadline);
-        plugin.cache.expireAt(this, pos, deadline);
+        plugin.cache.expireAtDirect(cacheTable, pos, deadline);
         scheduleWatchers(pos, deadline);
     }
 
@@ -169,18 +172,20 @@ public final class ChunkSource {
             inFlightDirtyDeadline.remove(pos);
             var job = jobs.remove(pos);
             if (job != null) job.complete(null);
-            plugin.cache.remove(this, pos);
+            invalidationSeq++;
+        plugin.cache.removeDirect(cacheTable, pos);
         } else if (!hasHorizonWatcher(pos)) {
             // No player is currently viewing this chunk in horizon range: lazily drop cache with zero rebuild cost.
             dirtyPolicy.clear(pos);
             deltaBuffer.discard(pos);
             if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, now);
-            plugin.cache.remove(this, pos);
+            invalidationSeq++;
+        plugin.cache.removeDirect(cacheTable, pos);
         } else {
             // Two-state fixed refresh interval (cold / hot); continuous edits do not cancel in-flight jobs.
             long deadline = dirtyPolicy.onDirty(pos, now);
             if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, deadline);
-            plugin.cache.expireAt(this, pos, deadline);
+            plugin.cache.expireAtDirect(cacheTable, pos, deadline);
             scheduleWatchers(pos, deadline);
         }
     }
@@ -331,7 +336,8 @@ public final class ChunkSource {
         var job = jobs.remove(pos);
         if (job != null) job.complete(null);
         long now = System.nanoTime();
-        plugin.cache.remove(this, pos);
+        invalidationSeq++;
+        plugin.cache.removeDirect(cacheTable, pos);
         index.observe(x, z, true, now);
         for (var view : watcherSnapshot) view.schedule(pos, now);
     }
@@ -348,7 +354,8 @@ public final class ChunkSource {
         var job = jobs.remove(pos);
         if (job != null) job.complete(null);
         long now = System.nanoTime();
-        plugin.cache.remove(this, pos);
+        invalidationSeq++;
+        plugin.cache.removeDirect(cacheTable, pos);
         for (var view : watcherSnapshot) view.schedule(pos, now);
     }
 
@@ -364,13 +371,14 @@ public final class ChunkSource {
         var pending = jobs.values().toArray(CompletableFuture<?>[]::new);
         jobs.clear();
         for (var job : pending) job.complete(null);
-        plugin.cache.clear(this);
+        invalidationSeq++;
+        plugin.cache.clearDirect(cacheTable);
     }
 
     // Wait-free FrameCache fast-path before acquiring ChunkSource monitor on misses.
     public CompletableFuture<ChunkFrame> request(long pos, long now) {
         if (closed) return null;
-        var fastCached = plugin.cache.get(this, pos, now);
+        var fastCached = plugin.cache.getDirect(cacheTable, pos, now);
         if (fastCached != null) return fastCached;
         synchronized (this) {
             if (closed) return null;
@@ -381,7 +389,7 @@ public final class ChunkSource {
                 if (now - after < 0) return SKIP;
                 retry.remove(pos);
             }
-            var cached = plugin.cache.get(this, pos, now);
+            var cached = plugin.cache.peekDirect(cacheTable, pos, now);
             if (cached != null) return cached;
             int x = (int) pos, z = (int) (pos >> 32);
             boolean loaded = loaded(x, z);
@@ -409,14 +417,21 @@ public final class ChunkSource {
             jobs.put(pos, future);
             future.orTimeout(10, TimeUnit.SECONDS).whenComplete((frame, error) -> {
                 plugin.slots.release();
+                long completionNow;
+                long pendingDeadline;
+                boolean dirtyDuringFlight;
+                boolean watched;
+                boolean doObserve = false;
+                boolean doCachePut = false;
+                long seqSnapshot;
                 synchronized (this) {
                     if (jobs.get(pos) != future || closed) return;
                     jobs.remove(pos);
-                    long completionNow = System.nanoTime();
-                    long pendingDeadline = inFlightDirtyDeadline.remove(pos);
-                    boolean dirtyDuringFlight = pendingDeadline != Long.MIN_VALUE;
-                    boolean watched = dirtyDuringFlight && hasHorizonWatcher(pos);
-                    if (watched) scheduleWatchers(pos, pendingDeadline);
+                    completionNow = System.nanoTime();
+                    pendingDeadline = inFlightDirtyDeadline.remove(pos);
+                    dirtyDuringFlight = pendingDeadline != Long.MIN_VALUE;
+                    watched = dirtyDuringFlight && hasHorizonWatcher(pos);
+                    seqSnapshot = invalidationSeq;
                     if (frame == null && !dirtyDuringFlight) {
                         // Incomplete generation and transient I/O failures are neither air nor renderable.
                         retry.put(pos, completionNow + RETRY);
@@ -430,16 +445,23 @@ public final class ChunkSource {
                         }
                     } else if (frame != null) {
                         if (!dirtyDuringFlight) {
-                            index.observe(x, z, frame != encoder.empty, completionNow);
+                            doObserve = true;
                             if (frame == encoder.empty && loaded) {
                                 if (knownEmptyLoaded.size() > 16384) knownEmptyLoaded.clear();
                                 knownEmptyLoaded.add(pos);
                             }
                         }
-                        if (frame != encoder.empty && (!dirtyDuringFlight || watched)) {
-                            plugin.cache.put(this, pos, frame, completionNow);
-                            if (dirtyDuringFlight) plugin.cache.expireAt(this, pos, pendingDeadline);
-                        }
+                        doCachePut = frame != encoder.empty && (!dirtyDuringFlight || watched);
+                    }
+                }
+                // Run cross-component side effects outside ChunkSource monitor to eliminate nested lock contention.
+                if (watched) scheduleWatchers(pos, pendingDeadline);
+                if (doObserve) index.observe(x, z, frame != encoder.empty, completionNow);
+                if (doCachePut && !closed) {
+                    plugin.cache.putDirect(cacheTable, pos, frame, completionNow);
+                    if (dirtyDuringFlight) plugin.cache.expireAtDirect(cacheTable, pos, pendingDeadline);
+                    if (closed || invalidationSeq != seqSnapshot) {
+                        plugin.cache.removeDirect(cacheTable, pos);
                     }
                 }
             });
@@ -516,6 +538,7 @@ public final class ChunkSource {
         recentInvalidate.clear();
         recentDirty.clear();
         knownEmptyLoaded.clear();
-        plugin.cache.clear(this);
+        invalidationSeq++;
+        plugin.cache.clearDirect(cacheTable);
     }
 }

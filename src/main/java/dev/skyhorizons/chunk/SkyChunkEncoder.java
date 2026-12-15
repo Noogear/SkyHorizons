@@ -6,7 +6,6 @@ import dev.skyhorizons.nms.PacketAccess;
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
 import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import com.mojang.serialization.Codec;
-import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import it.unimi.dsi.fastutil.objects.Reference2ByteOpenHashMap;
 import net.minecraft.SharedConstants;
@@ -14,7 +13,13 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.ByteArrayTag;
@@ -23,6 +28,8 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.LongArrayTag;
 import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.protocol.game.*;
@@ -41,6 +48,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class SkyChunkEncoder {
     private static final String BLOCK_ENTITIES_TAG = "block_entities";
@@ -107,10 +115,16 @@ public final class SkyChunkEncoder {
         }
     }
 
+    private static final ConcurrentHashMap<String, BlockState> SIMPLE_BLOCK_STATES = new ConcurrentHashMap<>(128);
+    private static final Map<Registry<Biome>, ConcurrentHashMap<String, Holder<Biome>>> BIOME_HOLDER_CACHES =
+        Collections.synchronizedMap(new WeakHashMap<>());
+
     private final ServerLevel level;
     private final PalettedContainerFactory containerFactory;
     private final Codec<PalettedContainer<BlockState>> blockStatesCodec;
     private final Codec<PalettedContainer<Holder<Biome>>> biomesCodec;
+    private final Registry<Biome> biomeRegistry;
+    private final ConcurrentHashMap<String, Holder<Biome>> biomeCache;
     private final SectionCompactor.AntiXray antiXray;
     private final Map<String, BeRule> byName = new HashMap<>();
     private final Reference2ByteOpenHashMap<BlockEntityType<?>> typeActions = new Reference2ByteOpenHashMap<>();
@@ -125,6 +139,7 @@ public final class SkyChunkEncoder {
     private int packetId = -1;
     private int forgetPacketId = -1;
     public final byte[] forgetPrefix;
+    public final byte[] forgetFramedPrefix;
     public final ChunkFrame empty;
     public ChunkFrame.EmptyTemplate airTemplate;
 
@@ -133,6 +148,8 @@ public final class SkyChunkEncoder {
         this.containerFactory = level.palettedContainerFactory();
         this.blockStatesCodec = containerFactory.blockStatesContainerCodec();
         this.biomesCodec = containerFactory.biomeContainerRWCodec();
+        this.biomeRegistry = level.registryAccess().lookupOrThrow(Registries.BIOME);
+        this.biomeCache = BIOME_HOLDER_CACHES.computeIfAbsent(this.biomeRegistry, r -> new ConcurrentHashMap<>(64));
         this.antiXray = SectionCompactor.AntiXray.fromLevel(level);
         this.typeActions.defaultReturnValue(ACTION_KEEP);
         var stripCfg = config.strip();
@@ -184,11 +201,13 @@ public final class SkyChunkEncoder {
                 byte[] prefix = new byte[tmp.readableBytes()];
                 tmp.readBytes(prefix);
                 forgetPrefix = prefix;
+                forgetFramedPrefix = ChunkFrame.prependLength(prefix, prefix.length + 8);
             } finally {
                 tmp.release();
             }
         } else {
             forgetPrefix = null;
+            forgetFramedPrefix = null;
         }
         empty = buildEmptyTemplate();
     }
@@ -346,7 +365,7 @@ public final class SkyChunkEncoder {
 
         var snap = new Snapshot(count);
         boolean nonEmpty = extractSectionsDirect(tag, snap, starlight, min, count, hasSky,
-            containerFactory, blockStatesCodec, biomesCodec);
+            containerFactory, blockStatesCodec, biomesCodec, biomeRegistry, biomeCache);
         ListTag blockEntities = tag.getListOrEmpty(BLOCK_ENTITIES_TAG);
         if (!nonEmpty && blockEntities.isEmpty()) return empty;
 
@@ -383,6 +402,18 @@ public final class SkyChunkEncoder {
         Codec<PalettedContainer<BlockState>> blockStatesCodec,
         Codec<PalettedContainer<Holder<Biome>>> biomesCodec
     ) {
+        return extractSectionsDirect(tag, snap, starlight, min, count, hasSky,
+            factory, blockStatesCodec, biomesCodec, null, null);
+    }
+
+    public static boolean extractSectionsDirect(
+        CompoundTag tag, Snapshot snap, boolean starlight, int min, int count, boolean hasSky,
+        PalettedContainerFactory factory,
+        Codec<PalettedContainer<BlockState>> blockStatesCodec,
+        Codec<PalettedContainer<Holder<Biome>>> biomesCodec,
+        Registry<Biome> biomeRegistry,
+        ConcurrentHashMap<String, Holder<Biome>> biomeCache
+    ) {
         ListTag sectionTags = tag.getListOrEmpty(SerializableChunkData.SECTIONS_TAG);
         boolean nonEmpty = false;
         for (int idx = 0, len = sectionTags.size(); idx < len; idx++) {
@@ -394,10 +425,12 @@ public final class SkyChunkEncoder {
             int i = sectionY - min;
             if (i >= 0 && i < count) {
                 PalettedContainer<BlockState> blocks = sectionTag.get("block_states") instanceof CompoundTag blocksTag
-                    ? blockStatesCodec.parse(NbtOps.INSTANCE, blocksTag).getOrThrow()
+                    ? parseBlockStatesFast(blocksTag, factory, blockStatesCodec)
                     : factory.createForBlockStates();
                 PalettedContainer<Holder<Biome>> biomes = sectionTag.get("biomes") instanceof CompoundTag biomesTag
-                    ? biomesCodec.parse(NbtOps.INSTANCE, biomesTag).getOrThrow()
+                    ? (biomeRegistry != null
+                        ? parseBiomesFast(biomesTag, factory, biomeRegistry, biomeCache, biomesCodec)
+                        : biomesCodec.parse(NbtOps.INSTANCE, biomesTag).getOrThrow())
                     : factory.createForBiomes();
                 LevelChunkSection section = new LevelChunkSection(blocks, biomes);
                 snap.sections[i] = section;
@@ -419,6 +452,139 @@ public final class SkyChunkEncoder {
         return nonEmpty;
     }
 
+    public static PalettedContainer<BlockState> parseBlockStatesFast(
+        CompoundTag blocksTag, PalettedContainerFactory factory, Codec<PalettedContainer<BlockState>> fallbackCodec
+    ) {
+        if (blocksTag.get("palette") instanceof ListTag paletteTag) {
+            int size = paletteTag.size();
+            if (size == 1 && !blocksTag.contains("data")) {
+                BlockState state = parseBlockStateEntry(paletteTag.get(0));
+                if (state != null) {
+                    return new PalettedContainer<>(state, factory.blockStatesStrategy());
+                }
+            } else if (size > 1 && blocksTag.get("data") instanceof LongArrayTag dataTag) {
+                List<BlockState> entries = new ArrayList<>(size);
+                boolean ok = true;
+                for (int i = 0; i < size; i++) {
+                    BlockState state = parseBlockStateEntry(paletteTag.get(i));
+                    if (state == null) {
+                        ok = false;
+                        break;
+                    }
+                    entries.add(state);
+                }
+                if (ok) {
+                    var packed = new PalettedContainerRO.PackedData<>(entries, Optional.of(Arrays.stream(dataTag.getAsLongArray())));
+                    var result = PalettedContainer.unpack(factory.blockStatesStrategy(), packed, factory.defaultBlockState(), null);
+                    if (result.isSuccess()) {
+                        return result.getOrThrow();
+                    }
+                }
+            }
+        }
+        return fallbackCodec.parse(NbtOps.INSTANCE, blocksTag).getOrThrow();
+    }
+
+    private static BlockState parseBlockStateEntry(Tag rawEntry) {
+        if (rawEntry instanceof StringTag st) {
+            return resolveSimpleBlockState(st.value());
+        }
+        if (!(rawEntry instanceof CompoundTag entry)) return null;
+        // MC 26.1+ encodes property-bearing states as {id, properties}; support legacy {Name, Properties} too.
+        String name = entry.getStringOr("id", "");
+        Tag propsTag;
+        if (!name.isEmpty()) {
+            propsTag = entry.get("properties");
+        } else {
+            name = entry.getStringOr("Name", "");
+            if (name.isEmpty()) return null;
+            propsTag = entry.get("Properties");
+        }
+        BlockState state = resolveSimpleBlockState(name);
+        if (state == null) return null;
+        if (propsTag == null) return state;
+        if (!(propsTag instanceof CompoundTag props)) return null;
+        if (props.isEmpty()) return state;
+        StateDefinition<Block, BlockState> def = state.getBlock().getStateDefinition();
+        for (String key : props.keySet()) {
+            Property<?> prop = def.getProperty(key);
+            if (prop == null) return null;
+            String val = props.getStringOr(key, null);
+            if (val == null) return null;
+            state = applyProperty(state, prop, val);
+            if (state == null) return null;
+        }
+        return state;
+    }
+
+    private static BlockState resolveSimpleBlockState(String name) {
+        BlockState cached = SIMPLE_BLOCK_STATES.get(name);
+        if (cached != null) return cached;
+        Identifier id = Identifier.tryParse(name);
+        if (id == null) return null;
+        var opt = BuiltInRegistries.BLOCK.getOptional(id);
+        if (opt.isEmpty()) return null;
+        BlockState state = opt.get().defaultBlockState();
+        SIMPLE_BLOCK_STATES.put(name, state);
+        return state;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static BlockState applyProperty(BlockState state, Property prop, String rawValue) {
+        var parsed = prop.getValue(rawValue);
+        return parsed.isPresent() ? state.setValue(prop, (Comparable) parsed.get()) : null;
+    }
+
+    public static PalettedContainer<Holder<Biome>> parseBiomesFast(
+        CompoundTag biomesTag, PalettedContainerFactory factory,
+        Registry<Biome> biomeRegistry, ConcurrentHashMap<String, Holder<Biome>> cache,
+        Codec<PalettedContainer<Holder<Biome>>> fallbackCodec
+    ) {
+        if (biomesTag.get("palette") instanceof ListTag paletteTag) {
+            int size = paletteTag.size();
+            if (size == 1 && !biomesTag.contains("data")) {
+                Holder<Biome> holder = paletteTag.get(0) instanceof StringTag st ? resolveBiomeHolder(st.value(), biomeRegistry, cache) : null;
+                if (holder != null) {
+                    return new PalettedContainer<>(holder, factory.biomeStrategy());
+                }
+            } else if (size > 1 && biomesTag.get("data") instanceof LongArrayTag dataTag) {
+                List<Holder<Biome>> entries = new ArrayList<>(size);
+                boolean ok = true;
+                for (int i = 0; i < size; i++) {
+                    Holder<Biome> holder = paletteTag.get(i) instanceof StringTag st ? resolveBiomeHolder(st.value(), biomeRegistry, cache) : null;
+                    if (holder == null) {
+                        ok = false;
+                        break;
+                    }
+                    entries.add(holder);
+                }
+                if (ok) {
+                    var packed = new PalettedContainerRO.PackedData<>(entries, Optional.of(Arrays.stream(dataTag.getAsLongArray())));
+                    var result = PalettedContainer.unpack(factory.biomeStrategy(), packed, factory.defaultBiome(), null);
+                    if (result.isSuccess()) {
+                        return result.getOrThrow();
+                    }
+                }
+            }
+        }
+        return fallbackCodec.parse(NbtOps.INSTANCE, biomesTag).getOrThrow();
+    }
+
+    private static Holder<Biome> resolveBiomeHolder(
+        String name, Registry<Biome> biomeRegistry, ConcurrentHashMap<String, Holder<Biome>> cache
+    ) {
+        if (name.isEmpty()) return null;
+        Holder<Biome> cached = cache != null ? cache.get(name) : null;
+        if (cached != null) return cached;
+        Identifier id = Identifier.tryParse(name);
+        if (id == null) return null;
+        var opt = biomeRegistry.get(ResourceKey.create(Registries.BIOME, id));
+        if (opt.isEmpty()) return null;
+        Holder<Biome> holder = opt.get();
+        if (cache != null) cache.put(name, holder);
+        return holder;
+    }
+
     public static void extractHeightmapsDirect(CompoundTag tag, Map<Types, long[]> out) {
         CompoundTag heightmaps = tag.getCompoundOrEmpty(SerializableChunkData.HEIGHTMAPS_TAG);
         if (heightmaps.isEmpty()) return;
@@ -438,8 +604,33 @@ public final class SkyChunkEncoder {
         }
     }
 
+    private static final byte[] ZERO = new byte[2048];
+
+    private static final class PackScratch {
+        final BitSet sky = new BitSet(32);
+        final BitSet block = new BitSet(32);
+        final BitSet darkSky = new BitSet(32);
+        final BitSet darkBlock = new BitSet(32);
+        final ArrayList<byte[]> skyList = new ArrayList<>(32);
+        final ArrayList<byte[]> blockList = new ArrayList<>(32);
+
+        void reset() {
+            sky.clear();
+            block.clear();
+            darkSky.clear();
+            darkBlock.clear();
+            skyList.clear();
+            blockList.clear();
+        }
+    }
+
+    private static final ThreadLocal<PackScratch> PACK_SCRATCH = ThreadLocal.withInitial(PackScratch::new);
+
     static List<byte[]> lights(DataLayer[] layers, BitSet mask, BitSet dark) {
-        List<byte[]> result = new ArrayList<>();
+        return lights(layers, mask, dark, new ArrayList<>());
+    }
+
+    static List<byte[]> lights(DataLayer[] layers, BitSet mask, BitSet dark, ArrayList<byte[]> result) {
         for (int i = 0; i < layers.length; i++) {
             var layer = layers[i];
             // Vanilla leaves both masks clear for missing layers.
@@ -454,10 +645,12 @@ public final class SkyChunkEncoder {
         return result;
     }
 
-    private static final byte[] ZERO = new byte[2048];
-
     ChunkFrame pack(int x, int z, Snapshot snap, boolean template) {
-        var buf = new RegistryFriendlyByteBuf(PooledByteBufAllocator.DEFAULT.heapBuffer(65536, 2_000_000), level.registryAccess());
+        int levelToUse = template ? airCompressionLevel : chunkCompressionLevel;
+        var buf = new RegistryFriendlyByteBuf(
+            ChunkFrame.allocateEncodeBuffer(65536, 2_000_000, threshold, levelToUse),
+            level.registryAccess()
+        );
         try {
             buf.writeVarInt(packetId);
             int start = buf.writerIndex();
@@ -484,9 +677,11 @@ public final class SkyChunkEncoder {
                 CompoundTag nbt = e.tag != null ? normalizeVolatileNbt(e.tag) : null;
                 ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(buf, Optional.ofNullable(nbt == null || nbt.isEmpty() ? null : nbt));
             }
-            BitSet sky = new BitSet(), block = new BitSet(), darkSky = new BitSet(), darkBlock = new BitSet();
-            PacketAccess.light(buf, sky, block, darkSky, darkBlock, lights(snap.sky, sky, darkSky),
-                lights(snap.block, block, darkBlock));
+            PackScratch scratch = PACK_SCRATCH.get();
+            scratch.reset();
+            PacketAccess.light(buf, scratch.sky, scratch.block, scratch.darkSky, scratch.darkBlock,
+                lights(snap.sky, scratch.sky, scratch.darkSky, scratch.skyList),
+                lights(snap.block, scratch.block, scratch.darkBlock, scratch.blockList));
             int bytes = buf.writerIndex();
             if (template) {
                 if (threshold < 0) airTemplate = ChunkFrame.EmptyTemplate.raw(buf, start);

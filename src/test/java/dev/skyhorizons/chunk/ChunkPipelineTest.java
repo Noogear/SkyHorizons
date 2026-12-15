@@ -260,14 +260,27 @@ class ChunkPipelineTest {
         var data = Unpooled.wrappedBuffer(raw);
         try {
             var passthrough = ChunkFrame.encodeWire(data, -1);
-            assertArrayEquals(raw, passthrough);
+            var pBuf = Unpooled.wrappedBuffer(passthrough);
+            int pLen = net.minecraft.network.VarInt.read(pBuf);
+            assertEquals(raw.length, pLen);
+            assertArrayEquals(raw, Arrays.copyOfRange(passthrough, pBuf.readerIndex(), passthrough.length));
             assertEquals(0, data.readerIndex());
+
             var small = ChunkFrame.encodeWire(data, raw.length + 1);
-            assertEquals(0, small[0]);
-            assertArrayEquals(raw, Arrays.copyOfRange(small, 1, small.length));
+            var sBuf = Unpooled.wrappedBuffer(small);
+            int sLen = net.minecraft.network.VarInt.read(sBuf);
+            assertEquals(raw.length + 1, sLen);
+            assertEquals(0, sBuf.readByte());
+            assertArrayEquals(raw, Arrays.copyOfRange(small, sBuf.readerIndex(), small.length));
+
             var compressed = ChunkFrame.encodeWire(data, raw.length);
             assertEquals(0, data.readerIndex());
-            try (var in = new InflaterInputStream(new ByteArrayInputStream(compressed, 2, compressed.length - 2))) {
+            var cBuf = Unpooled.wrappedBuffer(compressed);
+            int cBodyLen = net.minecraft.network.VarInt.read(cBuf);
+            assertEquals(compressed.length - cBuf.readerIndex(), cBodyLen);
+            int cUncompLen = net.minecraft.network.VarInt.read(cBuf);
+            assertEquals(raw.length, cUncompLen);
+            try (var in = new InflaterInputStream(new ByteArrayInputStream(compressed, cBuf.readerIndex(), cBuf.readableBytes()))) {
                 assertArrayEquals(raw, in.readAllBytes());
             }
         } finally {
@@ -494,21 +507,38 @@ class ChunkPipelineTest {
 
             // 1. Raw mode (threshold < 0)
             byte[] rawWire = ChunkFrame.encodeWire(full, -1, 4);
-            assertArrayEquals(body, ChunkFrame.decodeWirePayload(rawWire, -1, packetId.length));
+            var rawFrame = new ChunkFrame(null, full.readableBytes(), -1, packetId.length, rawWire, 11L, true);
+            assertEquals(full.readableBytes(), rawFrame.wireBodyLength());
+            assertArrayEquals(body, ChunkFrame.decodeWirePayload(rawWire, rawFrame.wireOffset(), -1, packetId.length));
 
-            // 2. Compression enabled, below threshold (VarInt(0) uncompressed frame)
+            // 2. Compression enabled, below threshold (VarInt(bodyLen) + VarInt(0) uncompressed frame)
             byte[] belowWire = ChunkFrame.encodeWire(full, 1024, 4);
-            assertEquals(0, belowWire[0]);
-            assertArrayEquals(body, ChunkFrame.decodeWirePayload(belowWire, 1024, packetId.length));
+            var belowFrame = new ChunkFrame(null, full.readableBytes(), 1024, packetId.length, belowWire, 22L, true);
+            assertEquals(0, belowWire[belowFrame.wireOffset()]);
+            assertArrayEquals(body, ChunkFrame.decodeWirePayload(belowWire, belowFrame.wireOffset(), 1024, packetId.length));
 
-            // 3. Compression enabled, above threshold (VarInt(len) + zlib stream)
+            // 3. Compression enabled, above threshold (VarInt(bodyLen) + VarInt(uncompLen) + zlib stream)
             byte[] compWire = ChunkFrame.encodeWire(full, 256, 4);
+            var lazyFrame = new ChunkFrame(null, full.readableBytes(), 256, packetId.length, compWire, 99L, true);
             assertTrue(compWire.length < full.readableBytes(), "Expected zlib compression to shrink payload");
-            assertArrayEquals(body, ChunkFrame.decodeWirePayload(compWire, 256, packetId.length));
+            assertArrayEquals(body, ChunkFrame.decodeWirePayload(compWire, lazyFrame.wireOffset(), 256, packetId.length));
 
             // 4. Lazy frame weight counts only wire + overhead when packet == null
-            var lazyFrame = new ChunkFrame(null, full.readableBytes(), 256, packetId.length, compWire, 99L, true);
             assertEquals(compWire.length + 256, lazyFrame.weight());
+
+            // 5. EmptyTemplate.writeFramed prepends exact VarInt(bodyBytes) matching write()
+            var tmpl = new ChunkFrame.EmptyTemplate(full, packetId.length, 6);
+            ByteBuf framed = tmpl.writeFramed(Unpooled.buffer(tmpl.framedBytes()), 42, -99);
+            ByteBuf bodyOnly = tmpl.write(Unpooled.buffer(tmpl.bytes()), 42, -99);
+            try {
+                assertEquals(tmpl.framedBytes(), framed.readableBytes());
+                int framedLen = net.minecraft.network.VarInt.read(framed);
+                assertEquals(bodyOnly.readableBytes(), framedLen);
+                assertEquals(bodyOnly, framed.slice());
+            } finally {
+                framed.release();
+                bodyOnly.release();
+            }
         } finally {
             full.release();
         }

@@ -113,8 +113,10 @@ public final class HorizonPacer {
         }
     }
 
+    static final int GLOBAL_CLAIM_BATCH = 32 * 1024;
     private final SkyHorizons plugin;
     private LocalBudget personal;
+    private int claimedGlobal;
     private boolean drainSawAir;
     final LinkPacer link = new LinkPacer();
     final ChunkView view = new ChunkView();
@@ -203,11 +205,18 @@ public final class HorizonPacer {
     void reset(ChannelHandlerContext ctx, boolean dimension) {
         var world = source;
         if (world != null) world.unwatch(view);
-        if (!dimension && !view.sent.isEmpty()) {
-            var path = (direct != null && world != null && world.encoder.forgetPrefix != null)
-                ? direct.target(world.encoder.empty.threshold()) : null;
-            byte[] prefix = path != null ? world.encoder.forgetPrefix : null;
-            for (var it = view.sent.keySet().iterator(); it.hasNext();) unload(ctx, path, prefix, it.nextLong());
+        if (!dimension) {
+            if (claimedGlobal > 0) {
+                plugin.global.refund(claimedGlobal);
+                claimedGlobal = 0;
+            }
+            if (!view.sent.isEmpty()) {
+                var path = (direct != null && world != null && world.encoder.forgetPrefix != null)
+                    ? direct.target(world.encoder.empty.threshold()) : null;
+                byte[] prefix = path != null
+                    ? (direct.isPreframed() ? world.encoder.forgetFramedPrefix : world.encoder.forgetPrefix) : null;
+                for (var it = view.sent.keySet().iterator(); it.hasNext();) unload(ctx, path, prefix, it.nextLong());
+            }
         }
         view.reset(dimension);
         link.reset();
@@ -229,6 +238,7 @@ public final class HorizonPacer {
     String pathMode() {
         var d = direct;
         if (d == null) return "fallback";
+        if (d.isPreframed()) return d.isCompressed() ? "direct(z+f)" : "direct(raw+f)";
         return d.isCompressed() ? "direct(z)" : "direct(raw)";
     }
 
@@ -282,7 +292,8 @@ public final class HorizonPacer {
 
             var unloadPath = (!view.sent.isEmpty() && direct != null && world.encoder.forgetPrefix != null)
                 ? direct.target(world.encoder.empty.threshold()) : null;
-            byte[] forgetPrefix = unloadPath != null ? world.encoder.forgetPrefix : null;
+            byte[] forgetPrefix = unloadPath != null
+                ? (direct.isPreframed() ? world.encoder.forgetFramedPrefix : world.encoder.forgetPrefix) : null;
 
             int retainRadius = distance + ChunkOrder.UNLOAD_MARGIN;
             if (incremental) {
@@ -430,11 +441,12 @@ public final class HorizonPacer {
 
         if (!queue.isEmpty() && link.allows(now)) {
             var path = direct == null ? null : direct.target(source.encoder.empty.threshold());
+            boolean preframed = path != null && direct.isPreframed();
             drainSawAir = false;
-            int sentReal = drain(ctx, path, false, plugin.settings.real(), now, deadline);
+            int sentReal = drain(ctx, path, preframed, false, plugin.settings.real(), now, deadline);
             if (sentReal > 0) needsFlush = true;
             if (drainSawAir && sentReal >= 0 && link.allows(now)) {
-                int sentAir = drain(ctx, source.encoder.airTemplate == null ? null : path, true, plugin.settings.air(), now, deadline);
+                int sentAir = drain(ctx, source.encoder.airTemplate == null ? null : path, preframed, true, plugin.settings.air(), now, deadline);
                 if (sentAir > 0) needsFlush = true;
             }
         }
@@ -458,7 +470,7 @@ public final class HorizonPacer {
     }
 
     // Returns count sent (>= 0), or -1 if throttled by bandwidth/congestion budget.
-    private int drain(ChannelHandlerContext ctx, ChannelHandlerContext target, boolean air, int remaining, long now, long deadline) {
+    private int drain(ChannelHandlerContext ctx, ChannelHandlerContext target, boolean preframed, boolean air, int remaining, long now, long deadline) {
         int sent = 0;
         var channel = ctx.channel();
         var encoder = source.encoder;
@@ -466,6 +478,7 @@ public final class HorizonPacer {
         var template = encoder.airTemplate;
         boolean raw = emptyFrame.threshold() < 0;
         var registryAccess = target == null ? encoder.registryAccess() : null;
+        byte[] forgetPrefix = preframed ? encoder.forgetFramedPrefix : encoder.forgetPrefix;
         var it = view.queue.long2ObjectEntrySet().fastIterator();
         while (remaining > 0 && it.hasNext()) {
             var entry = it.next();
@@ -495,19 +508,38 @@ public final class HorizonPacer {
                 remaining--;
                 continue;
             }
-            int bytes = target == null ? frame.bytes() : air ? template.bytes() : frame.wire().length;
+            int bytes = target == null ? frame.bytes()
+                : air ? (preframed ? template.framedBytes() : template.bytes())
+                : (preframed ? frame.wire().length : frame.wireBodyLength());
             if (!personal.spend(bytes, now)) return -1;
-            if (!plugin.global.spend(bytes, now)) {
-                personal.refund(bytes);
-                return -1;
+            if (claimedGlobal < bytes) {
+                int need = bytes - claimedGlobal;
+                int batch = Math.max(need, GLOBAL_CLAIM_BATCH);
+                if (plugin.global.spend(batch, now)) {
+                    claimedGlobal += batch;
+                } else if (plugin.global.spend(need, now)) {
+                    claimedGlobal += need;
+                } else {
+                    personal.refund(bytes);
+                    return -1;
+                }
             }
+            claimedGlobal -= bytes;
             if (air && prevFp != Long.MIN_VALUE) {
-                unload(ctx, target, encoder.forgetPrefix, pos);
+                unload(ctx, target, forgetPrefix, pos);
             }
             if (target != null) {
                 var buf = ctx.alloc().ioBuffer(bytes, bytes);
                 try {
-                    target.write(air ? template.write(buf, (int) pos, (int) (pos >> 32)) : buf.writeBytes(frame.wire()));
+                    if (air) {
+                        target.write(preframed
+                            ? template.writeFramed(buf, (int) pos, (int) (pos >> 32))
+                            : template.write(buf, (int) pos, (int) (pos >> 32)));
+                    } else if (preframed) {
+                        target.write(buf.writeBytes(frame.wire()));
+                    } else {
+                        target.write(buf.writeBytes(frame.wire(), frame.wireOffset(), bytes));
+                    }
                 } catch (Throwable t) {
                     buf.release();
                     throw t;

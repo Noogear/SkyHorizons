@@ -8,6 +8,7 @@ import net.minecraft.network.CompressionEncoder;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketBundleUnpacker;
 import net.minecraft.network.PacketEncoder;
+import net.minecraft.network.Varint21LengthFieldPrepender;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -18,6 +19,7 @@ public final class DirectPath {
     private final ChannelHandlerContext[] chain;
     private final ChannelHandlerContext downstream;
     private final boolean compressed;
+    private final boolean preframed;
 
     private static VarHandle previous() {
         try {
@@ -28,37 +30,48 @@ public final class DirectPath {
         }
     }
 
-    private DirectPath(ChannelHandlerContext[] chain, ChannelHandlerContext downstream, boolean compressed) {
+    private DirectPath(ChannelHandlerContext[] chain, ChannelHandlerContext downstream,
+                       boolean compressed, boolean preframed) {
         this.chain = chain;
         this.downstream = downstream;
         this.compressed = compressed;
+        this.preframed = preframed;
     }
 
     static DirectPath bind(ChannelHandlerContext bridge) {
         if (PREVIOUS == null || !(bridge.channel() instanceof SocketChannel)
             || bridge.executor() != bridge.channel().eventLoop()) return null;
         var pipeline = bridge.pipeline();
+        var prepender = pipeline.context("prepender");
+        boolean canonicalPrepender = prepender != null
+            && prepender.handler().getClass() == Varint21LengthFieldPrepender.class
+            && prepender.executor() == bridge.executor();
         var compressor = pipeline.context("compress");
         if (compressor != null) {
             if (compressor.handler().getClass() != CompressionEncoder.class
                 || compressor.executor() != bridge.executor()) return null;
-            return bindFrom(pipeline, bridge, compressor, null, true);
+            boolean bypassPrep = canonicalPrepender && PREVIOUS.getVolatile(compressor) == prepender;
+            return bindFrom(pipeline, bridge, bypassPrep ? prepender : compressor, null, true, bypassPrep);
         }
         // Uncompressed backend (e.g. Velocity with network-compression-threshold=-1): bypass PacketEncoder directly.
         var encoder = pipeline.context("encoder");
-        var prepender = pipeline.context("prepender");
         if (encoder == null || prepender == null
             || encoder.handler().getClass() != PacketEncoder.class
             || encoder.executor() != bridge.executor()
             || prepender.executor() != bridge.executor()
             || PREVIOUS.getVolatile(encoder) != prepender) return null;
-        return bindFrom(pipeline, bridge, encoder, prepender, false);
+        if (canonicalPrepender) {
+            return bindFrom(pipeline, bridge, prepender, null, false, true);
+        }
+        return bindFrom(pipeline, bridge, encoder, prepender, false, false);
     }
 
     private static DirectPath bindFrom(ChannelPipeline pipeline, ChannelHandlerContext bridge,
                                        ChannelHandlerContext anchor, ChannelHandlerContext downstream,
-                                       boolean compressed) {
+                                       boolean compressed, boolean preframed) {
         var contexts = new ArrayList<ChannelHandlerContext>();
+        int compIdx = preframed ? 1 : 0;
+        int encIdx = compressed ? compIdx + 1 : (preframed ? 1 : 0);
         for (var entry : pipeline) {
             if (contexts.isEmpty()) {
                 if (entry.getValue() == anchor.handler()) contexts.add(anchor);
@@ -67,11 +80,14 @@ public final class DirectPath {
             var ctx = pipeline.context(entry.getKey());
             if (ctx == null || ctx.executor() != bridge.executor()) return null;
             var type = ctx.handler().getClass();
-            if (compressed && contexts.size() == 1) {
+            int idx = contexts.size();
+            if (compressed && preframed && idx == compIdx) {
+                if (type != CompressionEncoder.class || !ctx.name().equals("compress")) return null;
+            } else if (idx == encIdx && (compressed || preframed)) {
                 if (type != PacketEncoder.class || !ctx.name().equals("encoder")) return null;
             } else if (ctx == bridge) {
                 contexts.add(ctx);
-                return new DirectPath(contexts.toArray(ChannelHandlerContext[]::new), downstream, compressed);
+                return new DirectPath(contexts.toArray(ChannelHandlerContext[]::new), downstream, compressed, preframed);
             } else if (type != PacketBundleUnpacker.class && !(ctx.name().equals("hackfix")
                 && type.getEnclosingClass() == Connection.class && type.getSuperclass() == ChannelOutboundHandlerAdapter.class)) {
                 return null;
@@ -94,12 +110,18 @@ public final class DirectPath {
         return compressed;
     }
 
+    boolean isPreframed() {
+        return preframed;
+    }
+
     ChannelHandlerContext target(int threshold) {
         if (compressed) {
-            if (threshold < 0 || ((CompressionEncoder) chain[0].handler()).getThreshold() != threshold) return null;
+            int compIdx = preframed ? 1 : 0;
+            if (threshold < 0 || ((CompressionEncoder) chain[compIdx].handler()).getThreshold() != threshold) return null;
         } else {
-            if (threshold >= 0 || downstream == null || downstream.isRemoved()
-                || PREVIOUS.getVolatile(chain[0]) != downstream) return null;
+            if (threshold >= 0) return null;
+            if (!preframed && (downstream == null || downstream.isRemoved()
+                || PREVIOUS.getVolatile(chain[0]) != downstream)) return null;
         }
         return intact(chain) ? chain[0] : null;
     }

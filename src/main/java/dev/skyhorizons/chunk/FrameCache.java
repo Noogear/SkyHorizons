@@ -8,7 +8,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.StampedLock;
 
-// Zero-boxing striped primitive FrameCache: 16-way StampedLock read-parallel buckets + Clock-LRU eviction.
+// Zero-boxing striped primitive FrameCache: 16-way StampedLock optimistic-read buckets + Clock-LRU eviction.
 public final class FrameCache {
     record Key(ChunkSource source, long pos) {}
 
@@ -41,10 +41,12 @@ public final class FrameCache {
         final Long2ObjectOpenHashMap<Node> map = new Long2ObjectOpenHashMap<>(32);
     }
 
-    private static final class SourceTable {
+    static final class SourceTable {
+        final Object sourceKey;
         final Stripe[] stripes = new Stripe[STRIPES];
 
-        SourceTable() {
+        SourceTable(Object sourceKey) {
+            this.sourceKey = sourceKey;
             for (int i = 0; i < STRIPES; i++) stripes[i] = new Stripe();
         }
 
@@ -72,22 +74,51 @@ public final class FrameCache {
         return source == null ? NULL_SOURCE : source;
     }
 
-    CompletableFuture<ChunkFrame> get(ChunkSource source, long pos, long now) {
-        var table = bySource.get(sourceKey(source));
-        if (table == null) {
-            misses.increment();
-            return null;
+    SourceTable register(ChunkSource source) {
+        Object sk = sourceKey(source);
+        return bySource.computeIfAbsent(sk, SourceTable::new);
+    }
+
+    private static Node readStripe(Stripe stripe, long pos) {
+        long stamp = stripe.lock.tryOptimisticRead();
+        if (stamp != 0L) {
+            Node node;
+            try {
+                node = stripe.map.get(pos);
+            } catch (RuntimeException concurrentRehash) {
+                stamp = 0L;
+                node = null;
+            }
+            if (stamp != 0L && stripe.lock.validate(stamp)) {
+                return node;
+            }
         }
-        Stripe stripe = table.stripe(pos);
-        Node node;
-        long stamp = stripe.lock.readLock();
+        stamp = stripe.lock.readLock();
         try {
-            node = stripe.map.get(pos);
+            return stripe.map.get(pos);
         } finally {
             stripe.lock.unlockRead(stamp);
         }
+    }
+
+    // Fast-path hot read using direct SourceTable handle (zero ConcurrentHashMap lookup, zero CAS on uncontended reads).
+    CompletableFuture<ChunkFrame> getDirect(SourceTable table, long pos, long now) {
+        return lookup(table, pos, now, true);
+    }
+
+    // Double-check lookup inside synchronized miss path without double-counting misses.
+    CompletableFuture<ChunkFrame> peekDirect(SourceTable table, long pos, long now) {
+        return lookup(table, pos, now, false);
+    }
+
+    private CompletableFuture<ChunkFrame> lookup(SourceTable table, long pos, long now, boolean countMiss) {
+        if (table == null) {
+            if (countMiss) misses.increment();
+            return null;
+        }
+        Node node = readStripe(table.stripe(pos), pos);
         if (node == null) {
-            misses.increment();
+            if (countMiss) misses.increment();
             return null;
         }
         if (now - node.expires < 0) {
@@ -95,9 +126,13 @@ public final class FrameCache {
             hits.increment();
             return node.ready;
         }
-        removeNode(sourceKey(source), pos, node);
-        misses.increment();
+        removeNode(table, pos, node);
+        if (countMiss) misses.increment();
         return null;
+    }
+
+    CompletableFuture<ChunkFrame> get(ChunkSource source, long pos, long now) {
+        return lookup(bySource.get(sourceKey(source)), pos, now, true);
     }
 
     CompletableFuture<ChunkFrame> get(Key key, long now) {
@@ -105,18 +140,11 @@ public final class FrameCache {
     }
 
     // Aligns entry expiry with an authoritative refresh deadline, never extending past TTL.
-    void expireAt(ChunkSource source, long pos, long deadline) {
-        var table = bySource.get(sourceKey(source));
+    void expireAtDirect(SourceTable table, long pos, long deadline) {
         if (table == null) return;
         Stripe stripe = table.stripe(pos);
         synchronized (lruLock) {
-            Node node;
-            long stamp = stripe.lock.readLock();
-            try {
-                node = stripe.map.get(pos);
-            } finally {
-                stripe.lock.unlockRead(stamp);
-            }
+            Node node = readStripe(stripe, pos);
             if (node != null) {
                 node.expires = (deadline - node.ttlExpires < 0) ? deadline : node.ttlExpires;
                 node.accessed = false;
@@ -125,13 +153,15 @@ public final class FrameCache {
         }
     }
 
+    void expireAt(ChunkSource source, long pos, long deadline) {
+        expireAtDirect(bySource.get(sourceKey(source)), pos, deadline);
+    }
+
     void expireAt(Key key, long deadline) {
         expireAt(key.source(), key.pos(), deadline);
     }
 
-    void remove(ChunkSource source, long pos) {
-        Object sk = sourceKey(source);
-        var table = bySource.get(sk);
+    void removeDirect(SourceTable table, long pos) {
         if (table == null) return;
         Stripe stripe = table.stripe(pos);
         synchronized (lruLock) {
@@ -150,9 +180,11 @@ public final class FrameCache {
         }
     }
 
-    private void removeNode(Object sk, long pos, Node expected) {
-        var table = bySource.get(sk);
-        if (table == null) return;
+    void remove(ChunkSource source, long pos) {
+        removeDirect(bySource.get(sourceKey(source)), pos);
+    }
+
+    private void removeNode(SourceTable table, long pos, Node expected) {
         Stripe stripe = table.stripe(pos);
         synchronized (lruLock) {
             boolean removed = false;
@@ -177,32 +209,25 @@ public final class FrameCache {
         remove(key.source(), key.pos());
     }
 
-    void put(ChunkSource source, long pos, ChunkFrame frame, long now) {
+    void putDirect(SourceTable table, long pos, ChunkFrame frame, long now) {
         int weight = frame.weight();
-        Object sk = sourceKey(source);
+        Object sk = table.sourceKey;
         synchronized (lruLock) {
-            var table = bySource.get(sk);
             if (weight > limit) {
-                if (table != null) {
-                    Stripe stripe = table.stripe(pos);
-                    Node old;
-                    long stamp = stripe.lock.writeLock();
-                    try {
-                        old = stripe.map.remove(pos);
-                    } finally {
-                        stripe.lock.unlockWrite(stamp);
-                    }
-                    if (old != null) {
-                        unlink(old);
-                        used -= old.weight;
-                        count--;
-                    }
+                Stripe stripe = table.stripe(pos);
+                Node old;
+                long stamp = stripe.lock.writeLock();
+                try {
+                    old = stripe.map.remove(pos);
+                } finally {
+                    stripe.lock.unlockWrite(stamp);
+                }
+                if (old != null) {
+                    unlink(old);
+                    used -= old.weight;
+                    count--;
                 }
                 return;
-            }
-            if (table == null) {
-                table = new SourceTable();
-                bySource.put(sk, table);
             }
             Node node = new Node(sk, pos, frame, now + ttl);
             Stripe stripe = table.stripe(pos);
@@ -225,15 +250,29 @@ public final class FrameCache {
         }
     }
 
+    void put(ChunkSource source, long pos, ChunkFrame frame, long now) {
+        int weight = frame.weight();
+        Object sk = sourceKey(source);
+        if (weight > limit) {
+            removeDirect(bySource.get(sk), pos);
+            return;
+        }
+        SourceTable table = bySource.computeIfAbsent(sk, SourceTable::new);
+        putDirect(table, pos, frame, now);
+    }
+
     void put(Key key, ChunkFrame frame, long now) {
         put(key.source(), key.pos(), frame, now);
     }
 
+    // Clears all entries for a world while keeping its SourceTable intact for live ChunkSource handles.
     void clear(ChunkSource source) {
-        Object sk = sourceKey(source);
+        clearDirect(bySource.get(sourceKey(source)));
+    }
+
+    void clearDirect(SourceTable table) {
+        if (table == null) return;
         synchronized (lruLock) {
-            var table = bySource.remove(sk);
-            if (table == null) return;
             for (Stripe stripe : table.stripes) {
                 long stamp = stripe.lock.writeLock();
                 try {
@@ -247,6 +286,14 @@ public final class FrameCache {
                     stripe.lock.unlockWrite(stamp);
                 }
             }
+        }
+    }
+
+    void unregister(ChunkSource source) {
+        Object sk = sourceKey(source);
+        synchronized (lruLock) {
+            var table = bySource.remove(sk);
+            if (table != null) clearDirect(table);
         }
     }
 
