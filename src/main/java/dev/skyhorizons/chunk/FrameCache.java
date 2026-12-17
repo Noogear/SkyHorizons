@@ -210,6 +210,10 @@ public final class FrameCache {
     }
 
     void putDirect(SourceTable table, long pos, ChunkFrame frame, long now) {
+        putDirect(table, pos, frame, now, Long.MIN_VALUE);
+    }
+
+    void putDirect(SourceTable table, long pos, ChunkFrame frame, long now, long deadline) {
         int weight = frame.weight();
         Object sk = table.sourceKey;
         synchronized (lruLock) {
@@ -230,6 +234,9 @@ public final class FrameCache {
                 return;
             }
             Node node = new Node(sk, pos, frame, now + ttl);
+            if (deadline != Long.MIN_VALUE && deadline - node.ttlExpires < 0) {
+                node.expires = deadline;
+            }
             Stripe stripe = table.stripe(pos);
             Node old;
             long stamp = stripe.lock.writeLock();

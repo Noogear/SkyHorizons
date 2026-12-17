@@ -18,7 +18,7 @@ cache:
 refresh:
   delta-interval-ticks: 20       # 冷态方块增量转发周期（tick；0=禁用）
   delta-max-blocks: 64           # 单周期单区块熔断阈值（方块数）
-  hot-refresh-seconds: 15        # 热态/熔断后整块刷新间隔（秒）
+  hot-refresh-seconds: 15        # 热态/熔断及未落盘强加载区块整块刷新间隔（秒）
   quiet-reset-seconds: 60        # 安静多少秒后恢复冷态
 
 far-players:
@@ -30,6 +30,7 @@ far-players:
 pacing:
   real-chunks-per-tick: 6        # 实区块每 tick 发送上限
   empty-chunks-per-tick: 32      # 空区块每 tick 发送上限
+  live-captures-per-tick: 16     # 已加载区块每 tick 内存抓取上限（0~128；超出且干净时溢出到异步读盘，0=干净区块优先读盘）
   player-mib-per-second: 4       # 单玩家限速（压缩，MiB/s）
   global-mib-per-second: 128     # 全服限速（压缩，MiB/s）
   raw-player-mib-per-second: auto # 单玩家限速（直通，auto 或 1~8192）

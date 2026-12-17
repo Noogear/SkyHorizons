@@ -322,7 +322,6 @@ public final class SkyChunkEncoder {
     }
 
     Snapshot capture(LevelChunk chunk, int x, int z) {
-        if (!chunk.isLightCorrect()) throw new IllegalStateException("Lighting pending");
         var snap = new Snapshot(count);
         for (int i = 0; i < count; i++) {
             var section = chunk.getSections()[i];

@@ -487,7 +487,7 @@ public final class HorizonPacer {
             var frame = future.isCompletedExceptionally() ? null : future.getNow(null);
             long pos = entry.getLongKey();
             if (frame == null) {
-                view.schedule(pos, now + ChunkSource.RETRY);
+                view.schedule(pos, source.retryDeadline(pos, now));
                 it.remove();
                 continue;
             }

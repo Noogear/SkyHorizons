@@ -18,7 +18,7 @@ public record Settings(int distance, int workers, Set<String> disabled, Strip st
                 long maxBytes, long ttl, DirtyPolicy.Config refresh,
                 int deltaIntervalTicks, int deltaMaxBlocks,
                 FarPlayers farPlayers,
-                int real, int air,
+                int real, int air, int liveCaptures,
                 long playerRate, long globalRate, long rawPlayerRate, long rawGlobalRate,
                 boolean bedrockSkip) {
     static final int PAPER_COMPRESSION = Integer.MIN_VALUE;
@@ -146,6 +146,7 @@ public record Settings(int distance, int workers, Set<String> disabled, Strip st
             farPlayers,
             number(c, "pacing.real-chunks-per-tick", 1, 128),
             number(c, "pacing.empty-chunks-per-tick", 1, 512),
+            optionalNumber(c, "pacing.live-captures-per-tick", 0, 128, 16),
             playerRate,
             globalRate,
             rawPlayerRate,

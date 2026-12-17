@@ -19,9 +19,13 @@ import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunk;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.CraftWorld;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.*;
@@ -30,11 +34,22 @@ import java.util.logging.Level;
 
 public final class ChunkSource {
     public static final long RETRY = 30_000_000_000L;
+    static final long LIGHT_PENDING_RETRY = 1_000_000_000L;
     static final long INVALIDATE_WINDOW_NS = 50_000_000L;
     static final long DIRTY_THROTTLE_NS = 250_000_000L;
     private static final long CAPTURE_WINDOW_NS = 50_000_000L;
-    private static final int MAX_CAPTURES_PER_WINDOW = 16;
+    private static final int FALLBACK_LIVE_CAPTURES = 16;
     private static final ChunkView[] EMPTY_WATCHERS = new ChunkView[0];
+    private static final VarHandle CHUNK_UNSAVED = resolveChunkUnsaved();
+
+    private static VarHandle resolveChunkUnsaved() {
+        try {
+            return MethodHandles.privateLookupIn(ChunkAccess.class, MethodHandles.lookup())
+                .findVarHandle(ChunkAccess.class, "unsaved", boolean.class);
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
+    }
 
     private final Object watcherLock = new Object();
     private final ObjectOpenHashSet<ChunkView> watchers = new ObjectOpenHashSet<>();
@@ -64,6 +79,12 @@ public final class ChunkSource {
         recentDirty.defaultReturnValue(Long.MIN_VALUE);
     }
     private static final CompletableFuture<ChunkFrame> SKIP = CompletableFuture.completedFuture(null);
+
+    // Packs lightPending/unsavedLive into CompletableFuture's existing 4-byte alignment padding (0 extra bytes/allocs).
+    private static final class ChunkFuture extends CompletableFuture<ChunkFrame> {
+        boolean lightPending;
+        boolean unsavedLive;
+    }
     private final CompletableFuture<ChunkFrame> air;
     private long captureWindowStart;
     private int capturesInWindow;
@@ -392,29 +413,47 @@ public final class ChunkSource {
             var cached = plugin.cache.peekDirect(cacheTable, pos, now);
             if (cached != null) return cached;
             int x = (int) pos, z = (int) (pos >> 32);
-            boolean loaded = loaded(x, z);
+            var liveChunk = level.moonrise$getFullChunkIfLoaded(x, z);
+            boolean loaded = liveChunk != null;
+            boolean useLiveCapture = false;
             if (loaded) {
                 if (knownEmptyLoaded.contains(pos)) return air;
+                if (captureWindowStart == 0L || now - captureWindowStart >= CAPTURE_WINDOW_NS) {
+                    captureWindowStart = now;
+                    capturesInWindow = 0;
+                }
+                int maxCaptures = plugin.settings.liveCaptures();
+                if (maxCaptures == 0) {
+                    if (canSpilloverToDisk(liveChunk, pos, x, z, now)) {
+                        useLiveCapture = false;
+                    } else if (capturesInWindow < FALLBACK_LIVE_CAPTURES) {
+                        capturesInWindow++;
+                        useLiveCapture = true;
+                    } else {
+                        return null;
+                    }
+                } else if (capturesInWindow < maxCaptures) {
+                    capturesInWindow++;
+                    useLiveCapture = true;
+                } else if (canSpilloverToDisk(liveChunk, pos, x, z, now)) {
+                    // Clean loaded/force-loaded chunk spills over to async disk I/O to prevent HOL blocking.
+                    useLiveCapture = false;
+                } else {
+                    return null;
+                }
             } else {
                 var state = index.get(x, z, now);
                 if (state == RegionPresenceIndex.State.EMPTY) return air;
                 if (state == RegionPresenceIndex.State.UNKNOWN && index.probing(x, z)) return null;
             }
-            if (loaded) {
-                if (captureWindowStart == 0L || now - captureWindowStart >= CAPTURE_WINDOW_NS) {
-                    captureWindowStart = now;
-                    capturesInWindow = 0;
-                }
-                if (capturesInWindow >= MAX_CAPTURES_PER_WINDOW) return null;
-                capturesInWindow++;
-            }
             if (!plugin.slots.tryAcquire()) {
-                if (loaded) capturesInWindow--;
+                if (useLiveCapture) capturesInWindow--;
                 return null;
             }
             dirtyPolicy.onRebuildStart(pos, now);
-            var future = new CompletableFuture<ChunkFrame>();
+            var future = new ChunkFuture();
             jobs.put(pos, future);
+            final boolean trackEmptyLoaded = loaded;
             future.orTimeout(10, TimeUnit.SECONDS).whenComplete((frame, error) -> {
                 plugin.slots.release();
                 long completionNow;
@@ -433,8 +472,8 @@ public final class ChunkSource {
                     watched = dirtyDuringFlight && hasHorizonWatcher(pos);
                     seqSnapshot = invalidationSeq;
                     if (frame == null && !dirtyDuringFlight) {
-                        // Incomplete generation and transient I/O failures are neither air nor renderable.
-                        retry.put(pos, completionNow + RETRY);
+                        long backoff = future.lightPending ? LIGHT_PENDING_RETRY : RETRY;
+                        retry.put(pos, completionNow + backoff);
                         if (retry.size() > 8192) retry.removeFirstLong();
                     }
                     if (error != null) {
@@ -446,7 +485,7 @@ public final class ChunkSource {
                     } else if (frame != null) {
                         if (!dirtyDuringFlight) {
                             doObserve = true;
-                            if (frame == encoder.empty && loaded) {
+                            if (frame == encoder.empty && trackEmptyLoaded) {
                                 if (knownEmptyLoaded.size() > 16384) knownEmptyLoaded.clear();
                                 knownEmptyLoaded.add(pos);
                             }
@@ -458,22 +497,31 @@ public final class ChunkSource {
                 if (watched) scheduleWatchers(pos, pendingDeadline);
                 if (doObserve) index.observe(x, z, frame != encoder.empty, completionNow);
                 if (doCachePut && !closed) {
-                    plugin.cache.putDirect(cacheTable, pos, frame, completionNow);
-                    if (dirtyDuringFlight) plugin.cache.expireAtDirect(cacheTable, pos, pendingDeadline);
+                    long cacheDeadline = pendingDeadline;
+                    if (!dirtyDuringFlight && future.unsavedLive) {
+                        long unsavedTtl = plugin.settings.refresh().hotRefreshNs();
+                        if (unsavedTtl > 0L) cacheDeadline = completionNow + unsavedTtl;
+                    }
+                    plugin.cache.putDirect(cacheTable, pos, frame, completionNow, cacheDeadline);
                     if (closed || invalidationSeq != seqSnapshot) {
                         plugin.cache.removeDirect(cacheTable, pos);
                     }
                 }
             });
             try {
-                if (loaded) {
+                if (useLiveCapture) {
                     Bukkit.getRegionScheduler().execute(plugin, level.getWorld(), x, z, () -> {
                         if (future.isDone()) return;
                         try {
                             var chunk = level.moonrise$getFullChunkIfLoaded(x, z);
                             if (chunk == null) future.complete(null);
-                            else if (SkyChunkEncoder.allAir(chunk)) future.complete(encoder.empty);
-                            else {
+                            else if (!chunk.isLightCorrect()) {
+                                future.lightPending = true;
+                                future.complete(null);
+                            } else if (SkyChunkEncoder.allAir(chunk)) {
+                                future.complete(encoder.empty);
+                            } else {
+                                future.unsavedLive = chunk.isUnsaved();
                                 var snapshot = encoder.capture(chunk, x, z);
                                 encode(future, () -> encoder.pack(x, z, snapshot, false));
                             }
@@ -509,8 +557,15 @@ public final class ChunkSource {
         return task;
     }
 
-    private boolean loaded(int x, int z) {
-        return level.moonrise$getFullChunkIfLoaded(x, z) != null;
+    private boolean canSpilloverToDisk(LevelChunk chunk, long pos, int x, int z, long now) {
+        if (CHUNK_UNSAVED == null || !chunk.isLightCorrect()) return false;
+        if ((boolean) CHUNK_UNSAVED.get(chunk) || dirtyPolicy.isHot(pos, now)) return false;
+        return slime != null || index.get(x, z, now) == RegionPresenceIndex.State.PRESENT;
+    }
+
+    public synchronized long retryDeadline(long pos, long now) {
+        long stored = retry.get(pos);
+        return stored != Long.MIN_VALUE && stored - now > 0L ? stored : now + RETRY;
     }
 
     private void encode(CompletableFuture<ChunkFrame> future, Supplier<ChunkFrame> work) {
