@@ -1,39 +1,41 @@
+# SkyHorizons 配置文件（修改后 /sh reload 生效）
+
 horizon-distance: 32             # 最大远景视距（2~96，支持权限 skyhorizons.distance.<N>）
-workers: 2                       # 异步编码线程数（1~16）
+workers: 2                       # 后台编码线程数（1~16）
 disabled-worlds:                 # 禁用的世界
   - resource_world
 
 strip:
-  non-rendered-containers: true  # 剥离不可见容器/红石方块实体（详细列表见 strip.yml）
-  far-be-nbt: true               # 剥离远景动态/文字方块实体 NBT（详细列表见 strip.yml）
+  non-rendered-containers: true  # 移除远景不可见的容器/红石数据（列表见 strip.yml）
+  far-be-nbt: true               # 远景隐藏告示牌/刷怪笼等详情，走近自动恢复（见 strip.yml）
 
 compression:
-  chunk-level: default           # default（复用 paper-global.yml）| -1~9
-  air-level: 9                   # 纯空气模板压缩等级：default | -1~9
+  chunk-level: default           # 区块压缩等级：default（跟随 Paper）或 -1~9
+  air-level: 9                   # 空区块压缩等级：default 或 -1~9
 
 cache:
-  max-mib: 128                   # 缓存上限（MiB）
-  ttl-seconds: 1200              # 缓存过期时间（秒）
+  max-mib: 128                   # 远景缓存内存上限（MiB）
+  ttl-seconds: 1200              # 缓存有效期（秒）
 
 refresh:
-  delta-interval-ticks: 20       # 冷态方块增量转发周期（tick；0=禁用）
-  delta-max-blocks: 64           # 单周期单区块熔断阈值（方块数）
-  hot-refresh-seconds: 15        # 热态/熔断及未落盘强加载区块整块刷新间隔（秒）
-  quiet-reset-seconds: 60        # 安静多少秒后恢复冷态
+  delta-interval-ticks: 20       # 远景方块变动推送间隔（tick，0=关闭）
+  delta-max-blocks: 64           # 单区块变动超此数时改为定时整块刷新
+  hot-refresh-seconds: 15        # 高频变动/活跃强加载区块的刷新间隔（秒）
+  quiet-reset-seconds: 60        # 停止变动多少秒后恢复实时推送
 
 far-players:
-  enabled: true                  # 远景玩家可见性
-  max-per-viewer: 16             # 单玩家最多显示的远景玩家数（1~64）
-  max-distance: 512              # 最大显示距离（格，受玩家远景视距限制）
-  slow-sample-ticks: 40          # 低频属性（装备/缩放/皮肤/主手/隐身）主线程采样周期（tick，1~1200，默认 40=每 2 秒）
+  enabled: true                  # 显示远景玩家
+  max-per-viewer: 16             # 每人最多看到的远景玩家数（1~64）
+  max-distance: 512              # 远景玩家最远可见距离（格）
+  slow-sample-ticks: 40          # 装备/皮肤等外观同步间隔（tick，默认 2 秒）
 
 pacing:
-  real-chunks-per-tick: 6        # 实区块每 tick 发送上限
-  empty-chunks-per-tick: 32      # 空区块每 tick 发送上限
-  live-captures-per-tick: 16     # 已加载区块每 tick 内存抓取上限（0~128；超出且干净时溢出到异步读盘，0=干净区块优先读盘）
-  player-mib-per-second: 4       # 单玩家限速（压缩，MiB/s）
-  global-mib-per-second: 128     # 全服限速（压缩，MiB/s）
-  raw-player-mib-per-second: auto # 单玩家限速（直通，auto 或 1~8192）
-  raw-global-mib-per-second: auto # 全服限速（直通，auto 或 1~8192）
+  real-chunks-per-tick: 6        # 单玩家每 tick 最多发送的普通区块数
+  empty-chunks-per-tick: 32      # 单玩家每 tick 最多发送的空区块数
+  live-captures-per-tick: 16     # 每 tick 已加载区块读取上限（超限自动转读盘，0=优先读盘）
+  player-mib-per-second: 4       # 单玩家带宽上限（MiB/s）
+  global-mib-per-second: 128     # 全服总带宽上限（MiB/s）
+  raw-player-mib-per-second: auto # 代理直通单玩家限速（auto 或 MiB/s）
+  raw-global-mib-per-second: auto # 代理直通全服限速（auto 或 MiB/s）
 
 bedrock-skip: true               # 跳过 Geyser/Floodgate 基岩版玩家
