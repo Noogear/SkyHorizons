@@ -1,6 +1,7 @@
 package dev.skyhorizons.synth;
 
 import dev.skyhorizons.codec.ChunkFrameEncoder;
+import dev.skyhorizons.codec.SectionCompactor;
 import dev.skyhorizons.nms.IsolatedGenWorld;
 import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
@@ -86,7 +87,7 @@ final class ChunkFinalizer {
                 secHasAir[si] = onlyAir || sec.getStates().maybeHas(IS_AIR);
             }
             if (highestNonAirIdx < 0 && highestExtra < 0 && bandStartSec == 0) {
-                borderIndex.publishSynthetic(cx, cz, null, sectionCount, ChunkBorderIndex.TAG_VOID, null);
+                borderIndex.publishVoid(cx, cz);
                 return null;
             }
         }
@@ -120,7 +121,7 @@ final class ChunkFinalizer {
         }
 
         if (!anyNonAir && bandStartSec == 0) {
-            borderIndex.publishSynthetic(cx, cz, null, sectionCount, ChunkBorderIndex.TAG_VOID, null);
+            borderIndex.publishVoid(cx, cz);
             return null;
         }
 
@@ -145,6 +146,11 @@ final class ChunkFinalizer {
             }
         }
 
+        // Publish pre-decoration (bare terrain) surface bounds to neighbors so tree canopies and
+        // cross-chunk foliage spillover do not inflate neighbor height variance for P0 band tightening.
+        int pubMinSurfaceY = sc.hasTerrainSurfaceBounds ? sc.terrainMinSurfaceY : minSurfaceY;
+        int pubMaxSurfaceY = sc.hasTerrainSurfaceBounds ? sc.terrainMaxSurfaceY : maxSurfaceY;
+
         Holder<Biome> domBiome = uniqueCount > 0 ? sc.uniqueBiomes[0] : topology.fallbackBiome();
         maxSurfaceY = stitchSpillover(cx, cz, snap, domBiome, surface, maxSurfaceY);
         snap.heights.put(Heightmap.Types.WORLD_SURFACE, sc.packHeightmapPooled(surface, minY, level.getHeight(), heightBits));
@@ -157,8 +163,12 @@ final class ChunkFinalizer {
                 Math.max(0, (plan.ugMinY() >> 4) - minSectionY), Math.min(sectionCount, (plan.ugMaxY() >> 4) - minSectionY),
                 onWavefrontUpgrade);
         }
-        lighting.fillBlockLight(cx, cz, snap, sc.lightQueue, sc);
-        borderIndex.publishSynthetic(cx, cz, snap, sectionCount, ChunkBorderIndex.TAG_NORMAL, domBiome);
+        lighting.fillBlockLight(cx, cz, snap, sc);
+        borderIndex.publishChunk(
+            cx, cz, snap, sectionCount, pubMinSurfaceY, pubMaxSurfaceY, collapseBelowSec,
+            uniqueCount == 1 ? sc.uniqueBiomes[0] : null
+        );
+        prepareCompaction(sc.activeBuffers(), surface, !plan.ugMerged() && !plan.dualBandDisjoint() && topology.hasSky());
         return snap;
     }
 
@@ -218,5 +228,47 @@ final class ChunkFinalizer {
             }
         }
         return Integer.MIN_VALUE;
+    }
+
+    private void prepareCompaction(SynthScratch.SnapshotBuffers bufs, int[] surface, boolean allowOcclude) {
+        bufs.allowOcclude = allowOcclude;
+        if (!allowOcclude) {
+            bufs.maxOccludeY = Integer.MIN_VALUE;
+            bufs.filler = null;
+            return;
+        }
+        int[] occludeTopY = bufs.occludeTopY;
+        int maxOccludeY = Integer.MIN_VALUE;
+        for (int z = 1; z < 15; z++) {
+            int row = z << 4;
+            for (int x = 1; x < 15; x++) {
+                int col = row | x;
+                int minNb = surface[col];
+                int n = surface[col - 16]; if (n < minNb) minNb = n;
+                int s = surface[col + 16]; if (s < minNb) minNb = s;
+                int w = surface[col - 1];  if (w < minNb) minNb = w;
+                int e = surface[col + 1];  if (e < minNb) minNb = e;
+                int top = minNb - 2;
+                occludeTopY[col] = top;
+                if (top > maxOccludeY) maxOccludeY = top;
+            }
+        }
+        bufs.maxOccludeY = maxOccludeY;
+        bufs.filler = topology.defaultBlock();
+    }
+
+    /** Stage 2 (Encode worker): runs single-pass buried occlusion + lossless palette compaction on detached sections. */
+    static void compactSections(
+        SynthScratch.SnapshotBuffers bufs, int minSectionY, int sectionCount, LevelChunkSection solidStoneSection
+    ) {
+        ChunkFrameEncoder.Snapshot snap = bufs.snap;
+        int[] occludeTopY = bufs.allowOcclude ? bufs.occludeTopY : null;
+        int maxOccludeY = bufs.maxOccludeY;
+        BlockState filler = bufs.filler;
+        for (int i = 0; i < sectionCount; i++) {
+            LevelChunkSection sec = snap.sections[i];
+            if (sec == null || sec == solidStoneSection || sec.hasOnlyAir()) continue;
+            SectionCompactor.compactSynthetic(sec, (minSectionY + i) << 4, occludeTopY, maxOccludeY, filler);
+        }
     }
 }

@@ -6,8 +6,8 @@ import java.util.Comparator;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
- * Wait-free flat tables of cylindrical, ring-first, movement-direction-biased chunk offsets
- * and O(R) single-step crescent difference tables for incremental load/unload.
+ * Wait-free flat tables of cylindrical, ring-first, checkerboard-interleaved, movement-direction-biased
+ * chunk offsets and O(R) single-step crescent difference tables for incremental load/unload.
  * Pure Java with zero NMS dependencies.
  */
 public final class ChunkSpiral {
@@ -31,6 +31,7 @@ public final class ChunkSpiral {
     private record Offset(int x, int z) {
         int distSq() { return x * x + z * z; }
         int ring() { return circleRing(x, z); }
+        int parity() { return (x + z) & 1; }
     }
 
     private ChunkSpiral() {}
@@ -112,7 +113,10 @@ public final class ChunkSpiral {
         }
         Offset[] offsets = count == temp.length ? temp : Arrays.copyOf(temp, count);
         int dx = DIR_X[direction], dz = DIR_Z[direction];
-        Comparator<Offset> comparator = Comparator.comparingInt(Offset::ring);
+        // Ring-first preserves inner-to-outer visual fill and startCursor binary search;
+        // checkerboard parity within each ring ensures odd-parity chunks see populated neighbor summaries.
+        Comparator<Offset> comparator = Comparator.comparingInt(Offset::ring)
+            .thenComparingInt(Offset::parity);
         if (direction != 0) {
             comparator = comparator.thenComparingInt(o -> -(o.x * dx + o.z * dz));
         }
@@ -144,7 +148,8 @@ public final class ChunkSpiral {
                 }
             }
         }
-        list.sort(Comparator.comparingInt(Offset::distSq)
+        list.sort(Comparator.comparingInt(Offset::parity)
+            .thenComparingInt(Offset::distSq)
             .thenComparingInt(Offset::z)
             .thenComparingInt(Offset::x));
         long[] packed = new long[list.size()];

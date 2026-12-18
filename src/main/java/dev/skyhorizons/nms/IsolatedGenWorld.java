@@ -48,6 +48,7 @@ import java.util.function.Predicate;
 
 /**
  * Isolated single-chunk {@link WorldGenLevel} sandbox in L1 {@code nms}.
+ * Reusable via {@link #bind} / {@link #unbind} to avoid per-chunk allocations.
  * Uses a functional {@link SpilloverSink} callback so {@code nms} has zero dependency on {@code synth}.
  */
 public final class IsolatedGenWorld implements WorldGenLevel {
@@ -58,24 +59,26 @@ public final class IsolatedGenWorld implements WorldGenLevel {
         void accept(int targetChunkX, int targetChunkZ, int localX, int worldY, int localZ, BlockState state);
     }
 
-    private final ServerLevel level;
-    private final ProtoChunk proto;
-    private final BiomeManager biomeManager;
-    private final int cx;
-    private final int cz;
-    private final int baseX;
-    private final int baseZ;
-    private final int seaLevel;
-    private final int bandMinY;
-    private final int bandMaxYExclusive;
-    private final int worldMinY;
-    private final int worldMaxYExclusive;
-    private final int extraStartSecY;
-    private final BlockState belowBandFiller;
-    private final @Nullable SpilloverSink spilloverSink;
+    private ServerLevel level;
+    private ProtoChunk proto;
+    private BiomeManager biomeManager;
+    private int cx;
+    private int cz;
+    private int baseX;
+    private int baseZ;
+    private int seaLevel;
+    private int bandMinY;
+    private int bandMaxYExclusive;
+    private int worldMinY;
+    private int worldMaxYExclusive;
+    private int extraStartSecY;
+    private BlockState belowBandFiller;
+    private @Nullable SpilloverSink spilloverSink;
 
     private LevelChunkSection[] extraTopSections;
     private int highestExtraIndex = -1;
+
+    public IsolatedGenWorld() {}
 
     public IsolatedGenWorld(
         ServerLevel level,
@@ -86,9 +89,21 @@ public final class IsolatedGenWorld implements WorldGenLevel {
         BlockState belowBandFiller,
         @Nullable SpilloverSink spilloverSink
     ) {
+        bind(level, proto, cx, cz, seaLevel, belowBandFiller, spilloverSink);
+    }
+
+    public void bind(
+        ServerLevel level,
+        ProtoChunk proto,
+        int cx,
+        int cz,
+        int seaLevel,
+        BlockState belowBandFiller,
+        @Nullable SpilloverSink spilloverSink
+    ) {
         this.level = level;
         this.proto = proto;
-        this.biomeManager = NmsWorldGen.biomeManagerForChunk(level.getBiomeManager(), proto);
+        this.biomeManager = NmsBridge.INSTANCE.biomeManagerForChunk(level.getBiomeManager(), proto);
         this.cx = cx;
         this.cz = cz;
         this.baseX = cx << 4;
@@ -101,6 +116,19 @@ public final class IsolatedGenWorld implements WorldGenLevel {
         this.extraStartSecY = this.bandMaxYExclusive >> 4;
         this.belowBandFiller = belowBandFiller != null ? belowBandFiller : Blocks.STONE.defaultBlockState();
         this.spilloverSink = spilloverSink;
+        this.extraTopSections = null;
+        this.highestExtraIndex = -1;
+    }
+
+    /** Clears strong references so pooled instances never retain ProtoChunks or World references. */
+    public void unbind() {
+        this.level = null;
+        this.proto = null;
+        this.biomeManager = null;
+        this.belowBandFiller = null;
+        this.spilloverSink = null;
+        this.extraTopSections = null;
+        this.highestExtraIndex = -1;
     }
 
     public LevelChunkSection[] extraTopSections() { return extraTopSections; }
@@ -113,7 +141,7 @@ public final class IsolatedGenWorld implements WorldGenLevel {
         int y = pos.getY();
         int z = pos.getZ();
         if ((x >> 4) == cx && (z >> 4) == cz) {
-            if (y >= bandMinY && y < bandMaxYExclusive) return proto.getBlockState(pos);
+            if (y >= bandMinY && y < bandMaxYExclusive) return proto.getBlockState(x, y, z);
             if (y >= bandMaxYExclusive && y < worldMaxYExclusive && extraTopSections != null) {
                 int idx = (y >> 4) - extraStartSecY;
                 if (idx >= 0 && idx < extraTopSections.length && extraTopSections[idx] != null) {
@@ -203,7 +231,10 @@ public final class IsolatedGenWorld implements WorldGenLevel {
                 }
             }
         }
-        return proto.getHeight(heightmapType, lx, lz) + 1;
+        // Alias redundant *_WG heightmaps to their identical live predicates (NOT_AIR / MATERIAL_MOTION_BLOCKING)
+        Heightmap.Types effective = heightmapType == Heightmap.Types.WORLD_SURFACE_WG ? Heightmap.Types.WORLD_SURFACE
+            : (heightmapType == Heightmap.Types.OCEAN_FLOOR_WG ? Heightmap.Types.OCEAN_FLOOR : heightmapType);
+        return proto.getHeight(effective, lx, lz) + 1;
     }
 
     @Override public boolean isOutsideBuildHeight(int y) { return y < worldMinY || y >= worldMaxYExclusive; }

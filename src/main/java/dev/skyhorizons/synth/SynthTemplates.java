@@ -3,14 +3,13 @@ package dev.skyhorizons.synth;
 import dev.skyhorizons.codec.ChunkFrame;
 import dev.skyhorizons.codec.ChunkFrameEncoder;
 import dev.skyhorizons.nms.IsolatedGenWorld;
+import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
@@ -20,19 +19,15 @@ import net.minecraft.world.level.levelgen.FlatLevelSource;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 
-import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.IntFunction;
 
 /**
- * Shared immutable section, biome container, and pre-baked {@link PatchableTemplate} cache for synthetic chunks.
+ * Shared immutable section, biome container, and pre-baked flat template cache for synthetic chunks.
  */
 final class SynthTemplates {
-    static final int DEEP_OCEAN_DEPTH = 14;
-
     private final ServerLevel level;
     private final ChunkFrameEncoder encoder;
     private final PalettedContainerFactory containerFactory;
@@ -43,12 +38,6 @@ final class SynthTemplates {
     final byte[] solidStoneBytes;
 
     private final ConcurrentHashMap<Biome, PalettedContainer<Holder<Biome>>> singleBiomeContainers = new ConcurrentHashMap<>(16);
-    private final PalettedContainer<BlockState> solidWaterStates, deepOceanTopStates, deepOceanBedStates;
-    private final int deepOceanBedSec, deepOceanTopSec;
-    private final long[] deepOceanHeightmap;
-    private final DataLayer[] deepOceanSkyLight;
-    private final ConcurrentHashMap<Biome, LevelChunkSection[]> deepOceanByBiome;
-    private final ConcurrentHashMap<Biome, ChunkFrame> deepOceanFrames;
     private ChunkFrame flatFrame;
     private CompletableFuture<ChunkFrame> flatFuture;
     private List<BlockState> flatLayers;
@@ -56,7 +45,7 @@ final class SynthTemplates {
     private PalettedContainer<Holder<Biome>> flatSharedBiome;
 
     SynthTemplates(ServerLevel level, ChunkFrameEncoder encoder, WorldTopology topology,
-                   LevelChunkSection solidStoneSection, byte[] solidStoneBytes, SyntheticLighting lighting) {
+                   LevelChunkSection solidStoneSection, byte[] solidStoneBytes) {
         this.level = level;
         this.encoder = encoder;
         this.containerFactory = level.palettedContainerFactory();
@@ -68,61 +57,6 @@ final class SynthTemplates {
         this.heightBits = Mth.ceillog2(topology.worldHeight() + 1);
         this.solidStoneSection = solidStoneSection;
         this.solidStoneBytes = solidStoneBytes;
-
-        if (topology.allowDeepFluidTemplate()) {
-            BlockState water = Blocks.WATER.defaultBlockState();
-            BlockState gravel = Blocks.GRAVEL.defaultBlockState();
-            BlockState stone = topology.defaultBlock();
-            int bedSecY = (seaLevel - DEEP_OCEAN_DEPTH) >> 4;
-            int topSecY = (seaLevel - 1) >> 4;
-            int topLocalY = (seaLevel - 1) & 15;
-            int bedLocalY = (seaLevel - DEEP_OCEAN_DEPTH) & 15;
-            boolean sameSec = bedSecY == topSecY;
-            this.solidWaterStates = new PalettedContainer<>(water, containerFactory.blockStatesStrategy());
-            this.deepOceanTopStates = fillLayers(y -> y <= topLocalY ? water : null);
-            this.deepOceanBedStates = fillLayers(y -> {
-                if (sameSec && y > topLocalY) return null;
-                return y < bedLocalY ? stone : (y == bedLocalY ? gravel : water);
-            });
-            this.deepOceanBedSec = bedSecY - minSectionY;
-            this.deepOceanTopSec = topSecY - minSectionY;
-            this.deepOceanByBiome = new ConcurrentHashMap<>(8);
-            this.deepOceanFrames = new ConcurrentHashMap<>(8);
-
-            SynthScratch sc = SynthScratch.POOL.get();
-            int[] oceanSurface = sc.surface;
-            Arrays.fill(oceanSurface, seaLevel);
-            this.deepOceanHeightmap = sc.packHeightmapPooled(oceanSurface, minY, level.getHeight(), heightBits).clone();
-            if (topology.hasSky()) {
-                ChunkFrameEncoder.Snapshot tmp = new ChunkFrameEncoder.Snapshot(sectionCount);
-                lighting.fillSkyLight(tmp, oceanSurface, seaLevel, seaLevel,
-                    buildDeepOceanStack(singleBiomeContainerFor(topology.fallbackBiome())), sc);
-                for (int i = 0; i < tmp.sky.length; i++) {
-                    DataLayer dl = tmp.sky[i];
-                    if (dl != null) tmp.sky[i] = new DataLayer(dl.getData().clone());
-                }
-                this.deepOceanSkyLight = tmp.sky;
-            } else {
-                this.deepOceanSkyLight = null;
-            }
-        } else {
-            this.solidWaterStates = this.deepOceanTopStates = this.deepOceanBedStates = null;
-            this.deepOceanBedSec = this.deepOceanTopSec = 0;
-            this.deepOceanHeightmap = null;
-            this.deepOceanSkyLight = null;
-            this.deepOceanByBiome = null;
-            this.deepOceanFrames = null;
-        }
-    }
-
-    private PalettedContainer<BlockState> fillLayers(IntFunction<BlockState> stateAtY) {
-        PalettedContainer<BlockState> blocks = containerFactory.createForBlockStates();
-        for (int y = 0; y < 16; y++) {
-            BlockState state = stateAtY.apply(y);
-            if (state == null) continue;
-            for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) blocks.getAndSetUnchecked(x, y, z, state);
-        }
-        return blocks;
     }
 
     void bakeFlatTemplate(FlatLevelSource flat, List<BlockState> layers, int topNonAir, SyntheticLighting lighting) {
@@ -183,7 +117,11 @@ final class SynthTemplates {
             lighting.fillSkyLight(tmp, sc.surface, minS, maxS, tmp.sections, sc);
         }
         if (includeBlockLight) {
-            lighting.fillBlockLight(cx, cz, tmp, sc.lightQueue, sc);
+            try {
+                lighting.fillBlockLight(cx, cz, tmp, sc);
+            } finally {
+                sc.clearNeighbors();
+            }
         }
         tmp.heights.put(Heightmap.Types.WORLD_SURFACE, sc.packHeightmapPooled(sc.surface, minY, level.getHeight(), heightBits));
         return tmp;
@@ -192,7 +130,7 @@ final class SynthTemplates {
     boolean overlayStructuresOnProto(
         ProtoChunk proto, int cx, int cz, List<StructureStart> starts, StructureIndex structures
     ) {
-        IsolatedGenWorld singleLevel = new IsolatedGenWorld(level, proto, cx, cz, seaLevel, topology.belowBandFiller(), null);
+        IsolatedGenWorld singleLevel = NmsBridge.INSTANCE.createIsolatedGenWorld(level, proto, cx, cz, seaLevel, topology.belowBandFiller(), null);
         return structures.placeStructures(proto, singleLevel, cx, cz, starts, structures.managerFor(starts));
     }
 
@@ -204,28 +142,8 @@ final class SynthTemplates {
         return encoder.packSynthetic(cx, cz, snapshotFromProto(proto, cx, cz, lighting, SynthScratch.POOL.get(), true));
     }
 
-    boolean hasDeepOceanTemplate() { return deepOceanTopStates != null; }
     ChunkFrame flatFrame() { return flatFrame; }
     CompletableFuture<ChunkFrame> flatFrameFuture() { return flatFuture; }
-
-    ChunkFrame instantiateDeepOcean(int cx, int cz, Holder<Biome>[] biomes4x4, Holder<Biome>[] uniqueBiomes, int uniqueCount) {
-        if (uniqueCount == 1) {
-            Holder<Biome> single = uniqueBiomes[0];
-            return deepOceanFrames.computeIfAbsent(single.value(), b -> encoder.compileSyntheticTemplate(
-                deepOceanSnapshot(deepOceanByBiome.computeIfAbsent(b, k -> buildDeepOceanStack(singleBiomeContainerFor(single))))));
-        }
-        return encoder.packSynthetic(cx, cz, deepOceanSnapshot(buildDeepOceanStack(buildProjectedBiomeContainer(biomes4x4))));
-    }
-
-    private ChunkFrameEncoder.Snapshot deepOceanSnapshot(LevelChunkSection[] stack) {
-        ChunkFrameEncoder.Snapshot snap = new ChunkFrameEncoder.Snapshot(sectionCount);
-        System.arraycopy(stack, 0, snap.sections, 0, sectionCount);
-        snap.fastSection = solidStoneSection;
-        snap.fastSectionBytes = solidStoneBytes;
-        snap.heights.put(Heightmap.Types.WORLD_SURFACE, deepOceanHeightmap);
-        if (deepOceanSkyLight != null) System.arraycopy(deepOceanSkyLight, 0, snap.sky, 0, snap.sky.length);
-        return snap;
-    }
 
     PalettedContainer<Holder<Biome>> singleBiomeContainerFor(Holder<Biome> biome) {
         return singleBiomeContainers.computeIfAbsent(biome.value(), k -> new PalettedContainer<>(biome, containerFactory.biomeStrategy()));
@@ -240,20 +158,5 @@ final class SynthTemplates {
             }
         }
         return biomes;
-    }
-
-    private LevelChunkSection[] buildDeepOceanStack(PalettedContainer<Holder<Biome>> biomes) {
-        LevelChunkSection[] sections = new LevelChunkSection[sectionCount];
-        for (int si = 0; si < sectionCount; si++) {
-            if (si < deepOceanBedSec) {
-                sections[si] = solidStoneSection;
-            } else if (si <= deepOceanTopSec) {
-                var blocks = si == deepOceanBedSec ? deepOceanBedStates : (si == deepOceanTopSec ? deepOceanTopStates : solidWaterStates);
-                LevelChunkSection sec = new LevelChunkSection(blocks, biomes);
-                sec.recalcBlockCounts();
-                sections[si] = sec;
-            }
-        }
-        return sections;
     }
 }

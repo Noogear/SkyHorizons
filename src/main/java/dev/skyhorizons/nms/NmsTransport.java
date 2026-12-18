@@ -1,41 +1,34 @@
 package dev.skyhorizons.nms;
 
 import dev.skyhorizons.core.ChunkKeys;
-import it.unimi.dsi.fastutil.longs.LongArrayList;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelPipeline;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.socket.SocketChannel;
+import io.papermc.paper.connection.PaperCommonConnection;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import net.minecraft.core.SectionPos;
 import net.minecraft.network.CompressionEncoder;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketBundleUnpacker;
 import net.minecraft.network.PacketEncoder;
 import net.minecraft.network.Varint21LengthFieldPrepender;
-import io.papermc.paper.connection.PaperCommonConnection;
-import net.minecraft.core.SectionPos;
-import net.minecraft.network.RegistryFriendlyByteBuf;
-import net.minecraft.network.protocol.game.*;
+import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.Vec3;
 
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.List;
 
 /**
- * Unified NMS packet reflection & Netty direct-pipeline binding layer.
- * Centralizes packet access and zero-allocation Netty direct-path reflection in L1 {@code nms}.
+ * Private field accessors & zero-allocation Netty direct-pipeline binding in L1 {@code nms}.
  */
 public final class NmsTransport {
-    private static final boolean MODERN_LIGHT = ClientboundLightUpdatePacketData.class.isRecord();
-
     private static final VarHandle LISTENER = ReflectionKit.findPrivateField(
         PaperCommonConnection.class, ServerCommonPacketListenerImpl.class, "packetListener");
     private static final VarHandle SECTION_POS = ReflectionKit.findPrivateField(
@@ -48,33 +41,7 @@ public final class NmsTransport {
     private static final VarHandle CTX_PREV = ABSTRACT_CTX_CLASS == null ? null : ReflectionKit.findPrivateField(
         ABSTRACT_CTX_CLASS, ABSTRACT_CTX_CLASS, "prev");
 
-    private static final MethodHandle CHUNK_X = resolveChunkCoord("x", "getX");
-    private static final MethodHandle CHUNK_Z = resolveChunkCoord("z", "getZ");
-    private static final MethodHandle LOGIN = resolveLoginCtor();
-    private static final MethodHandle VEHICLE_POS = resolveVehiclePos();
-
     private NmsTransport() {}
-
-    private static MethodHandle resolveChunkCoord(String modernName, String legacyName) {
-        MethodHandle mh = ReflectionKit.findVirtual(
-            ClientboundLevelChunkWithLightPacket.class, MethodType.methodType(int.class), modernName, legacyName);
-        if (mh == null) {
-            throw new IllegalStateException("Cannot resolve ClientboundLevelChunkWithLightPacket." + modernName);
-        }
-        return mh;
-    }
-
-    public static long chunkKey(ClientboundLevelChunkWithLightPacket packet) {
-        try {
-            int x = (int) CHUNK_X.invokeExact(packet);
-            int z = (int) CHUNK_Z.invokeExact(packet);
-            return ChunkKeys.pack(x, z);
-        } catch (RuntimeException | Error e) {
-            throw e;
-        } catch (Throwable t) {
-            throw new IllegalStateException("Cannot read chunk coordinates", t);
-        }
-    }
 
     public static SectionPos sectionPos(ClientboundSectionBlocksUpdatePacket packet) {
         return SECTION_POS == null ? null : (SectionPos) SECTION_POS.get(packet);
@@ -88,81 +55,10 @@ public final class NmsTransport {
         return SECTION_STATES == null ? null : (BlockState[]) SECTION_STATES.get(packet);
     }
 
-    public static Channel channel(PaperCommonConnection<?> connection) throws ReflectiveOperationException {
+    public static Channel channel(Object connection) throws ReflectiveOperationException {
+        if (!(connection instanceof PaperCommonConnection<?> paper)) return null;
         if (LISTENER == null) throw new NoSuchFieldException("PaperCommonConnection.packetListener");
-        return ((ServerCommonPacketListenerImpl) LISTENER.get(connection)).connection.channel;
-    }
-
-    private static MethodHandle resolveLoginCtor() {
-        try {
-            var type = ClientboundLoginPacket.class;
-            var fields = type.getRecordComponents();
-            var lookup = MethodHandles.publicLookup();
-            Class<?>[] types = new Class<?>[fields.length];
-            MethodHandle[] getters = new MethodHandle[fields.length];
-            int[] order = new int[fields.length];
-            for (int i = 0; i < fields.length; i++) {
-                types[i] = fields[i].getType();
-                if (fields[i].getName().equals("chunkRadius")) order[i] = 1;
-                else getters[i] = lookup.unreflect(fields[i].getAccessor());
-            }
-            var ctor = lookup.findConstructor(type, MethodType.methodType(void.class, types));
-            return MethodHandles.permuteArguments(MethodHandles.filterArguments(ctor, 0, getters),
-                MethodType.methodType(type, type, int.class), order);
-        } catch (ReflectiveOperationException | RuntimeException e) {
-            return null;
-        }
-    }
-
-    public static ClientboundLoginPacket withRadius(ClientboundLoginPacket login, int radius)
-        throws ReflectiveOperationException {
-        if (LOGIN == null) throw new NoSuchMethodException("Login packet constructor");
-        try {
-            return (ClientboundLoginPacket) LOGIN.invokeExact(login, radius);
-        } catch (Throwable e) {
-            throw new ReflectiveOperationException(e);
-        }
-    }
-
-    public static void writeLight(
-        RegistryFriendlyByteBuf out,
-        BitSet sky, BitSet block, BitSet darkSky, BitSet darkBlock,
-        List<byte[]> skyLayers, List<byte[]> blockLayers
-    ) {
-        if (MODERN_LIGHT) {
-            ClientboundLightUpdatePacketData.STREAM_CODEC.encode(out,
-                new ClientboundLightUpdatePacketData(sky, block, darkSky, darkBlock, skyLayers, blockLayers));
-        } else {
-            out.writeBitSet(sky);
-            out.writeBitSet(block);
-            out.writeBitSet(darkSky);
-            out.writeBitSet(darkBlock);
-            out.writeVarInt(skyLayers.size());
-            for (byte[] layer : skyLayers) out.writeByteArray(layer);
-            out.writeVarInt(blockLayers.size());
-            for (byte[] layer : blockLayers) out.writeByteArray(layer);
-        }
-    }
-
-    private static MethodHandle resolveVehiclePos() {
-        MethodHandle direct = ReflectionKit.findVirtual(
-            ServerboundMoveVehiclePacket.class, MethodType.methodType(Vec3.class), "position");
-        if (direct != null) return direct;
-        Class<?> posRot = ReflectionKit.findClass("net.minecraft.core.PositionAndRotation");
-        if (posRot == null) return null;
-        MethodHandle movingTo = ReflectionKit.findVirtual(
-            ServerboundMoveVehiclePacket.class, MethodType.methodType(posRot), "movingTo");
-        MethodHandle pos = ReflectionKit.findVirtual(posRot, MethodType.methodType(Vec3.class), "position");
-        return (movingTo != null && pos != null) ? MethodHandles.filterReturnValue(movingTo, pos) : null;
-    }
-
-    public static Vec3 vehiclePosition(ServerboundMoveVehiclePacket packet) {
-        if (VEHICLE_POS == null) return null;
-        try {
-            return (Vec3) VEHICLE_POS.invokeExact(packet);
-        } catch (Throwable t) {
-            return null;
-        }
+        return ((ServerCommonPacketListenerImpl) LISTENER.get(paper)).connection.channel;
     }
 
     public static ClientboundLevelChunkWithLightPacket moveChunkPacket(
@@ -171,9 +67,9 @@ public final class NmsTransport {
         return new ClientboundLevelChunkWithLightPacket(x, z, template.chunkData(), template.lightData());
     }
 
-    // ==================== Netty Direct Pipeline Binding ====================
-
     public static final class DirectBinding {
+        private static final int UNLOAD_BATCH_LIMIT_BYTES = 4096;
+
         private final ChannelHandlerContext[] chain;
         private final ChannelHandlerContext writeTarget;
         private final CompressionEncoder compressor;
@@ -181,8 +77,7 @@ public final class NmsTransport {
         private final boolean preframed;
 
         private DirectBinding(
-            ChannelHandlerContext[] chain, ChannelHandlerContext downstream,
-            boolean compressed, boolean preframed
+            ChannelHandlerContext[] chain, ChannelHandlerContext downstream, boolean compressed, boolean preframed
         ) {
             this.chain = chain;
             this.writeTarget = downstream != null ? downstream : chain[0];
@@ -209,8 +104,6 @@ public final class NmsTransport {
             }
             return !chain[0].isRemoved();
         }
-
-        private static final int UNLOAD_BATCH_LIMIT_BYTES = 4096;
 
         public String modeLabel() {
             if (preframed) return compressed ? "direct(z+f)" : "direct(raw+f)";
@@ -285,10 +178,9 @@ public final class NmsTransport {
                 || encoder.executor() != bridge.executor()
                 || prepender.executor() != bridge.executor()
                 || CTX_PREV.getVolatile(encoder) != prepender) return null;
-            if (canonicalPrepender) {
-                return bindFrom(pipeline, bridge, prepender, null, false, true);
-            }
-            return bindFrom(pipeline, bridge, encoder, prepender, false, false);
+            return canonicalPrepender
+                ? bindFrom(pipeline, bridge, prepender, null, false, true)
+                : bindFrom(pipeline, bridge, encoder, prepender, false, false);
         }
 
         private static DirectBinding bindFrom(

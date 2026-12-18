@@ -102,7 +102,7 @@ public final class HorizonStreamer {
             if (claimedGlobal > 0) { deps.globalBucket().refund(claimedGlobal); claimedGlobal = 0; }
             if (!view.sent.isEmpty()) {
                 unloadScratch.clear();
-                for (var it = view.sent.keySet().iterator(); it.hasNext();) unloadScratch.add(it.nextLong());
+                view.drainAllSent(unloadScratch);
                 unloadPositions(ctx, world, unloadScratch);
                 clearUnloadScratch();
             }
@@ -166,20 +166,13 @@ public final class HorizonStreamer {
                 applyIncrementalMove(oldX, oldZ, x, z, distance, retainRadius, oldRetain, vanilla, maxStep);
             } else {
                 pending.clear();
-                for (var it = view.sent.keySet().iterator(); it.hasNext();) {
-                    long pos = it.nextLong();
-                    if (!ChunkSpiral.within(ChunkKeys.x(pos) - x, ChunkKeys.z(pos) - z, retainRadius)) {
-                        unloadScratch.add(pos);
-                        it.remove();
-                    }
-                }
+                view.pruneOutsideRetain(x, z, retainRadius, unloadScratch);
                 originX = x; originZ = z;
                 order = ChunkSpiral.offsets(distance, ChunkSpiral.direction(moveDx, moveDz));
                 cursor = ChunkSpiral.startCursor(order, vanilla);
             }
             if (!unloadScratch.isEmpty()) {
                 unloadPositions(ctx, world, unloadScratch);
-                view.removeExactSentBatch(unloadScratch);
                 clearUnloadScratch();
                 needsFlush = true;
                 if (observer != null) observer.onChunksUnloaded(ctx, chunkLoaded);
@@ -274,7 +267,7 @@ public final class HorizonStreamer {
                     if (!singleStep && ChunkSpiral.within(px - x, pz - z, retainRadius)) continue;
                     long pos = ChunkKeys.pack(px, pz);
                     if (hasPending) pending.remove(pos);
-                    if (hasSent && view.sent.remove(pos) != Long.MIN_VALUE) unloadScratch.add(pos);
+                    if (hasSent && view.removeSent(pos)) unloadScratch.add(pos);
                 }
             }
             for (long off : ChunkSpiral.enterOffsets(distance, sx, sz)) {

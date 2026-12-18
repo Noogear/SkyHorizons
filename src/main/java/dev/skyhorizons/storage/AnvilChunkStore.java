@@ -1,7 +1,6 @@
 package dev.skyhorizons.storage;
 
-import ca.spottedleaf.concurrentutil.util.Priority;
-import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
+import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 
@@ -12,7 +11,7 @@ import java.util.concurrent.Executor;
 import java.util.function.LongConsumer;
 
 /**
- * Region-backed read-only chunk store using Moonrise's {@link Priority#LOW} async IO channel
+ * Region-backed read-only chunk store using {@link NmsBridge#loadChunkDataAsync}
  * (transparently supporting Paper/Folia Anvil {@code .mca} and Leaf {@code .linear} / {@code .b_linear})
  * paired with {@link RegionPresenceIndex}.
  */
@@ -43,14 +42,10 @@ public final class AnvilChunkStore implements ChunkStore {
     @Override
     public CompletableFuture<Optional<CompoundTag>> readAsync(int cx, int cz) {
         CompletableFuture<Optional<CompoundTag>> future = new CompletableFuture<>();
-        MoonriseRegionFileIO.loadDataAsync(
-            level, cx, cz, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA,
-            (tag, error) -> {
-                if (error != null) future.completeExceptionally(error);
-                else future.complete(Optional.ofNullable(tag));
-            },
-            false, Priority.LOW
-        );
+        NmsBridge.INSTANCE.loadChunkDataAsync(level, cx, cz, (tag, error) -> {
+            if (error != null) future.completeExceptionally(error);
+            else future.complete(Optional.ofNullable(tag));
+        });
         return future;
     }
 }

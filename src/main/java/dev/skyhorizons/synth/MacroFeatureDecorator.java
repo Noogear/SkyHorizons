@@ -1,7 +1,7 @@
 package dev.skyhorizons.synth;
 
 import dev.skyhorizons.core.ScratchPool;
-import dev.skyhorizons.nms.NmsWorldGen;
+import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderSet;
@@ -19,7 +19,6 @@ import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.RandomSupport;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
-import net.minecraft.world.level.levelgen.feature.*;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 
 import java.util.ArrayList;
@@ -34,14 +33,14 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Semantic {@link Feature} type-whitelisted macro surface decorator (renamed from {@code SurfaceFeatureDecorator}).
- * Zero reflection: delegates feature placement and step reading to {@link NmsWorldGen}.
+ * Zero reflection: delegates feature placement and step reading to {@link NmsBridge}.
  */
 public final class MacroFeatureDecorator {
+    // Omit redundant WORLD_SURFACE_WG / OCEAN_FLOOR_WG (identical predicates to WORLD_SURFACE / OCEAN_FLOOR;
+    // IsolatedGenWorld.getHeight transparently aliases *_WG queries to their live equivalents).
     private static final Set<Heightmap.Types> DECOR_HEIGHTMAPS = EnumSet.of(
-        Heightmap.Types.WORLD_SURFACE_WG,
         Heightmap.Types.WORLD_SURFACE,
         Heightmap.Types.OCEAN_FLOOR,
-        Heightmap.Types.OCEAN_FLOOR_WG,
         Heightmap.Types.MOTION_BLOCKING,
         Heightmap.Types.MOTION_BLOCKING_NO_LEAVES
     );
@@ -74,12 +73,21 @@ public final class MacroFeatureDecorator {
     }
 
     public boolean isUsable() {
-        return NmsWorldGen.HAS_PLACE_FEATURE && !whitelistedByInstance.isEmpty();
+        return !whitelistedByInstance.isEmpty();
+    }
+
+    /** Fast O(1)-cached pre-check to skip IsolatedGenWorld allocation on featureless biomes (oceans, deserts, etc.). */
+    public boolean hasFeatures(Holder<Biome>[] uniqueBiomes, int uniqueCount) {
+        if (!isUsable() || uniqueCount <= 0) return false;
+        for (int i = 0; i < uniqueCount; i++) {
+            if (!featuresForBiome(uniqueBiomes[i].value()).isEmpty()) return true;
+        }
+        return false;
     }
 
     private static IdentityHashMap<PlacedFeature, IndexedFeature> buildSemanticWhitelist(ServerLevel level, ChunkGenerator generator) {
         IdentityHashMap<PlacedFeature, IndexedFeature> map = new IdentityHashMap<>();
-        List<FeatureSorter.StepFeatureData> steps = NmsWorldGen.readFeaturesPerStep(generator);
+        List<FeatureSorter.StepFeatureData> steps = NmsBridge.readFeaturesPerStep(generator);
         if (steps == null || steps.isEmpty()) return map;
 
         Registry<PlacedFeature> registry;
@@ -104,55 +112,13 @@ public final class MacroFeatureDecorator {
             for (PlacedFeature pf : data.features()) {
                 Identifier id = registry.getKey(pf);
                 String path = id != null ? id.getPath().toLowerCase(Locale.ROOT) : "";
-                if (isMacroPlacedFeature(pf, path)) {
+                if (NmsBridge.isMacroPlacedFeature(pf, path)) {
                     int idx = data.indexMapping().applyAsInt(pf);
                     map.put(pf, new IndexedFeature(stepOrd, idx, pf));
                 }
             }
         }
         return map;
-    }
-
-    private static boolean isMacroPlacedFeature(PlacedFeature pf, String path) {
-        if (pf == null) return false;
-        try {
-            return pf.getFeatures().anyMatch(f -> isMacroFeature(f.value(), path));
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    private static boolean isMacroFeature(Feature f, String path) {
-        if (f == null) return false;
-        if (f instanceof TreeFeature
-            || f instanceof FallenTreeFeature
-            || f instanceof HugeFungusFeature
-            || f instanceof AbstractHugeMushroomFeature
-            || f instanceof BambooFeature
-            || f instanceof ChorusPlantFeature
-            || f instanceof IcebergFeature
-            || f instanceof EndIslandFeature
-            || f instanceof EndSpikeFeature
-            || f instanceof EndGatewayFeature
-            || f instanceof SpikeFeature
-            || f instanceof DeltaFeature
-            || f instanceof BlockBlobFeature
-            || f instanceof BlueIceFeature
-            || f instanceof SnowAndFreezeFeature
-            || f instanceof SteppedColumnClusterFeature
-            || f instanceof SingleBlockPillarFeature
-            || f instanceof LargeDripstoneFeature) {
-            return true;
-        }
-        if (!path.isEmpty()) {
-            if (f instanceof BlockColumnFeature || f instanceof ProjectedRandomPatchySquare) {
-                return path.contains("cactus") || path.contains("sugar_cane") || path.contains("cave_vines");
-            }
-            if (f instanceof RandomNeighborSpreadFeature) {
-                return path.contains("glowstone");
-            }
-        }
-        return false;
     }
 
     private List<IndexedFeature> featuresForBiome(Biome biome) {
@@ -176,8 +142,9 @@ public final class MacroFeatureDecorator {
 
     public boolean decorate(
         ProtoChunk proto, WorldGenLevel singleChunkLevel,
-        int cx, int cz, Holder<Biome>[] uniqueBiomes, int uniqueCount, boolean primeHeightmaps
+        int cx, int cz, SynthScratch sc, int uniqueCount, boolean primeHeightmaps
     ) {
+        Holder<Biome>[] uniqueBiomes = sc.uniqueBiomes;
         if (!isUsable() || uniqueCount <= 0) return false;
         DecorScratch scratch = SCRATCH.get();
         ArrayList<IndexedFeature> merged = scratch.merged;
@@ -201,6 +168,21 @@ public final class MacroFeatureDecorator {
 
         if (primeHeightmaps) {
             Heightmap.primeHeightmaps(proto, DECOR_HEIGHTMAPS);
+            Heightmap ws = proto.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE);
+            if (ws != null) {
+                int tMin = Integer.MAX_VALUE;
+                int tMax = Integer.MIN_VALUE;
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        int y = ws.getFirstAvailable(x, z);
+                        if (y < tMin) tMin = y;
+                        if (y > tMax) tMax = y;
+                    }
+                }
+                sc.terrainMinSurfaceY = tMin;
+                sc.terrainMaxSurfaceY = tMax;
+                sc.hasTerrainSurfaceBounds = true;
+            }
         }
 
         int baseX = cx << 4, baseZ = cz << 4;
@@ -209,7 +191,7 @@ public final class MacroFeatureDecorator {
         for (int i = 0, n = merged.size(); i < n; i++) {
             IndexedFeature f = merged.get(i);
             scratch.random.setFeatureSeed(decorationSeed, f.featureIndex(), f.stepOrdinal());
-            NmsWorldGen.placeFeature(f.feature(), singleChunkLevel, generator, scratch.random, scratch.origin);
+            NmsBridge.INSTANCE.placeFeature(f.feature(), singleChunkLevel, generator, scratch.random, scratch.origin);
         }
         return primeHeightmaps;
     }

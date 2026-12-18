@@ -13,18 +13,10 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
-import net.minecraft.world.level.levelgen.RandomState;
-
-import dev.skyhorizons.nms.ReflectionKit;
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodType;
-import java.util.Collections;
-import java.util.IdentityHashMap;
-import java.util.Set;
 
 /**
  * Zero-hardcode self-calibrating dimension topology model (renamed from {@code WorldModel}).
- * Combines static metadata introspection, startup density probing, and live loaded-chunk calibration.
+ * Combines static metadata introspection and live loaded-chunk calibration.
  */
 public final class WorldTopology {
     private final boolean hasSky;
@@ -36,14 +28,13 @@ public final class WorldTopology {
     private final BlockState defaultBlock;
     private final BlockState defaultFluid;
     private final Holder<Biome> fallbackBiome;
-    private final Set<Biome> frozenBiomes;
 
     private volatile boolean hasSolidFloor;
     private volatile boolean hasHighAltitudeTerrain;
 
     private WorldTopology(
         boolean hasSky, boolean hasCeiling, int minY, int worldHeight, int activeTopY, int seaLevel,
-        BlockState defaultBlock, BlockState defaultFluid, Holder<Biome> fallbackBiome, Set<Biome> frozenBiomes,
+        BlockState defaultBlock, BlockState defaultFluid, Holder<Biome> fallbackBiome,
         boolean hasSolidFloor, boolean hasHighAltitudeTerrain
     ) {
         this.hasSky = hasSky;
@@ -55,12 +46,11 @@ public final class WorldTopology {
         this.defaultBlock = defaultBlock;
         this.defaultFluid = defaultFluid;
         this.fallbackBiome = fallbackBiome;
-        this.frozenBiomes = frozenBiomes;
         this.hasSolidFloor = hasSolidFloor;
         this.hasHighAltitudeTerrain = hasHighAltitudeTerrain;
     }
 
-    public static WorldTopology introspect(ServerLevel level, ChunkGenerator generator, RandomState randomState) {
+    public static WorldTopology introspect(ServerLevel level, ChunkGenerator generator) {
         DimensionType dimType = level.dimensionType();
         boolean hasSky = dimType.hasSkyLight();
         boolean hasCeiling = dimType.hasCeiling();
@@ -90,10 +80,8 @@ public final class WorldTopology {
 
         Registry<Biome> biomeRegistry = level.registryAccess().lookupOrThrow(Registries.BIOME);
         Holder<Biome> fallbackBiome = resolveFallbackBiome(biomeRegistry, generator);
-        Set<Biome> frozenBiomes = buildFrozenBiomeSet(biomeRegistry);
-        boolean highAlt = !hasCeiling && hasSolidFloor && probeHighAltitudeTerrain(randomState, seaLevel, activeTopY);
         return new WorldTopology(hasSky, hasCeiling, minY, worldHeight, activeTopY, seaLevel,
-            defaultBlock, defaultFluid, fallbackBiome, frozenBiomes, hasSolidFloor, highAlt);
+            defaultBlock, defaultFluid, fallbackBiome, hasSolidFloor, false);
     }
 
     private static Holder<Biome> resolveFallbackBiome(Registry<Biome> biomeRegistry, ChunkGenerator generator) {
@@ -102,41 +90,6 @@ public final class WorldTopology {
             if (!possible.isEmpty()) return possible.iterator().next();
         } catch (Error e) { throw e; } catch (Throwable ignored) {}
         return biomeRegistry.listElements().findFirst().orElseThrow();
-    }
-
-    private static boolean probeHighAltitudeTerrain(RandomState randomState, int seaLevel, int activeTopY) {
-        if (randomState == null || activeTopY < seaLevel + 96) return false;
-        try {
-            Class<?> routerCls = ReflectionKit.findClass("net.minecraft.world.level.levelgen.NoiseRouter");
-            Class<?> dfCls = ReflectionKit.findClass("net.minecraft.world.level.levelgen.DensityFunction");
-            Class<?> ctxIface = ReflectionKit.findClass("net.minecraft.world.level.levelgen.DensityFunction$FunctionContext");
-            Class<?> singleCtx = ReflectionKit.findClass("net.minecraft.world.level.levelgen.DensityFunction$SinglePointContext");
-            if (routerCls == null || dfCls == null || ctxIface == null || singleCtx == null) return false;
-            MethodHandle routerMh = ReflectionKit.findVirtual(RandomState.class, MethodType.methodType(routerCls), "router");
-            MethodHandle finalMh = ReflectionKit.findVirtual(routerCls, MethodType.methodType(dfCls), "finalDensity");
-            MethodHandle ctxCtor = ReflectionKit.findConstructor(singleCtx, MethodType.methodType(void.class, int.class, int.class, int.class));
-            MethodHandle computeBase = ReflectionKit.findVirtual(dfCls, MethodType.methodType(double.class, ctxIface), "compute");
-            if (routerMh == null || finalMh == null || ctxCtor == null || computeBase == null) return false;
-            Object router = routerMh.invoke(randomState);
-            Object finalDensity = router == null ? null : finalMh.invoke(router);
-            if (finalDensity == null) return false;
-            MethodHandle compute = computeBase.bindTo(finalDensity);
-            int probeY = Math.min(activeTopY - 24, seaLevel + 112);
-            int solidHits = 0;
-            for (int gx = 0; gx < 4; gx++) {
-                for (int gz = 0; gz < 4; gz++) {
-                    int bx = (gx - 2) * 128 + 32;
-                    int bz = (gz - 2) * 128 + 32;
-                    double d = (double) compute.invoke(ctxCtor.invoke(bx, probeY, bz));
-                    if (d > 0.0) solidHits++;
-                }
-            }
-            return solidHits >= 3;
-        } catch (Error e) {
-            throw e;
-        } catch (Throwable ignored) {
-            return false;
-        }
     }
 
     /** Online self-calibration from real loaded chunks to adapt rare custom datapack dimensions. */
@@ -174,23 +127,10 @@ public final class WorldTopology {
     public BlockState defaultFluid() { return defaultFluid; }
     public BlockState belowBandFiller() { return hasSolidFloor ? defaultBlock : Blocks.AIR.defaultBlockState(); }
     public Holder<Biome> fallbackBiome() { return fallbackBiome; }
-    public Set<Biome> frozenBiomes() { return frozenBiomes; }
-
-    private static Set<Biome> buildFrozenBiomeSet(Registry<Biome> registry) {
-        Set<Biome> set = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (var entry : registry.entrySet()) {
-            if (entry.getKey().identifier().getPath().contains("frozen")) set.add(entry.getValue());
-        }
-        return set;
-    }
-
     public boolean hasSolidFloor() { return hasSolidFloor; }
     public boolean hasHighAltitudeTerrain() { return hasHighAltitudeTerrain; }
     public boolean supportsSurfaceBand() { return hasSky && !hasCeiling && hasSolidFloor; }
     public boolean supportsUndergroundHints() { return hasSky && !hasCeiling && hasSolidFloor; }
-    public boolean allowDeepFluidTemplate() {
-        return hasSky && !hasCeiling && hasSolidFloor && defaultFluid.getBlock() == Blocks.WATER && !hasHighAltitudeTerrain;
-    }
     public boolean allowVoidFastPath() { return !hasSolidFloor && !hasCeiling; }
     public boolean primeDecorHeightmaps() { return !hasCeiling; }
 }

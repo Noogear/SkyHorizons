@@ -2,7 +2,7 @@ package dev.skyhorizons.synth;
 
 import dev.skyhorizons.codec.ChunkFrame;
 import dev.skyhorizons.codec.ChunkFrameEncoder;
-import dev.skyhorizons.nms.NmsWorldGen;
+import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
@@ -21,23 +21,21 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 
 import java.util.List;
-import java.util.Set;
 
 /**
  * Bilinear 2.5D column fallback synthesizer for custom non-noise {@link ChunkGenerator}s,
- * sharing deep-ocean template fast-path, single-biome container reuse, and fault-isolated structure overlay.
+ * with single-biome container reuse and fault-isolated structure overlay.
  */
 final class Column25DPipeline {
     private final ServerLevel level;
     private final ChunkFrameEncoder encoder;
     private final ChunkGenerator generator;
     private final RandomState randomState;
-    private final NmsWorldGen.QuartBiomeLookup noiseBiomeSource;
+    private final NmsBridge.QuartBiomeLookup noiseBiomeSource;
     private final WorldTopology topology;
     private final SynthTemplates templates;
     private final SyntheticLighting lighting;
     private final PalettedContainerFactory containerFactory;
-    private final Set<Biome> frozenBiomes;
     private final int minY;
     private final int maxY;
     private final int minSectionY;
@@ -51,7 +49,7 @@ final class Column25DPipeline {
         ChunkFrameEncoder encoder,
         ChunkGenerator generator,
         RandomState randomState,
-        NmsWorldGen.QuartBiomeLookup noiseBiomeSource,
+        NmsBridge.QuartBiomeLookup noiseBiomeSource,
         WorldTopology topology,
         SynthTemplates templates,
         SyntheticLighting lighting,
@@ -66,7 +64,6 @@ final class Column25DPipeline {
         this.templates = templates;
         this.lighting = lighting;
         this.containerFactory = level.palettedContainerFactory();
-        this.frozenBiomes = topology.frozenBiomes();
         this.minY = topology.minY();
         this.maxY = minY + topology.worldHeight() - 1;
         this.minSectionY = level.getMinSectionY();
@@ -101,15 +98,10 @@ final class Column25DPipeline {
         if (gridMax < minY && seaLevel <= minY && affectingStarts.isEmpty()) return encoder.emptyFrame;
 
         int surfQuartY = Math.max(minY, Math.min(maxY, Math.max(gridMax, seaLevel))) >> 2;
-        boolean hasFrozenBiome = sc.sampleSurfaceBiomes(noiseBiomeSource, cx, cz, surfQuartY, frozenBiomes);
+        sc.sampleSurfaceBiomes(noiseBiomeSource, cx, cz, surfQuartY, null);
         Holder<Biome>[] biomes4x4 = sc.biomes4x4;
         Holder<Biome>[] uniqueBiomes = sc.uniqueBiomes;
         int uniqueCount = sc.uniqueBiomeCount;
-
-        if (templates.hasDeepOceanTemplate() && gridMax <= seaLevel - SynthTemplates.DEEP_OCEAN_DEPTH
-            && affectingStarts.isEmpty() && !hasFrozenBiome && uniqueCount > 0) {
-            return templates.instantiateDeepOcean(cx, cz, biomes4x4, uniqueBiomes, uniqueCount);
-        }
 
         int[] heights = sc.heights256;
         int[] surface = sc.surface;
@@ -196,7 +188,11 @@ final class Column25DPipeline {
             lighting.fillSkyLight(snap, surface, minSurfaceY, maxSurfaceY, snap.sections, sc);
         }
         if (placedStructures) {
-            lighting.fillBlockLight(cx, cz, snap, sc.lightQueue, sc);
+            try {
+                lighting.fillBlockLight(cx, cz, snap, sc);
+            } finally {
+                sc.clearNeighbors();
+            }
         }
         return encoder.packSynthetic(cx, cz, snap);
     }

@@ -7,8 +7,7 @@ import dev.skyhorizons.core.ChunkKeys;
 import dev.skyhorizons.core.DirtyThrottle;
 import dev.skyhorizons.core.LongCooldownMap;
 import dev.skyhorizons.core.PluginConfig;
-import dev.skyhorizons.nms.NmsPlatformInfo;
-import dev.skyhorizons.nms.NmsWorldAccess;
+import dev.skyhorizons.nms.NmsBridge;
 import dev.skyhorizons.storage.AnvilChunkStore;
 import dev.skyhorizons.storage.ChunkStore;
 import dev.skyhorizons.storage.SlimeChunkStore;
@@ -95,7 +94,7 @@ public final class WorldChunkService {
         this.deps = deps;
         this.cacheTable = deps.cache().register(this);
         this.level = level;
-        this.playerTrackingRange = NmsPlatformInfo.playerTrackingRange(level);
+        this.playerTrackingRange = NmsBridge.INSTANCE.playerTrackingRange(level);
         this.farPlayersEnabled = deps.config().farPlayers().isEnabledIn(worldName);
         this.encoder = new ChunkFrameEncoder(level, deps.config());
         this.dirtyThrottle = new DirtyThrottle(deps.config().refresh());
@@ -339,7 +338,7 @@ public final class WorldChunkService {
             var cached = deps.cache().peekDirect(cacheTable, pos, now);
             if (cached != null) return cached;
             int x = ChunkKeys.x(pos), z = ChunkKeys.z(pos);
-            LevelChunk liveChunk = NmsWorldAccess.getFullChunkIfLoaded(level, x, z);
+            LevelChunk liveChunk = NmsBridge.INSTANCE.getFullChunkIfLoaded(level, x, z);
             boolean loaded = liveChunk != null, useLiveCapture = false;
             ChunkStore.Presence presence = null;
             if (loaded) {
@@ -453,7 +452,7 @@ public final class WorldChunkService {
     }
 
     private boolean canSpilloverToDisk(LevelChunk chunk, long pos, int x, int z, long now) {
-        return NmsWorldAccess.isChunkCleanOnDisk(chunk)
+        return NmsBridge.isChunkCleanOnDisk(chunk)
             && !dirtyThrottle.isHot(pos, now)
             && store.presence(x, z, now) == ChunkStore.Presence.PRESENT;
     }

@@ -3,7 +3,7 @@ package dev.skyhorizons.synth;
 import dev.skyhorizons.core.ChunkKeys;
 import dev.skyhorizons.core.ExpiringLongMap;
 import dev.skyhorizons.core.LongCooldownMap;
-import dev.skyhorizons.nms.NmsWorldAccess;
+import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
@@ -22,7 +22,7 @@ import java.util.function.Predicate;
 
 /**
  * Underground visibility oracle & wavefront portal propagation index (L0 + L1A + L1B).
- * Backed by {@link ExpiringLongMap} and {@link NmsWorldAccess}.
+ * Backed by {@link ExpiringLongMap} and {@link NmsBridge}.
  */
 public final class UndergroundWavefront {
     private static final long HINT_TTL_NS = 120_000_000_000L;
@@ -103,7 +103,7 @@ public final class UndergroundWavefront {
         if (!supportsUndergroundHints || horizonRadius <= vanillaRadius) return;
         int cx = playerBlockX >> 4;
         int cz = playerBlockZ >> 4;
-        LevelChunk self = NmsWorldAccess.getFullChunkIfLoaded(level, cx, cz);
+        LevelChunk self = NmsBridge.INSTANCE.getFullChunkIfLoaded(level, cx, cz);
         if (self == null) return;
 
         int selfSurfaceY = self.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, playerBlockX & 15, playerBlockZ & 15);
@@ -119,7 +119,7 @@ public final class UndergroundWavefront {
         int structScanRad = Math.min(scanR, 6);
         for (int dx = -structScanRad; dx <= structScanRad; dx++) {
             for (int dz = -structScanRad; dz <= structScanRad; dz++) {
-                LevelChunk lc = NmsWorldAccess.getFullChunkIfLoaded(level, cx + dx, cz + dz);
+                LevelChunk lc = NmsBridge.INSTANCE.getFullChunkIfLoaded(level, cx + dx, cz + dz);
                 if (lc == null) continue;
                 var starts = lc.getAllStarts();
                 if (!starts.isEmpty()) {
@@ -139,7 +139,7 @@ public final class UndergroundWavefront {
                             int rx = ChunkPos.getX(refPos);
                             int rz = ChunkPos.getZ(refPos);
                             if (Math.abs(rx - cx) <= structScanRad && Math.abs(rz - cz) <= structScanRad) continue;
-                            LevelChunk refChunk = NmsWorldAccess.getFullChunkIfLoaded(level, rx, rz);
+                            LevelChunk refChunk = NmsBridge.INSTANCE.getFullChunkIfLoaded(level, rx, rz);
                             if (refChunk == null) continue;
                             StructureStart start = refChunk.getStartForStructure(structure);
                             seenStarts = registerUndergroundStart(start, seenStarts, cx, cz, vanillaRadius, horizonRadius, minY, selfSurfaceY, now, onUpgradedPos);
@@ -260,7 +260,7 @@ public final class UndergroundWavefront {
         int tx = bx + dirX, tz = bz + dirZ;
         if (Math.max(Math.abs(tx - cx), Math.abs(tz - cz)) > horizonRadius) return;
         if (!tryClaimPortalFaceScan(bx, bz, dirIdx, now)) return;
-        LevelChunk border = NmsWorldAccess.getFullChunkIfLoaded(level, bx, bz);
+        LevelChunk border = NmsBridge.INSTANCE.getFullChunkIfLoaded(level, bx, bz);
         if (border == null) return;
         LevelChunkSection[] secs = border.getSections();
         boolean scanX = dirZ != 0;

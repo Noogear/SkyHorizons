@@ -4,7 +4,7 @@ import dev.skyhorizons.chunk.WorldChunkService;
 import dev.skyhorizons.core.ChunkSpiral;
 import dev.skyhorizons.core.MetricsSnapshot;
 import dev.skyhorizons.core.PluginConfig;
-import dev.skyhorizons.nms.NmsEntityPackets;
+import dev.skyhorizons.nms.NmsBridge;
 import dev.skyhorizons.nms.NmsTransport;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
@@ -56,7 +56,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
             if (ServerboundClientInformationPacket.class.isAssignableFrom(c)) return IN_CLIENT_INFO;
             if (ServerboundInteractPacket.class.isAssignableFrom(c)
                 || ServerboundAttackPacket.class.isAssignableFrom(c)
-                || c == NmsEntityPackets.INBOUND_SWING_CLASS) return IN_OBSERVER;
+                || c == NmsBridge.INBOUND_SWING_CLASS) return IN_OBSERVER;
             return IN_PASS;
         }
     };
@@ -79,7 +79,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
                 || ClientboundRemoveEntitiesPacket.class.isAssignableFrom(c)
                 || ClientboundPlayerInfoUpdatePacket.class.isAssignableFrom(c)
                 || ClientboundPlayerInfoRemovePacket.class.isAssignableFrom(c)
-                || c == NmsEntityPackets.OUTBOUND_SWING_CLASS) return OUT_OBSERVER;
+                || c == NmsBridge.OUTBOUND_SWING_CLASS) return OUT_OBSERVER;
             return OUT_PASS;
         }
     };
@@ -345,7 +345,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
                 if (observer != null && observer.onInbound(ctx, msg, playerUuid)) return;
             }
             case IN_VEHICLE -> {
-                var vpos = NmsTransport.vehiclePosition((ServerboundMoveVehiclePacket) msg);
+                var vpos = NmsBridge.INSTANCE.vehiclePosition((ServerboundMoveVehiclePacket) msg);
                 if (vpos != null) updatePosition(vpos.x, vpos.y, vpos.z);
             }
             case IN_CLIENT_INFO -> {
@@ -416,7 +416,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
                 }
             }
             case OUT_CHUNK -> {
-                long pos = NmsTransport.chunkKey((ClientboundLevelChunkWithLightPacket) msg);
+                long pos = NmsBridge.INSTANCE.chunkKey((ClientboundLevelChunkWithLightPacket) msg);
                 int status = streamer.view.onNativeChunk(pos);
                 if (status == ChunkView.NATIVE_SUPPRESSED) {
                     if (inNativeBatch) suppressedInBatch++;
@@ -473,12 +473,8 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
                     target = Math.min(deps.config().get().distance(), client);
                     int want = advertisedRadius(nativeRadius, target);
                     if (want > nativeRadius) {
-                        try {
-                            msg = NmsTransport.withRadius(login, want);
-                            advertised = want;
-                        } catch (ReflectiveOperationException e) {
-                            deps.logger().warning("Using post-login radius update: " + e);
-                        }
+                        msg = NmsBridge.INSTANCE.withRadius(login, want);
+                        advertised = want;
                     }
                 }
             }

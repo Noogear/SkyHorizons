@@ -1,7 +1,7 @@
 package dev.skyhorizons.codec;
 
 import dev.skyhorizons.core.PluginConfig;
-import dev.skyhorizons.nms.NmsWorldAccess;
+import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -74,7 +74,7 @@ public final class BlockEntityFilter {
         }
         CompoundTag tag = null;
         if (action == ACTION_KEEP) {
-            CompoundTag raw = entity.sanitizeSentNbt(NmsWorldAccess.blockEntityUpdateTag(entity, registries));
+            CompoundTag raw = entity.sanitizeSentNbt(NmsBridge.INSTANCE.blockEntityUpdateTag(entity, registries));
             if (raw != null && !raw.isEmpty()) {
                 raw = normalizeVolatileNbt(raw);
                 if (raw != null && !raw.isEmpty()) tag = raw;
@@ -98,7 +98,7 @@ public final class BlockEntityFilter {
             return false;
         }
         try {
-            BlockEntity loaded = NmsWorldAccess.loadBlockEntity(pos, state, beTag, registries);
+            BlockEntity loaded = NmsBridge.INSTANCE.loadBlockEntity(pos, state, beTag, registries);
             if (loaded != null) {
                 return addLive(out, loaded);
             }

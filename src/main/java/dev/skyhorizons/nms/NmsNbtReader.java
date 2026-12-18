@@ -140,8 +140,8 @@ public final class NmsNbtReader {
             DataLayer skyData = hasSky && sectionTag.get(SerializableChunkData.SKY_LIGHT_TAG) instanceof ByteArrayTag st
                 ? new DataLayer(st.getAsByteArray()) : null;
             if (starlight) {
-                if (hasSky) outSky[i + 1] = NmsWorldAccess.toVanillaNibble(skyData, sectionTag.getIntOr(SaveUtil.SKYLIGHT_STATE_TAG, -1));
-                outBlock[i + 1] = NmsWorldAccess.toVanillaNibble(blockData, sectionTag.getIntOr(SaveUtil.BLOCKLIGHT_STATE_TAG, -1));
+                if (hasSky) outSky[i + 1] = NmsBridge.INSTANCE.toVanillaNibble(skyData, sectionTag.getIntOr(SaveUtil.SKYLIGHT_STATE_TAG, -1));
+                outBlock[i + 1] = NmsBridge.INSTANCE.toVanillaNibble(blockData, sectionTag.getIntOr(SaveUtil.BLOCKLIGHT_STATE_TAG, -1));
             } else {
                 if (hasSky) outSky[i + 1] = skyData;
                 outBlock[i + 1] = blockData;

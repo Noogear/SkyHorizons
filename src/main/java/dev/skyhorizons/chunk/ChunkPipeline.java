@@ -1,16 +1,14 @@
 package dev.skyhorizons.chunk;
 
-import ca.spottedleaf.concurrentutil.util.Priority;
 import dev.skyhorizons.codec.ChunkFrame;
 import dev.skyhorizons.codec.ChunkFrameEncoder;
 import dev.skyhorizons.core.ChunkKeys;
-import dev.skyhorizons.nms.NmsWorldAccess;
+import dev.skyhorizons.nms.NmsBridge;
 import dev.skyhorizons.storage.ChunkStore;
 import dev.skyhorizons.synth.ChunkSynthesizer;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
 
@@ -76,7 +74,7 @@ final class ChunkPipeline {
         Bukkit.getRegionScheduler().execute(plugin, level.getWorld(), x, z, () -> {
             if (future.isDone()) return;
             try {
-                LevelChunk chunk = NmsWorldAccess.getFullChunkIfLoaded(level, x, z);
+                LevelChunk chunk = NmsBridge.INSTANCE.getFullChunkIfLoaded(level, x, z);
                 if (chunk == null) {
                     future.complete(null);
                 } else if (!chunk.isLightCorrect()) {
@@ -145,7 +143,7 @@ final class ChunkPipeline {
                     return;
                 }
                 try {
-                    future.complete(synthesizer.synthesize(x, z));
+                    synthesizer.synthesizeTo(x, z, workers, future);
                 } catch (Throwable t) {
                     future.completeExceptionally(t);
                 }
@@ -201,9 +199,7 @@ final class ChunkPipeline {
             return;
         }
         try {
-            level.moonrise$getChunkTaskScheduler().scheduleChunkLoad(
-                x, z, ChunkStatus.LIGHT, true, Priority.LOWER,
-                chunk -> {
+            NmsBridge.INSTANCE.scheduleLightLoad(level, x, z, chunk -> {
                     if (isClosed.getAsBoolean() || future.isDone()) {
                         releaseLightPermit(future);
                         return;

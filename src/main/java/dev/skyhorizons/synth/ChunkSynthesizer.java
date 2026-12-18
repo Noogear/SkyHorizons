@@ -2,7 +2,7 @@ package dev.skyhorizons.synth;
 
 import dev.skyhorizons.codec.ChunkFrame;
 import dev.skyhorizons.codec.ChunkFrameEncoder;
-import dev.skyhorizons.nms.NmsWorldGen;
+import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.server.level.ServerLevel;
@@ -21,6 +21,7 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongConsumer;
 import java.util.logging.Level;
@@ -36,6 +37,7 @@ public final class ChunkSynthesizer {
         VOID,
         NOISE_3D,
         FLAT,
+        CUSTOM_BUKKIT,
         COLUMN_25D
     }
 
@@ -63,6 +65,7 @@ public final class ChunkSynthesizer {
     private SynthTemplates templates;
     private StructureIndex flatStructures;
     private Noise3DPipeline noise3D;
+    private CustomBukkitPipeline customBukkit;
     private Column25DPipeline column25D;
 
     public ChunkSynthesizer(
@@ -91,9 +94,13 @@ public final class ChunkSynthesizer {
 
         try {
             var chunkSource = level.getChunkSource();
-            ChunkGenerator unwrapped = NmsWorldGen.unwrapGenerator(chunkSource.getGenerator());
+            ChunkGenerator rawGenerator = chunkSource.getGenerator();
+            boolean isCustomBukkit = NmsBridge.isCustomTerrainGenerator(level, rawGenerator);
+            ChunkGenerator unwrapped = isCustomBukkit
+                ? rawGenerator
+                : NmsBridge.unwrapGenerator(rawGenerator);
             RandomState rs = chunkSource.randomState();
-            this.topology = WorldTopology.introspect(level, unwrapped, rs);
+            this.topology = WorldTopology.introspect(level, unwrapped);
             this.wavefront = new UndergroundWavefront();
             ChunkBorderIndex borderIndex = new ChunkBorderIndex();
 
@@ -109,15 +116,21 @@ public final class ChunkSynthesizer {
                 level, topology, borderIndex, solidStoneSection,
                 topology.minY(), level.getMinSectionY(), level.getSectionsCount()
             );
-            this.templates = new SynthTemplates(level, encoder, topology, solidStoneSection, solidStoneBytes, lighting);
+            this.templates = new SynthTemplates(level, encoder, topology, solidStoneSection, solidStoneBytes);
 
-            Climate.Sampler climateSampler = NmsWorldGen.resolveSampler(rs);
-            NmsWorldGen.QuartBiomeLookup noiseBiomeSource = NmsWorldGen.resolveNoiseBiomeSource(
+            Climate.Sampler climateSampler = NmsBridge.INSTANCE.resolveSampler(rs);
+            NmsBridge.QuartBiomeLookup noiseBiomeSource = NmsBridge.INSTANCE.resolveNoiseBiomeSource(
                 unwrapped.getBiomeSource(), rs, climateSampler
             );
             Registry<Biome> biomeRegistry = level.registryAccess().lookupOrThrow(Registries.BIOME);
 
-            if (unwrapped instanceof NoiseBasedChunkGenerator nbcg && NmsWorldGen.HAS_NOISE_3D) {
+            if (isCustomBukkit) {
+                this.customBukkit = new CustomBukkitPipeline(
+                    level, encoder, level.getWorld().getGenerator(),
+                    noiseBiomeSource, topology, templates, lighting, logger
+                );
+                this.strategy = Strategy.CUSTOM_BUKKIT;
+            } else if (unwrapped instanceof NoiseBasedChunkGenerator nbcg) {
                 StructureIndex structures = tryCreateStructureIndex(structuresEnabled, unwrapped, rs, climateSampler);
                 MacroFeatureDecorator decorator = treesEnabled
                     ? new MacroFeatureDecorator(level, unwrapped)
@@ -165,6 +178,7 @@ public final class ChunkSynthesizer {
             this.templates = null;
             this.flatStructures = null;
             this.noise3D = null;
+            this.customBukkit = null;
             this.column25D = null;
             if (logger != null) {
                 logger.log(Level.WARNING, "Disabling terrain synthesis for world '" + level.getWorld().getName()
@@ -219,6 +233,34 @@ public final class ChunkSynthesizer {
         return null;
     }
 
+    public void synthesizeTo(int cx, int cz, Executor encodeWorkers, CompletableFuture<ChunkFrame> future) {
+        Strategy s = strategy;
+        if (s == Strategy.DISABLED || s == Strategy.VOID) {
+            future.complete(encoder.emptyFrame);
+            return;
+        }
+        if (s == Strategy.NOISE_3D) {
+            try {
+                noise3D.synthesizeTo(cx, cz, encodeWorkers, future);
+                if (consecutiveFailures.get() != 0) consecutiveFailures.lazySet(0);
+            } catch (Throwable t) {
+                if (t instanceof Error && !(t instanceof LinkageError || t instanceof AssertionError)) throw t;
+                int fails = consecutiveFailures.incrementAndGet();
+                if (fails == 1 && logger != null) {
+                    logger.log(Level.WARNING, "Terrain synthesis error for world '" + level.getWorld().getName()
+                        + "' at (" + cx + "," + cz + ")", t);
+                }
+                if (fails >= CIRCUIT_BREAKER_THRESHOLD) {
+                    demoteToVoid("failed " + CIRCUIT_BREAKER_THRESHOLD + " consecutive times ("
+                        + t.getClass().getSimpleName() + ": " + t.getMessage() + ")", t);
+                }
+                future.complete(encoder.emptyFrame);
+            }
+            return;
+        }
+        future.complete(synthesize(cx, cz));
+    }
+
     public ChunkFrame synthesize(int cx, int cz) {
         Strategy s = strategy;
         if (s == Strategy.DISABLED || s == Strategy.VOID) return encoder.emptyFrame;
@@ -226,11 +268,16 @@ public final class ChunkSynthesizer {
             ChunkFrame frame = switch (s) {
                 case NOISE_3D -> noise3D.synthesize(cx, cz);
                 case FLAT -> synthesizeFlat(cx, cz);
+                case CUSTOM_BUKKIT -> customBukkit.synthesize(cx, cz);
                 case COLUMN_25D -> column25D.synthesize(cx, cz);
                 default -> encoder.emptyFrame;
             };
             if (consecutiveFailures.get() != 0) consecutiveFailures.lazySet(0);
-            if (s == Strategy.COLUMN_25D) {
+            if (s == Strategy.CUSTOM_BUKKIT && customBukkit.isTripped()) {
+                this.strategy = Strategy.DISABLED;
+                return encoder.emptyFrame;
+            }
+            if (s == Strategy.COLUMN_25D || s == Strategy.CUSTOM_BUKKIT) {
                 int streak = col25dEmptyStreak.get();
                 if (streak >= 0) {
                     if (frame == encoder.emptyFrame) {
@@ -245,9 +292,14 @@ public final class ChunkSynthesizer {
             return frame;
         } catch (Throwable t) {
             if (t instanceof Error && !(t instanceof LinkageError || t instanceof AssertionError)) throw t;
-            if (consecutiveFailures.incrementAndGet() >= CIRCUIT_BREAKER_THRESHOLD) {
+            int fails = consecutiveFailures.incrementAndGet();
+            if (fails == 1 && logger != null) {
+                logger.log(Level.WARNING, "Terrain synthesis error for world '" + level.getWorld().getName()
+                    + "' at (" + cx + "," + cz + ")", t);
+            }
+            if (fails >= CIRCUIT_BREAKER_THRESHOLD) {
                 demoteToVoid("failed " + CIRCUIT_BREAKER_THRESHOLD + " consecutive times ("
-                    + t.getClass().getSimpleName() + ": " + t.getMessage() + ")");
+                    + t.getClass().getSimpleName() + ": " + t.getMessage() + ")", t);
             }
             return encoder.emptyFrame;
         }
@@ -272,11 +324,20 @@ public final class ChunkSynthesizer {
     }
 
     private synchronized void demoteToVoid(String reason) {
+        demoteToVoid(reason, null);
+    }
+
+    private synchronized void demoteToVoid(String reason, Throwable cause) {
         if (strategy == Strategy.VOID || strategy == Strategy.DISABLED) return;
         strategy = Strategy.VOID;
         if (logger != null) {
-            logger.warning("Demoting terrain synthesis for world '" + level.getWorld().getName()
-                + "' to VOID: " + reason);
+            String msg = "Demoting terrain synthesis for world '" + level.getWorld().getName()
+                + "' to VOID: " + reason;
+            if (cause != null) {
+                logger.log(Level.WARNING, msg, cause);
+            } else {
+                logger.warning(msg);
+            }
         }
     }
 

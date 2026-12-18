@@ -10,13 +10,12 @@ import dev.skyhorizons.core.TokenBucket;
 import dev.skyhorizons.farplayer.FarPlayerIndex;
 import dev.skyhorizons.farplayer.FarPlayerSession;
 import dev.skyhorizons.nms.NmsNbtReader;
-import dev.skyhorizons.nms.NmsPlatformInfo;
+import dev.skyhorizons.nms.NmsBridge;
 import dev.skyhorizons.nms.NmsTransport;
 import dev.skyhorizons.stream.HorizonStreamer;
 import dev.skyhorizons.stream.PacketObserver;
 import dev.skyhorizons.stream.PlayerSessionHandler;
 import io.netty.channel.Channel;
-import io.papermc.paper.connection.PaperCommonConnection;
 import io.papermc.paper.event.connection.configuration.PlayerConnectionInitialConfigureEvent;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.minecraft.server.level.ServerLevel;
@@ -165,10 +164,10 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
         if (stopped) return;
         var connection = event.getConnection();
         UUID id = connection.getProfile().getId();
-        if ((id != null && bedrock.isBedrock(id)) || !(connection instanceof PaperCommonConnection<?> paper)) return;
+        if (id != null && bedrock.isBedrock(id)) return;
         try {
-            Channel ch = NmsTransport.channel(paper);
-            if (!NmsPlatformInfo.isFakeChannel(ch)) {
+            Channel ch = NmsTransport.channel(connection);
+            if (!NmsBridge.INSTANCE.isFakeChannel(ch)) {
                 ch.eventLoop().execute(() -> attachChannel(ch));
             }
         } catch (ReflectiveOperationException | LinkageError e) {
@@ -177,7 +176,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
     }
 
     private void attachChannel(Channel channel) {
-        if (stopped || NmsPlatformInfo.isFakeChannel(channel)
+        if (stopped || NmsBridge.INSTANCE.isFakeChannel(channel)
             || channel.pipeline().get(PlayerSessionHandler.NAME) != null
             || channel.pipeline().get("packet_handler") == null) return;
         sessions.computeIfAbsent(channel, ch -> {
@@ -197,8 +196,8 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
 
     private void syncPlayerSession(Player player, boolean initialJoin) {
         if (stopped) return;
-        Channel ch = NmsPlatformInfo.channelOf(player);
-        if (NmsPlatformInfo.isFakeChannel(ch)) return;
+        Channel ch = NmsBridge.INSTANCE.channelOf(player);
+        if (NmsBridge.INSTANCE.isFakeChannel(ch)) return;
         UUID uuid = player.getUniqueId();
         if (bedrock.isBedrock(uuid)) {
             permissionDirty.remove(uuid);
@@ -208,11 +207,11 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
             });
             return;
         }
-        ServerPlayer handle = NmsPlatformInfo.handleOf(player);
+        ServerPlayer handle = NmsBridge.INSTANCE.handleOf(player);
         if (handle == null) return;
         ServerLevel level = handle.level();
         WorldChunkService source = worldLifecycle.get(level);
-        int dist = permittedDistance(player), vanilla = Math.max(2, NmsPlatformInfo.sendViewDistance(handle));
+        int dist = permittedDistance(player), vanilla = Math.max(2, NmsBridge.INSTANCE.sendViewDistance(handle));
         double px = handle.getX(), py = handle.getY(), pz = handle.getZ();
         if (source != null && source.farPlayersEnabled) farPlayers.update(handle);
         else farPlayers.remove(uuid);
@@ -275,7 +274,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
                 if ((dirtyFlag.get() && dirtyFlag.getAndSet(false))
                     || (!(permissions != null && permissions.eventDriven) && ++permTicks % permModulo == 0)) {
                     int nextDist = permittedDistance(player);
-                    int nextVanilla = Math.max(2, NmsPlatformInfo.sendViewDistance(handle));
+                    int nextVanilla = Math.max(2, NmsBridge.INSTANCE.sendViewDistance(handle));
                     if (nextDist != lastDistance || nextVanilla != lastVanilla) {
                         lastDistance = nextDist;
                         lastVanilla = nextVanilla;
@@ -297,7 +296,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
     }
 
     private void runOnSession(Player player, Consumer<PlayerSessionHandler> action) {
-        runOnSession(NmsPlatformInfo.channelOf(player), action);
+        runOnSession(NmsBridge.INSTANCE.channelOf(player), action);
     }
 
     private void runOnSession(Channel ch, Consumer<PlayerSessionHandler> action) {
@@ -327,14 +326,14 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
     }
 
     public boolean hasActiveSession(Player player) {
-        Channel ch = NmsPlatformInfo.channelOf(player);
+        Channel ch = NmsBridge.INSTANCE.channelOf(player);
         return ch != null && sessions.containsKey(ch);
     }
 
     public String diagnoseNoSession(Player player) {
         if (bedrock != null && bedrock.isBedrock(player.getUniqueId())) return "Bedrock player skipped";
-        Channel ch = NmsPlatformInfo.channelOf(player);
-        if (NmsPlatformInfo.isFakeChannel(ch)) return "fake/embedded channel skipped";
+        Channel ch = NmsBridge.INSTANCE.channelOf(player);
+        if (NmsBridge.INSTANCE.isFakeChannel(ch)) return "fake/embedded channel skipped";
         if (worldLifecycle != null && worldLifecycle.get(player.getWorld()) == null) return "world disabled";
         return "not attached";
     }
@@ -356,19 +355,19 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
         return result == 0 ? config.distance() : result;
     }
 
-    public boolean isRawMode() { return NmsPlatformInfo.compressionThreshold() < 0; }
+    public boolean isRawMode() { return NmsBridge.INSTANCE.compressionThreshold() < 0; }
 
     public String transportMode() {
-        String base = isRawMode() ? "raw" : "compressed", proxy = NmsPlatformInfo.proxyLabel();
+        String base = isRawMode() ? "raw" : "compressed", proxy = NmsBridge.INSTANCE.proxyLabel();
         return proxy.isEmpty() ? base : base + "/" + proxy;
     }
 
     private void logProxyCompressionStatus() {
-        int threshold = NmsPlatformInfo.compressionThreshold();
-        if (NmsPlatformInfo.isVelocityProxy()) {
+        int threshold = NmsBridge.INSTANCE.compressionThreshold();
+        if (NmsBridge.INSTANCE.isVelocityProxy()) {
             if (threshold < 0) getLogger().info("Velocity proxy detected (network-compression-threshold=-1); raw direct path enabled.");
             else getLogger().warning("Velocity proxy detected with backend compression enabled (threshold=" + threshold + ").");
-        } else if (NmsPlatformInfo.isBungeeProxy() && threshold < 0) {
+        } else if (NmsBridge.INSTANCE.isBungeeProxy() && threshold < 0) {
             getLogger().info("BungeeCord proxy detected (network-compression-threshold=-1); raw direct path enabled.");
         }
     }
@@ -453,7 +452,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
     }
 
     public MetricsSnapshot.PlayerSnapshot playerSnapshot(Player player) {
-        Channel ch = NmsPlatformInfo.channelOf(player);
+        Channel ch = NmsBridge.INSTANCE.channelOf(player);
         PlayerSessionHandler h = ch == null ? null : sessions.get(ch);
         return h == null ? null : h.snapshot(player.getName());
     }

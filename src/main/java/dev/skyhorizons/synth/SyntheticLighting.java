@@ -12,7 +12,7 @@ import java.util.function.Predicate;
 
 /**
  * Fast synthetic sky-light and block-light synthesizer with direct nibble-array writes,
- * pooled {@link DataLayer}s, full-emitter shortcuts, and cross-chunk neighbor halo seeding.
+ * pooled {@link DataLayer}s, full-emitter shortcuts, and zero-lookup neighbor halo seeding.
  */
 final class SyntheticLighting {
     private static final DataLayer FULL_SKY_LIGHT = createFullSkyLayer();
@@ -132,14 +132,15 @@ final class SyntheticLighting {
     private DataLayer ensureBlockLayer(ChunkFrameEncoder.Snapshot snap, int si, SynthScratch pool) {
         DataLayer layer = snap.block[si + 1];
         if (layer == null) {
-            layer = pool != null ? pool.borrowBlockLayer(si, sectionCount) : new DataLayer();
+            layer = pool.borrowBlockLayer(si, sectionCount);
             snap.block[si + 1] = layer;
         }
         return layer;
     }
 
-    void fillBlockLight(int cx, int cz, ChunkFrameEncoder.Snapshot snap, int[] queue, SynthScratch pool) {
+    void fillBlockLight(int cx, int cz, ChunkFrameEncoder.Snapshot snap, SynthScratch pool) {
         LevelChunkSection[] sections = snap.sections;
+        int[] queue = pool.lightQueue;
         int tail = 0, maxQ = queue.length;
 
         for (int si = 0; si < sectionCount; si++) {
@@ -183,7 +184,9 @@ final class SyntheticLighting {
             }
         }
 
-        tail = borderIndex.seedBlockLightFromNeighbors(level, topology, cx, cz, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
+        if (!pool.neighborsProbed || pool.neighborHasLightHalo) {
+            tail = borderIndex.seedBlockLightFromNeighbors(level, topology, cx, cz, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
+        }
         if (tail > 0) runBlockLightBfs(snap, sections, queue, tail, maxQ, pool);
     }
 

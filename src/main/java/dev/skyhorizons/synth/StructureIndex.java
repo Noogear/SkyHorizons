@@ -3,8 +3,7 @@ package dev.skyhorizons.synth;
 import dev.skyhorizons.core.ChunkKeys;
 import dev.skyhorizons.core.ScratchPool;
 import dev.skyhorizons.core.ShardedLongCache;
-import dev.skyhorizons.nms.AbstractStructureManager;
-import dev.skyhorizons.nms.NmsWorldGen;
+import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.resources.ResourceKey;
@@ -39,7 +38,7 @@ import java.util.function.Predicate;
 
 /**
  * 4x4 Macro-Tile accelerated topology-aware structure index.
- * Zero reflection: delegates all 26.1/26.3 handles to {@link NmsWorldGen} and uses
+ * Zero reflection: delegates all 26.1/26.3 handles to {@link NmsBridge} and uses
  * {@link ShardedLongCache} + {@link AbstractStructureManager}.
  */
 public final class StructureIndex {
@@ -92,15 +91,14 @@ public final class StructureIndex {
         this.randomState = randomState;
         this.registries = level.registryAccess();
         this.dimension = level.dimension();
-        this.templateManager = NmsWorldGen.resolveTemplateManager(level);
+        this.templateManager = NmsBridge.INSTANCE.resolveTemplateManager(level);
         this.heightAccessor = level;
         this.seed = level.getSeed();
         this.surfaceSets = filterSetsByTopology(this.structureState, hasCeiling);
     }
 
     public boolean isUsable() {
-        return (NmsWorldGen.HAS_STRUCTURE_GEN_26_1 || (NmsWorldGen.HAS_STRUCTURE_GEN_26_3 && climateSampler != null))
-            && templateManager != null && surfaceSets.length > 0;
+        return templateManager != null && surfaceSets.length > 0;
     }
 
     private static SurfaceSet[] filterSetsByTopology(ChunkGeneratorStructureState state, boolean hasCeiling) {
@@ -224,7 +222,7 @@ public final class StructureIndex {
     }
 
     private StructureStart tryGenerateFromSet(SurfaceSet set, int sx, int sz) {
-        if (!NmsWorldGen.isStructureChunk(set.placement, structureState, sx, sz)) {
+        if (!NmsBridge.INSTANCE.isStructureChunk(set.placement, structureState, sx, sz)) {
             return StructureStart.INVALID_START;
         }
         ChunkPos pos = new ChunkPos(sx, sz);
@@ -259,7 +257,7 @@ public final class StructureIndex {
 
     private StructureStart invokeGenerate(Holder<Structure> holder, ChunkPos pos) {
         Predicate<Holder<Biome>> biomePred = b -> holder.value().biomes().contains(b);
-        StructureStart start = NmsWorldGen.generateStructure(
+        StructureStart start = NmsBridge.INSTANCE.generateStructure(
             holder, dimension, registries, generator, biomeSource, climateSampler,
             randomState, templateManager, seed, pos, heightAccessor, biomePred);
         return (start != null && start.isValid()) ? start : StructureStart.INVALID_START;
@@ -273,7 +271,7 @@ public final class StructureIndex {
     }
 
     public StructureManager managerFor(List<StructureStart> starts) {
-        return AbstractStructureManager.of(level, starts);
+        return NmsBridge.INSTANCE.createStructureManager(level, starts);
     }
 
     public boolean placeStructures(

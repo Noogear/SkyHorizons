@@ -101,4 +101,11 @@ final class PlatformUtilsTest {
         cfgYml.set("compression.template-level", 7);
         assertEquals(7, PluginConfig.read(cfgYml).templateCompressionLevel());
     }
+
+    @Test
+    void nmsBridgesResolveNative26_3Implementations() {
+        assertNotNull(dev.skyhorizons.nms.NmsBridge.INSTANCE);
+        assertEquals("dev.skyhorizons.nms.v26_3.Bridge26_3",
+            dev.skyhorizons.nms.NmsBridge.INSTANCE.getClass().getName());
+    }
 }

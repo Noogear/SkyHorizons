@@ -5,7 +5,7 @@ import dev.skyhorizons.chunk.HorizonScheduler;
 import dev.skyhorizons.chunk.WorldChunkService;
 import dev.skyhorizons.core.MetricsSnapshot;
 import dev.skyhorizons.core.PluginConfig;
-import dev.skyhorizons.nms.NmsPlatformInfo;
+import dev.skyhorizons.nms.NmsBridge;
 import dev.skyhorizons.synth.ChunkSynthesizer;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
@@ -63,7 +63,7 @@ public final class WorldLifecycle {
     }
 
     public WorldChunkService get(ServerLevel level) { return level == null ? null : worlds.get(level); }
-    public WorldChunkService get(World world) { ServerLevel l = NmsPlatformInfo.levelOf(world); return l == null ? null : worlds.get(l); }
+    public WorldChunkService get(World world) { ServerLevel l = NmsBridge.INSTANCE.levelOf(world); return l == null ? null : worlds.get(l); }
     public int count() { return worlds.size(); }
     public Collection<WorldChunkService> activeServices() { return worlds.values(); }
 
@@ -74,7 +74,7 @@ public final class WorldLifecycle {
     }
 
     public void open(World world) {
-        ServerLevel level = NmsPlatformInfo.levelOf(world);
+        ServerLevel level = NmsBridge.INSTANCE.levelOf(world);
         if (level == null) return;
         PluginConfig cfg = configSupplier.get();
         String worldName = world.getName();
@@ -98,7 +98,7 @@ public final class WorldLifecycle {
     public void close(World world) {
         if (world == null) return;
         if (onWorldClose != null) onWorldClose.accept(world.getUID());
-        ServerLevel level = NmsPlatformInfo.levelOf(world);
+        ServerLevel level = NmsBridge.INSTANCE.levelOf(world);
         if (level != null) {
             WorldChunkService removed = worlds.remove(level);
             if (removed != null) removed.close();

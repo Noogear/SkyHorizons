@@ -1,7 +1,8 @@
 package dev.skyhorizons.farplayer;
 
 import dev.skyhorizons.core.PluginConfig;
-import dev.skyhorizons.nms.NmsEntityPackets;
+import dev.skyhorizons.nms.EntityPacketHelper;
+import dev.skyhorizons.nms.NmsBridge;
 import dev.skyhorizons.stream.PacketObserver;
 import io.netty.channel.ChannelHandlerContext;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
@@ -124,7 +125,7 @@ public final class FarPlayerSession implements PacketObserver {
                 if (r != null) {
                     activeReplicaIds.remove(r.replicaId);
                     activeCount = active.size();
-                    ctx.writeAndFlush(NmsEntityPackets.removeEntities(r.replicaId));
+                    ctx.writeAndFlush(EntityPacketHelper.removeEntities(r.replicaId));
                 }
             }
         });
@@ -132,10 +133,10 @@ public final class FarPlayerSession implements PacketObserver {
 
     @Override
     public boolean onInbound(ChannelHandlerContext ctx, Object msg, UUID playerUuid) {
-        if (!activeReplicaIds.isEmpty() && NmsEntityPackets.isReplicaInteraction(msg, activeReplicaIds)) return true;
-        if (msg.getClass() == NmsEntityPackets.INBOUND_SWING_CLASS && playerUuid != null) {
+        if (!activeReplicaIds.isEmpty() && EntityPacketHelper.isReplicaInteraction(msg, activeReplicaIds)) return true;
+        if (msg.getClass() == NmsBridge.INBOUND_SWING_CLASS && playerUuid != null) {
             var cfg = configSupplier.get();
-            int hand = cfg != null && cfg.enabled() ? NmsEntityPackets.inboundSwingHand(msg) : -1;
+            int hand = cfg != null && cfg.enabled() ? NmsBridge.INSTANCE.inboundSwingHand(msg) : -1;
             if (hand >= 0) index.recordSwing(playerUuid, hand == 1);
         }
         return false;
@@ -143,7 +144,7 @@ public final class FarPlayerSession implements PacketObserver {
 
     @Override
     public Object onOutbound(ChannelHandlerContext ctx, Object msg, UUID playerUuid, int selfEntityId) {
-        if (msg instanceof ClientboundAddEntityPacket add && NmsEntityPackets.isPlayer(add)) {
+        if (msg instanceof ClientboundAddEntityPacket add && NmsBridge.INSTANCE.isPlayer(add)) {
             UUID uuid = add.getUUID();
             nativePlayers.add(uuid);
             nativeEntityIds.put(add.getId(), uuid);
@@ -151,10 +152,10 @@ public final class FarPlayerSession implements PacketObserver {
             if (r != null) {
                 activeReplicaIds.remove(r.replicaId);
                 activeCount = active.size();
-                return NmsEntityPackets.bundle(List.of(NmsEntityPackets.removeEntities(r.replicaId), add));
+                return EntityPacketHelper.bundle(List.of(EntityPacketHelper.removeEntities(r.replicaId), add));
             }
         } else if (msg instanceof ClientboundRemoveEntitiesPacket remove && !nativeEntityIds.isEmpty()) {
-            var ids = NmsEntityPackets.removeEntityIds(remove);
+            var ids = NmsBridge.INSTANCE.removeEntityIds(remove);
             for (int i = 0, n = ids.size(); i < n; i++) {
                 UUID uuid = nativeEntityIds.remove(ids.getInt(i));
                 if (uuid != null) nativePlayers.remove(uuid);
@@ -176,10 +177,10 @@ public final class FarPlayerSession implements PacketObserver {
             }
             if (toRemove != null) {
                 activeCount = active.size();
-                ctx.write(NmsEntityPackets.removeEntities(toRemove));
+                ctx.write(EntityPacketHelper.removeEntities(toRemove));
             }
-        } else if (msg.getClass() == NmsEntityPackets.OUTBOUND_SWING_CLASS && selfEntityId >= 0 && playerUuid != null) {
-            int hand = NmsEntityPackets.outboundSelfSwingHand(msg, selfEntityId);
+        } else if (msg.getClass() == NmsBridge.OUTBOUND_SWING_CLASS && selfEntityId >= 0 && playerUuid != null) {
+            int hand = NmsBridge.INSTANCE.outboundSelfSwingHand(msg, selfEntityId);
             if (hand >= 0) {
                 var cfg = configSupplier.get();
                 if (cfg != null && cfg.enabled()) index.recordSwing(playerUuid, hand == 1);
@@ -217,7 +218,7 @@ public final class FarPlayerSession implements PacketObserver {
         }
         if (toRemove != null) {
             activeCount = active.size();
-            if (ctx != null && !ctx.isRemoved()) ctx.write(NmsEntityPackets.removeEntities(toRemove));
+            if (ctx != null && !ctx.isRemoved()) ctx.write(EntityPacketHelper.removeEntities(toRemove));
         }
     }
 
@@ -279,7 +280,7 @@ public final class FarPlayerSession implements PacketObserver {
             desiredScratch.clear();
         }
         boolean wrote = false;
-        if (toRemove != null) { ctx.write(NmsEntityPackets.removeEntities(toRemove)); wrote = true; }
+        if (toRemove != null) { ctx.write(EntityPacketHelper.removeEntities(toRemove)); wrote = true; }
 
         for (int i = 0; i < candidateCount; i++) {
             var snap = candidateSnaps[i];
@@ -305,17 +306,17 @@ public final class FarPlayerSession implements PacketObserver {
 
     private void spawnReplica(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap, TrackedReplica tracked) {
         List<Packet<? super ClientGamePacketListener>> bundle = new ArrayList<>(4);
-        bundle.add(NmsEntityPackets.addEntity(snap.replicaId(), snap.uuid(), snap.x(), snap.y(), snap.z(),
+        bundle.add(NmsBridge.INSTANCE.addEntity(snap.replicaId(), snap.uuid(), snap.x(), snap.y(), snap.z(),
             snap.pitch(), snap.yaw(), Mth.unpackDegrees(snap.headYawByte())));
         if (snap.metaPacket() != null) bundle.add(snap.metaPacket());
         if (snap.scalePacket() != null) { bundle.add(snap.scalePacket()); tracked.sentScale = snap.scale(); }
         tracked.sentEquipment = snap.equipment();
         tracked.sentEquipHash = snap.equipHash();
         if (snap.hasEquipment()) {
-            var equipPkt = NmsEntityPackets.equipmentSpawn(snap.replicaId(), snap.equipment());
+            var equipPkt = EntityPacketHelper.equipmentSpawn(snap.replicaId(), snap.equipment());
             if (equipPkt != null) bundle.add(equipPkt);
         }
-        ctx.write(NmsEntityPackets.bundle(bundle));
+        ctx.write(EntityPacketHelper.bundle(bundle));
     }
 
     private boolean updateReplica(ChannelHandlerContext ctx, FarPlayerIndex.Snapshot snap, TrackedReplica t, double viewerDistSq) {
@@ -329,7 +330,7 @@ public final class FarPlayerSession implements PacketObserver {
 
         if (posChanged) {
             Vec3 targetPos = new Vec3(snap.x(), snap.y(), snap.z());
-            Packet<?> rel = NmsEntityPackets.tryRelativeMove(snap.replicaId(), t.posCodec, targetPos,
+            Packet<?> rel = NmsBridge.INSTANCE.tryRelativeMove(snap.replicaId(), t.posCodec, targetPos,
                 rotChanged, snap.yawByte(), snap.pitchByte(), snap.onGround());
             if (rel != null) {
                 Vec3 q = t.posCodec.getBase();
@@ -337,17 +338,16 @@ public final class FarPlayerSession implements PacketObserver {
                 ctx.write(rel);
                 if (rotChanged) { t.sentYaw = snap.yawByte(); t.sentPitch = snap.pitchByte(); }
             } else {
-                ctx.write(NmsEntityPackets.positionSync(snap.replicaId(), snap.x(), snap.y(), snap.z(),
+                ctx.write(NmsBridge.INSTANCE.positionSync(snap.replicaId(), snap.x(), snap.y(), snap.z(),
                     snap.yaw(), snap.pitch(), Mth.unpackDegrees(snap.headYawByte()), snap.onGround()));
                 t.posCodec.setBase(targetPos);
                 t.sentX = snap.x(); t.sentY = snap.y(); t.sentZ = snap.z();
                 t.sentYaw = snap.yawByte(); t.sentPitch = snap.pitchByte();
-                if (NmsEntityPackets.POSITION_SYNC_HAS_HEAD_YAW) t.sentHeadYaw = snap.headYawByte();
             }
             t.sentOnGround = snap.onGround();
             sentAny = true;
         } else if (rotChanged || snap.onGround() != t.sentOnGround) {
-            ctx.write(NmsEntityPackets.moveRot(snap.replicaId(), snap.yawByte(), snap.pitchByte(), snap.onGround()));
+            ctx.write(EntityPacketHelper.moveRot(snap.replicaId(), snap.yawByte(), snap.pitchByte(), snap.onGround()));
             t.sentYaw = snap.yawByte(); t.sentPitch = snap.pitchByte(); t.sentOnGround = snap.onGround();
             sentAny = true;
         }
@@ -358,7 +358,7 @@ public final class FarPlayerSession implements PacketObserver {
             sentAny = true;
         }
         if (snap.metaHash() != t.sentMetaHash) {
-            var diff = NmsEntityPackets.entityDataDiff(snap.replicaId(),
+            var diff = EntityPacketHelper.entityDataDiff(snap.replicaId(),
                 t.sentFlags, t.sentLivingFlags, t.sentPose, t.sentMainHand, t.sentSkinParts,
                 snap.flags(), snap.livingFlags(), snap.pose(), snap.mainHand(), snap.skinParts());
             if (diff != null) { ctx.write(diff); sentAny = true; }
@@ -366,12 +366,12 @@ public final class FarPlayerSession implements PacketObserver {
             t.sentMainHand = snap.mainHand(); t.sentSkinParts = snap.skinParts(); t.sentMetaHash = snap.metaHash();
         }
         if (Math.abs(snap.scale() - t.sentScale) >= SCALE_DEADBAND) {
-            ctx.write(snap.scalePacket() != null ? snap.scalePacket() : NmsEntityPackets.scaleAttribute(snap.replicaId(), snap.scale()));
+            ctx.write(snap.scalePacket() != null ? snap.scalePacket() : EntityPacketHelper.scaleAttribute(snap.replicaId(), snap.scale()));
             t.sentScale = snap.scale();
             sentAny = true;
         }
         if (snap.equipHash() != t.sentEquipHash) {
-            var diff = NmsEntityPackets.equipmentDiff(snap.replicaId(), t.sentEquipment, snap.equipment());
+            var diff = EntityPacketHelper.equipmentDiff(snap.replicaId(), t.sentEquipment, snap.equipment());
             if (diff != null) { ctx.write(diff); sentAny = true; }
             t.sentEquipment = snap.equipment(); t.sentEquipHash = snap.equipHash();
         }
@@ -395,7 +395,7 @@ public final class FarPlayerSession implements PacketObserver {
         if (!silent && ctx != null && !ctx.isRemoved()) {
             IntArrayList ids = new IntArrayList(active.size());
             for (var tracked : active.values()) ids.add(tracked.replicaId);
-            ctx.writeAndFlush(NmsEntityPackets.removeEntities(ids));
+            ctx.writeAndFlush(EntityPacketHelper.removeEntities(ids));
         }
         active.clear();
         activeReplicaIds.clear();

@@ -1,7 +1,8 @@
 package dev.skyhorizons.farplayer;
 
 import dev.skyhorizons.core.ChunkKeys;
-import dev.skyhorizons.nms.NmsEntityPackets;
+import dev.skyhorizons.nms.EntityPacketHelper;
+import dev.skyhorizons.nms.NmsBridge;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
@@ -50,8 +51,8 @@ public final class FarPlayerIndex {
     static final class TargetState {
         final UUID uuid;
         final int replicaId;
-        final long[] equipSlotHashes = new long[NmsEntityPackets.EQUIPMENT_SLOTS.length];
-        final long[] scratchSlotHashes = new long[NmsEntityPackets.EQUIPMENT_SLOTS.length];
+        final long[] equipSlotHashes = new long[EntityPacketHelper.EQUIPMENT_SLOTS.length];
+        final long[] scratchSlotHashes = new long[EntityPacketHelper.EQUIPMENT_SLOTS.length];
         volatile Snapshot snapshot;
         volatile UUID worldUid;
         volatile long cellKey;
@@ -111,7 +112,7 @@ public final class FarPlayerIndex {
     private final Set<UUID> vanishedCache = ConcurrentHashMap.newKeySet();
     private final ToIntFunction<ServerLevel> entityIdAllocator;
 
-    public FarPlayerIndex() { this.entityIdAllocator = NmsEntityPackets::nextEntityId; }
+    public FarPlayerIndex() { this.entityIdAllocator = NmsBridge.INSTANCE::nextEntityId; }
 
     public FarPlayerIndex(Function<World, Integer> entityIdAllocator) {
         this.entityIdAllocator = level -> entityIdAllocator.apply(level != null ? level.getWorld() : null);
@@ -156,7 +157,7 @@ public final class FarPlayerIndex {
         float yaw = handle.getYRot(), pitch = handle.getXRot();
         byte yawByte = Mth.packDegrees(yaw), pitchByte = Mth.packDegrees(pitch), headYawByte = Mth.packDegrees(handle.getYHeadRot());
         boolean onGround = handle.onGround();
-        byte flags = NmsEntityPackets.readSharedFlags(handle), livingFlags = NmsEntityPackets.readLivingFlags(handle);
+        byte flags = EntityPacketHelper.readSharedFlags(handle), livingFlags = EntityPacketHelper.readLivingFlags(handle);
         Pose pose = handle.getPose();
 
         byte skinParts;
@@ -165,15 +166,15 @@ public final class FarPlayerIndex {
         boolean hasEquip;
         long equipHash;
         if (doSlow) {
-            skinParts = NmsEntityPackets.readSkinParts(handle);
+            skinParts = EntityPacketHelper.readSkinParts(handle);
             mainHand = handle.getMainArm();
-            scale = NmsEntityPackets.readScale(handle);
+            scale = EntityPacketHelper.readScale(handle);
             hasEquip = false;
             equipHash = 0xcbf29ce484222325L;
-            for (int i = 0; i < NmsEntityPackets.EQUIPMENT_SLOTS.length; i++) {
-                ItemStack raw = handle.getItemBySlot(NmsEntityPackets.EQUIPMENT_SLOTS[i]);
+            for (int i = 0; i < EntityPacketHelper.EQUIPMENT_SLOTS.length; i++) {
+                ItemStack raw = handle.getItemBySlot(EntityPacketHelper.EQUIPMENT_SLOTS[i]);
                 if (raw != null && !raw.isEmpty()) hasEquip = true;
-                long slotHash = NmsEntityPackets.hashVisualItem(0xcbf29ce484222325L, raw);
+                long slotHash = EntityPacketHelper.hashVisualItem(0xcbf29ce484222325L, raw);
                 state.scratchSlotHashes[i] = slotHash;
                 equipHash = (equipHash ^ slotHash) * 0x100000001b3L;
             }
@@ -197,25 +198,25 @@ public final class FarPlayerIndex {
         }
 
         ClientboundSetEntityDataPacket metaPacket = (prev != null && prev.metaHash == metaHash && prev.metaPacket != null)
-            ? prev.metaPacket : NmsEntityPackets.entityData(state.replicaId, flags, livingFlags, pose, mainHand, skinParts);
+            ? prev.metaPacket : EntityPacketHelper.entityData(state.replicaId, flags, livingFlags, pose, mainHand, skinParts);
         ClientboundUpdateAttributesPacket scalePacket = Math.abs(scale - 1.0) < FarPlayerSession.SCALE_DEADBAND ? null
             : (prev != null && prev.scalePacket != null && Math.abs(prev.scale - scale) < FarPlayerSession.SCALE_DEADBAND)
-                ? prev.scalePacket : NmsEntityPackets.scaleAttribute(state.replicaId, scale);
+                ? prev.scalePacket : EntityPacketHelper.scaleAttribute(state.replicaId, scale);
 
         ItemStack[] equipment;
         if (prev != null && prev.equipHash == equipHash && prev.hasEquipment == hasEquip) {
             equipment = prev.equipment;
         } else if (hasEquip) {
             ItemStack[] prevSlots = prev != null ? prev.equipment : null;
-            ItemStack[] nextSlots = new ItemStack[NmsEntityPackets.EQUIPMENT_SLOTS.length];
-            for (int i = 0; i < NmsEntityPackets.EQUIPMENT_SLOTS.length; i++) {
+            ItemStack[] nextSlots = new ItemStack[EntityPacketHelper.EQUIPMENT_SLOTS.length];
+            for (int i = 0; i < EntityPacketHelper.EQUIPMENT_SLOTS.length; i++) {
                 long slotHash = state.scratchSlotHashes[i];
                 if (prevSlots != null && state.equipSlotHashes[i] == slotHash) {
                     nextSlots[i] = prevSlots[i];
                 } else {
                     state.equipSlotHashes[i] = slotHash;
-                    ItemStack raw = handle.getItemBySlot(NmsEntityPackets.EQUIPMENT_SLOTS[i]);
-                    nextSlots[i] = (raw == null || raw.isEmpty()) ? null : NmsEntityPackets.stripVisualItem(raw);
+                    ItemStack raw = handle.getItemBySlot(EntityPacketHelper.EQUIPMENT_SLOTS[i]);
+                    nextSlots[i] = (raw == null || raw.isEmpty()) ? null : EntityPacketHelper.stripVisualItem(raw);
                 }
             }
             equipment = nextSlots;
@@ -230,7 +231,7 @@ public final class FarPlayerIndex {
             headYawByte = prev.headYawByte;
             headPacket = prev.headPacket;
         } else {
-            headPacket = NmsEntityPackets.rotateHead(state.replicaId, headYawByte);
+            headPacket = EntityPacketHelper.rotateHead(state.replicaId, headYawByte);
         }
 
         int chunkX = Mth.floor(x) >> 4, chunkZ = Mth.floor(z) >> 4;
@@ -250,8 +251,8 @@ public final class FarPlayerIndex {
         int hand = offHand ? 1 : 0;
         if (state.swingHand == hand && nowNanos - state.swingAtNanos < 50_000_000L) return;
         Packet<? super ClientGamePacketListener> packet = offHand
-            ? (state.offSwingCache != null ? state.offSwingCache : (state.offSwingCache = NmsEntityPackets.swingPacket(state.replicaId, true)))
-            : (state.mainSwingCache != null ? state.mainSwingCache : (state.mainSwingCache = NmsEntityPackets.swingPacket(state.replicaId, false)));
+            ? (state.offSwingCache != null ? state.offSwingCache : (state.offSwingCache = NmsBridge.INSTANCE.swingPacket(state.replicaId, true)))
+            : (state.mainSwingCache != null ? state.mainSwingCache : (state.mainSwingCache = NmsBridge.INSTANCE.swingPacket(state.replicaId, false)));
         state.swingHand = hand;
         state.swingAtNanos = nowNanos;
         state.swingPacket = packet;
@@ -280,11 +281,11 @@ public final class FarPlayerIndex {
         byte yawByte = Mth.packDegrees(yaw), pitchByte = Mth.packDegrees(pitch), headYawByte = Mth.packDegrees(headYaw);
         Snapshot prev = state.snapshot;
         ClientboundRotateHeadPacket headPacket = (prev != null && prev.headYawByte == headYawByte && prev.headPacket != null)
-            ? prev.headPacket : NmsEntityPackets.rotateHead(state.replicaId, headYawByte);
+            ? prev.headPacket : EntityPacketHelper.rotateHead(state.replicaId, headYawByte);
         ClientboundUpdateAttributesPacket scalePacket = Math.abs(scale - 1.0) < FarPlayerSession.SCALE_DEADBAND
-            ? null : NmsEntityPackets.scaleAttribute(state.replicaId, scale);
+            ? null : EntityPacketHelper.scaleAttribute(state.replicaId, scale);
         ClientboundSetEntityDataPacket metaPacket = (prev != null && prev.metaHash == metaHash && prev.metaPacket != null)
-            ? prev.metaPacket : NmsEntityPackets.entityData(state.replicaId, flags, livingFlags, pose, mainHand, skinParts);
+            ? prev.metaPacket : EntityPacketHelper.entityData(state.replicaId, flags, livingFlags, pose, mainHand, skinParts);
         int chunkX = Mth.floor(x) >> 4, chunkZ = Mth.floor(z) >> 4;
         Snapshot next = new Snapshot(
             uuid, state.replicaId, worldUid, x, y, z, ChunkKeys.pack(chunkX, chunkZ),

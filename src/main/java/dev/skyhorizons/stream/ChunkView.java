@@ -151,11 +151,27 @@ public final class ChunkView implements WatcherRegistry.Watcher {
         else exactSent.remove(pos);
     }
 
-    synchronized void removeExactSentBatch(LongArrayList removed) {
-        if (exactSent.isEmpty()) return;
-        for (int i = 0, n = removed.size(); i < n; i++) {
-            exactSent.remove(removed.getLong(i));
+    synchronized void pruneOutsideRetain(int cx, int cz, int retainRad, LongArrayList out) {
+        if (sent.isEmpty()) return;
+        for (var it = sent.keySet().iterator(); it.hasNext();) {
+            long pos = it.nextLong();
+            if (!ChunkSpiral.within(ChunkKeys.x(pos) - cx, ChunkKeys.z(pos) - cz, retainRad)) {
+                out.add(pos);
+                exactSent.remove(pos);
+                it.remove();
+            }
         }
+    }
+
+    synchronized boolean removeSent(long pos) {
+        if (sent.remove(pos) == Long.MIN_VALUE) return false;
+        exactSent.remove(pos);
+        return true;
+    }
+
+    synchronized void drainAllSent(LongArrayList out) {
+        if (sent.isEmpty()) return;
+        for (var it = sent.keySet().iterator(); it.hasNext();) out.add(it.nextLong());
     }
 
     synchronized int onNativeChunk(long pos) {
@@ -193,15 +209,14 @@ public final class ChunkView implements WatcherRegistry.Watcher {
     public void calibrate(long pos, boolean present) {
         if (!inRetainRadius(pos)) return;
         synchronized (this) {
+            if (!inRetainRadius(pos)) return;
             long fp = sent.get(pos);
             if (fp != Long.MIN_VALUE && fp != ChunkFrame.NATIVE && (fp == ChunkFrame.AIR) == present) {
                 exactSent.remove(pos);
             }
-            if (inRetainRadius(pos)) {
-                presence.put(pos, present);
-                hasInbox = true;
-                woken = true;
-            }
+            presence.put(pos, present);
+            hasInbox = true;
+            woken = true;
         }
     }
 
@@ -209,8 +224,8 @@ public final class ChunkView implements WatcherRegistry.Watcher {
     public void schedule(long pos, long when) {
         if (!inRetainRadius(pos)) return;
         synchronized (this) {
-            exactSent.remove(pos);
             if (!inRetainRadius(pos)) return;
+            exactSent.remove(pos);
             if (due.isEmpty() || when - nextDue < 0) nextDue = when;
             long existing = due.get(pos);
             if (existing == Long.MIN_VALUE || when - existing < 0) due.put(pos, when);
