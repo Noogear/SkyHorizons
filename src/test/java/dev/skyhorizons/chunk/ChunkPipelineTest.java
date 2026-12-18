@@ -144,6 +144,7 @@ class ChunkPipelineTest {
             assertEquals(hash, ChunkFrame.fingerprint(copy));
             assertNotEquals(ChunkFrame.AIR, hash);
             assertNotEquals(ChunkFrame.NATIVE, hash);
+            assertNotEquals(ChunkFrame.SYNTHETIC, hash);
             assertEquals(1, data.readerIndex());
             copy.setByte(1, 21);
             assertNotEquals(hash, ChunkFrame.fingerprint(copy));
@@ -542,5 +543,156 @@ class ChunkPipelineTest {
         } finally {
             full.release();
         }
+    }
+
+    @Test void emptyTemplateMaterializeFramedPreservesZlibAndCoordinates() {
+        var buf = Unpooled.buffer(1024);
+        try {
+            buf.writeByte(0x27); // 1-byte packet id
+            buf.writeInt(0).writeInt(0);
+            for (int i = 0; i < 512; i++) buf.writeByte((i * 31) & 0xFF);
+            var compressed = new ChunkFrame.EmptyTemplate(buf, 1, java.util.zip.Deflater.BEST_COMPRESSION);
+            var uncompressed = ChunkFrame.EmptyTemplate.uncompressed(buf, 1);
+            var raw = ChunkFrame.EmptyTemplate.raw(buf, 1);
+
+            for (int[] coord : new int[][]{{0, 0}, {12, -34}, {-999, 12345}}) {
+                int cx = coord[0], cz = coord[1];
+                for (var mode : new Object[][]{{compressed, 256}, {uncompressed, 256}, {raw, -1}}) {
+                    var tpl = (ChunkFrame.EmptyTemplate) mode[0];
+                    int thresh = (Integer) mode[1];
+                    byte[] framed = tpl.materializeFramed(cx, cz);
+                    var frame = new ChunkFrame(null, tpl.uncompressedBytes(), thresh, tpl.idLength(), framed, ChunkFrame.SYNTHETIC, false);
+                    byte[] payload = ChunkFrame.decodeWirePayload(frame.wire(), frame.wireOffset(), thresh, frame.idLength());
+                    var decoded = Unpooled.wrappedBuffer(payload);
+                    try {
+                        assertEquals(cx, decoded.readInt());
+                        assertEquals(cz, decoded.readInt());
+                        assertEquals(512, decoded.readableBytes());
+                        for (int i = 0; i < 512; i++) {
+                            assertEquals((byte) ((i * 31) & 0xFF), decoded.readByte());
+                        }
+                    } finally {
+                        decoded.release();
+                    }
+                }
+            }
+        } finally {
+            buf.release();
+        }
+    }
+
+    @Test void undergroundHintIndexMergesRangesAndExpiresByTtl() {
+        var idx = new UndergroundHintIndex();
+        assertTrue(idx.isEmpty());
+        long t0 = 1_000_000_000L;
+        assertNull(idx.get(10, -20, t0));
+
+        // First registration triggers cache upgrade
+        assertTrue(idx.register(10, -20, -48, -16, List.of(), t0));
+        assertFalse(idx.isEmpty());
+        var h1 = idx.get(10, -20, t0 + 1_000L);
+        assertNotNull(h1);
+        assertEquals(-48, h1.minY());
+        assertEquals(-16, h1.maxY());
+
+        // Sub-range already covered refreshes TTL without redundant upgrade
+        assertFalse(idx.register(10, -20, -40, -20, List.of(), t0 + 5_000_000_000L));
+
+        // Expanded Y range triggers upgrade and merges min/max
+        assertTrue(idx.register(10, -20, -64, 0, List.of(), t0 + 10_000_000_000L));
+        var h2 = idx.get(10, -20, t0 + 10_000_000_000L);
+        assertNotNull(h2);
+        assertEquals(-64, h2.minY());
+        assertEquals(0, h2.maxY());
+
+        // After TTL expiry, hint is pruned and index returns to empty fast-exit state
+        assertNull(idx.get(10, -20, t0 + 10_000_000_000L + UndergroundHintIndex.HINT_TTL_NS + 1L));
+        assertTrue(idx.isEmpty());
+    }
+
+    @Test void chunkBorderIndexSpilloverAndCoherentFastPaths() {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+        var border = new ChunkBorderIndex();
+
+        // 1. Spillover record & consume (air ignored, non-air preserved, consumed once)
+        var leaves = net.minecraft.world.level.block.Blocks.OAK_LEAVES.defaultBlockState();
+        var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+        border.recordSpillover(5, 6, 1, 80, 2, air);
+        border.recordSpillover(5, 6, 1, 80, 2, leaves);
+        var taken = border.takeSpillover(5, 6);
+        assertNotNull(taken);
+        assertEquals(1, taken.size());
+        assertEquals(1, taken.getFirst().x());
+        assertEquals(80, taken.getFirst().y());
+        assertEquals(2, taken.getFirst().z());
+        assertSame(leaves, taken.getFirst().state());
+        assertNull(border.takeSpillover(5, 6));
+
+        // 2. Coherent void neighbor detection (>= 2 cardinal neighbors)
+        assertFalse(border.hasCoherentVoidNeighbors(10, 10));
+        border.publishSynthetic(10, 9, null, 24, ChunkBorderIndex.TAG_VOID, null);
+        assertFalse(border.hasCoherentVoidNeighbors(10, 10));
+        border.publishSynthetic(11, 10, null, 24, ChunkBorderIndex.TAG_VOID, null);
+        assertTrue(border.hasCoherentVoidNeighbors(10, 10));
+
+        // 3. Coherent deep-ocean neighbor biome prediction (>= 2 matching cardinal neighbors)
+        var snap = new SkyChunkEncoder.Snapshot(24);
+        var layer = new DataLayer();
+        layer.set(0, 5, 7, 14);   // West face (x=0)
+        layer.set(15, 5, 7, 12);  // East face (x=15)
+        layer.set(3, 5, 0, 1);    // Level 1 does not propagate across border -> excluded
+        snap.block[3] = layer;    // section index 2
+        border.publishSynthetic(20, 20, snap, 24, ChunkBorderIndex.TAG_NORMAL, null);
+        var sum = border.get(20, 20);
+        assertNotNull(sum);
+        assertNull(sum.lightOnFace(ChunkBorderIndex.DIR_N));
+        assertNotNull(sum.lightOnFace(ChunkBorderIndex.DIR_W));
+        assertEquals(1, sum.lightOnFace(ChunkBorderIndex.DIR_W).length);
+        assertNotNull(sum.lightOnFace(ChunkBorderIndex.DIR_E));
+        assertEquals(1, sum.lightOnFace(ChunkBorderIndex.DIR_E).length);
+    }
+
+    @Test void undergroundHintIndexWavefrontHopPreservesMinHopAndDirection() {
+        var idx = new UndergroundHintIndex();
+        long t0 = 5_000_000_000L;
+        assertTrue(idx.register(3, 4, -48, -16, List.of(), 2, 1, 0, t0));
+        var h1 = idx.get(3, 4, t0 + 10);
+        assertNotNull(h1);
+        assertEquals(2, h1.hop());
+        assertEquals(1, h1.dirX());
+        assertEquals(0, h1.dirZ());
+
+        // Merging a closer hop (hop=1) updates min hop while keeping direction
+        assertTrue(idx.register(3, 4, -64, -16, List.of(), 1, 0, -1, t0 + 20));
+        var h2 = idx.get(3, 4, t0 + 30);
+        assertNotNull(h2);
+        assertEquals(1, h2.hop());
+        assertEquals(-64, h2.minY());
+    }
+
+    @Test void snapshotResetAndSyntheticLightSkipZeroCheckWork() {
+        var snap = new SkyChunkEncoder.Snapshot(4);
+        snap.synthetic = true;
+        snap.stripped = true;
+        snap.sky[1] = new DataLayer(new byte[2048]);
+        snap.heights.put(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, new long[37]);
+
+        // skipZeroCheck=true avoids 2048-byte zero scan for synthetic layers
+        var mask = new BitSet();
+        var dark = new BitSet();
+        var out = new ArrayList<byte[]>();
+        SkyChunkEncoder.lights(snap.sky, mask, dark, out, true);
+        assertTrue(mask.get(1));
+        assertFalse(dark.get(1));
+        assertEquals(1, out.size());
+
+        // reset() clears all reusable fields cleanly
+        snap.reset();
+        assertFalse(snap.synthetic);
+        assertFalse(snap.stripped);
+        assertNull(snap.sky[1]);
+        assertTrue(snap.heights.isEmpty());
+        assertFalse(SyntheticStructureCache.needsBeardifier(List.of()));
     }
 }

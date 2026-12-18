@@ -114,6 +114,7 @@ public final class HorizonPacer {
     }
 
     static final int GLOBAL_CLAIM_BATCH = 32 * 1024;
+    static final long SYNTHETIC_LOW_HEADROOM_BYTES = 16 * 1024L;
     private final SkyHorizons plugin;
     private LocalBudget personal;
     private int claimedGlobal;
@@ -211,11 +212,10 @@ public final class HorizonPacer {
                 claimedGlobal = 0;
             }
             if (!view.sent.isEmpty()) {
-                var path = (direct != null && world != null && world.encoder.forgetPrefix != null)
-                    ? direct.target(world.encoder.empty.threshold()) : null;
-                byte[] prefix = path != null
-                    ? (direct.isPreframed() ? world.encoder.forgetFramedPrefix : world.encoder.forgetPrefix) : null;
-                for (var it = view.sent.keySet().iterator(); it.hasNext();) unload(ctx, path, prefix, it.nextLong());
+                unloadScratch.clear();
+                for (var it = view.sent.keySet().iterator(); it.hasNext();) unloadScratch.add(it.nextLong());
+                unloadPositions(ctx, world, unloadScratch);
+                clearUnloadScratch();
             }
         }
         view.reset(dimension);
@@ -226,7 +226,7 @@ public final class HorizonPacer {
         cursor = 0;
         pullCounter = 0;
         pending.clear();
-        unloadScratch.clear();
+        clearUnloadScratch();
         statSent = statQueue = statRefresh = 0;
         sleepUntil = 0;
     }
@@ -259,7 +259,57 @@ public final class HorizonPacer {
         ctx.write(new ClientboundForgetLevelChunkPacket(new ChunkPos((int) pos, (int) (pos >> 32))));
     }
 
-    void tick(ChannelHandlerContext ctx, ChunkSource world, int x, int z, int distance, int vanilla, double moveDx, double moveDz, FarPlayerTracker farPlayers) {
+    private static final int UNLOAD_BATCH_LIMIT_BYTES = 4096;
+
+    // Coalesces multiple preframed forget-chunk packets into pooled ByteBuf chunks (<= 4 KiB each),
+    // eliminating per-chunk pooled allocator traffic and Netty pipeline write() traversals on bursts.
+    // Non-preframed paths still traverse Varint21LengthFieldPrepender, so they must emit one ByteBuf per packet.
+    private void unloadPositions(ChannelHandlerContext ctx, ChunkSource world, LongArrayList positions) {
+        if (positions.isEmpty()) return;
+        var path = (direct != null && world != null && world.encoder.forgetPrefix != null)
+            ? direct.target(world.encoder.empty.threshold()) : null;
+        boolean preframed = path != null && direct.isPreframed();
+        byte[] prefix = path != null
+            ? (preframed ? world.encoder.forgetFramedPrefix : world.encoder.forgetPrefix) : null;
+        unloadBatch(ctx, path, preframed, prefix, positions);
+    }
+
+    private void clearUnloadScratch() {
+        unloadScratch.clear();
+        if (unloadScratch.elements().length > 256) unloadScratch.trim(128);
+    }
+
+    public static void unloadBatch(ChannelHandlerContext ctx, ChannelHandlerContext directTarget,
+                                   boolean preframed, byte[] forgetPrefix, LongArrayList positions) {
+        int count = positions.size();
+        if (count == 0) return;
+        if (count == 1 || !preframed || directTarget == null || forgetPrefix == null) {
+            for (int i = 0; i < count; i++) {
+                unload(ctx, directTarget, forgetPrefix, positions.getLong(i));
+            }
+            return;
+        }
+        int frameLen = forgetPrefix.length + 8;
+        int maxPerBuf = Math.max(1, UNLOAD_BATCH_LIMIT_BYTES / frameLen);
+        int i = 0;
+        while (i < count) {
+            int batch = Math.min(maxPerBuf, count - i);
+            int totalBytes = batch * frameLen;
+            var buf = ctx.alloc().ioBuffer(totalBytes, totalBytes);
+            try {
+                for (int end = i + batch; i < end; i++) {
+                    buf.writeBytes(forgetPrefix);
+                    buf.writeLong(positions.getLong(i));
+                }
+                directTarget.write(buf);
+            } catch (Throwable t) {
+                buf.release();
+                throw t;
+            }
+        }
+    }
+
+    void tick(ChannelHandlerContext ctx, ChunkSource world, int x, int z, int playerBlockX, int playerBlockY, int playerBlockZ, int distance, int vanilla, double moveDx, double moveDz, FarPlayerTracker farPlayers) {
         lastX = x;
         lastZ = z;
         lastDistance = distance;
@@ -289,11 +339,7 @@ public final class HorizonPacer {
             view.move(x, z, distance, vanilla);
             if (source == null) world.watch(view);
             source = world;
-
-            var unloadPath = (!view.sent.isEmpty() && direct != null && world.encoder.forgetPrefix != null)
-                ? direct.target(world.encoder.empty.threshold()) : null;
-            byte[] forgetPrefix = unloadPath != null
-                ? (direct.isPreframed() ? world.encoder.forgetFramedPrefix : world.encoder.forgetPrefix) : null;
+            world.enqueueUndergroundScan(playerBlockX, playerBlockY, playerBlockZ, vanilla, distance);
 
             int retainRadius = distance + ChunkOrder.UNLOAD_MARGIN;
             if (incremental) {
@@ -320,7 +366,6 @@ public final class HorizonPacer {
                             long pos = key(px, pz);
                             if (hasPending) pending.remove(pos);
                             if (hasSent && view.sent.remove(pos) != Long.MIN_VALUE) {
-                                unload(ctx, unloadPath, forgetPrefix, pos);
                                 unloadScratch.add(pos);
                             }
                         }
@@ -359,7 +404,6 @@ public final class HorizonPacer {
                     for (var it = view.sent.keySet().iterator(); it.hasNext();) {
                         long pos = it.nextLong();
                         if (!ChunkOrder.within((int) pos - x, (int) (pos >> 32) - z, retainRadius)) {
-                            unload(ctx, unloadPath, forgetPrefix, pos);
                             unloadScratch.add(pos);
                             it.remove();
                         }
@@ -372,8 +416,9 @@ public final class HorizonPacer {
             }
 
             if (!unloadScratch.isEmpty()) {
+                unloadPositions(ctx, world, unloadScratch);
                 view.removeExactSentBatch(unloadScratch);
-                unloadScratch.clear();
+                clearUnloadScratch();
                 needsFlush = true;
                 if (farPlayers != null && farPlayers.hasActiveReplicas()) {
                     farPlayers.evictWithoutChunk(ctx, chunkLoaded);
@@ -481,6 +526,7 @@ public final class HorizonPacer {
         byte[] forgetPrefix = preframed ? encoder.forgetFramedPrefix : encoder.forgetPrefix;
         var it = view.queue.long2ObjectEntrySet().fastIterator();
         while (remaining > 0 && it.hasNext()) {
+            if (!channel.isWritable()) break;
             var entry = it.next();
             var future = entry.getValue();
             if (!future.isDone()) continue;
@@ -506,6 +552,10 @@ public final class HorizonPacer {
                 if (prepared == null) break;
                 entry.setValue(prepared);
                 remaining--;
+                continue;
+            }
+            if (sent > 0 && frame.fingerprint() == ChunkFrame.SYNTHETIC
+                && channel.bytesBeforeUnwritable() < SYNTHETIC_LOW_HEADROOM_BYTES) {
                 continue;
             }
             int bytes = target == null ? frame.bytes()

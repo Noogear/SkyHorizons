@@ -35,6 +35,26 @@ public final class RegionPresenceIndex {
             return (present[slot >> 6] & bit) == 0 ? State.EMPTY : State.PRESENT;
         }
 
+        // Builds a complete 1024-chunk presence mask directly from a 4 KiB Anvil header using 16 word stores.
+        static Mask fromHeader(ByteBuffer table, long bytes) {
+            var result = new Mask();
+            Arrays.fill(result.known, -1L);
+            long[] present = result.present;
+            for (int w = 0; w < 16; w++) {
+                long word = 0L;
+                for (int b = 0; b < 64; b++) {
+                    int value = table.getInt();
+                    if (value != 0) {
+                        int offset = value >>> 8, length = value & 255;
+                        if (offset < 2 || length == 0 || (offset + length - 1) * 4096L >= bytes) return null;
+                        word |= 1L << b;
+                    }
+                }
+                present[w] = word;
+            }
+            return result;
+        }
+
         // Emits packed chunk coordinates whose known presence bit flipped between two region headers.
         void diff(Mask next, int rx, int rz, LongConsumer onChange) {
             int baseX = rx << 5, baseZ = rz << 5;
@@ -51,6 +71,7 @@ public final class RegionPresenceIndex {
     }
 
     private static final Mask MISSING = new Mask();
+    private static final ThreadLocal<ByteBuffer> HEADER_BUFFER = ThreadLocal.withInitial(() -> ByteBuffer.allocate(4096));
     static { Arrays.fill(MISSING.known, -1L); }
 
     private static final class Entry {
@@ -153,17 +174,11 @@ public final class RegionPresenceIndex {
         try (var file = FileChannel.open(path, StandardOpenOption.READ)) {
             long bytes = file.size();
             if (bytes < 8192) return null;
-            var table = ByteBuffer.allocate(4096);
+            var table = HEADER_BUFFER.get();
+            table.clear();
             while (table.hasRemaining()) if (file.read(table) <= 0) return null;
             table.flip();
-            var result = new Mask();
-            for (int i = 0; i < 1024; i++) {
-                int value = table.getInt();
-                int offset = value >>> 8, length = value & 255;
-                if (value != 0 && (offset < 2 || length == 0 || (offset + length - 1) * 4096L >= bytes)) return null;
-                result.set(i, i >> 5, value != 0);
-            }
-            return result;
+            return Mask.fromHeader(table, bytes);
         } catch (NoSuchFileException e) {
             // Only recognize an absent region in a confirmed Anvil directory.
             try (var files = Files.newDirectoryStream(dir, "r.*.*.mca")) {

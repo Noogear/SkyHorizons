@@ -35,6 +35,8 @@ public final class ChunkView {
     private volatile boolean hasInbox;
     volatile boolean woken;
     volatile int x, z, radius = -1, retainRadius = -1;
+    public int centerX() { return x; }
+    public int centerZ() { return z; }
     int inner;
 
     boolean inLoadRadius(long pos) {
@@ -66,6 +68,15 @@ public final class ChunkView {
             if (!inRetainRadius(pos) || nativeChunks.contains(pos)) return false;
             long fp = sent.get(pos);
             return fp != Long.MIN_VALUE && fp != ChunkFrame.NATIVE;
+        }
+    }
+
+    public boolean hasDeliveredRealHorizon(long pos) {
+        if (!inRetainRadius(pos)) return false;
+        synchronized (this) {
+            if (!inRetainRadius(pos) || nativeChunks.contains(pos)) return false;
+            long fp = sent.get(pos);
+            return fp != Long.MIN_VALUE && fp != ChunkFrame.NATIVE && fp != ChunkFrame.SYNTHETIC;
         }
     }
 

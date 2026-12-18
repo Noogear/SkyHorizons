@@ -59,10 +59,12 @@ public final class SkyHorizons extends JavaPlugin {
     public boolean isStopped() { return stopped; }
     private PermissionTracker permissions;
     public final Semaphore slots = new Semaphore(256);
+    public final Semaphore lightLoads = new Semaphore(2);
     public final LongAdder directSends = new LongAdder();
     public final LongAdder fallbackSends = new LongAdder();
     public final LongAdder airSends = new LongAdder();
     public final LongAdder realSends = new LongAdder();
+    public final LongAdder synthGenerated = new LongAdder();
     public final LongAdder wireBytes = new LongAdder();
     private long startedAtNanos;
     public final LongAdder dedupedInvalidates = new LongAdder();
@@ -70,7 +72,7 @@ public final class SkyHorizons extends JavaPlugin {
     public volatile Settings settings;
     public volatile FrameCache cache;
     public volatile HorizonPacer.Budget global;
-    public ExecutorService workers, io;
+    public ExecutorService workers, io, synthesizers;
     public HorizonCoordinator coordinator;
 
     // Public API for skyblock plugins / FAWE scripts to force immediate refresh of modified chunks.
@@ -110,6 +112,11 @@ public final class SkyHorizons extends JavaPlugin {
             Thread.ofPlatform().daemon().name("SkyHorizons-encoder-", 0)
                 .priority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1)).factory());
         io = Executors.newVirtualThreadPerTaskExecutor();
+        int synthCount = Math.min(settings.unloadedChunks().synthesizerWorkers(), Math.max(1, processors - 1));
+        synthesizers = new ThreadPoolExecutor(synthCount, synthCount, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(256),
+            Thread.ofPlatform().daemon().name("SkyHorizons-synth-", 0)
+                .priority(Thread.MIN_PRIORITY).factory());
         coordinator = new HorizonCoordinator(worlds::values, settings.deltaIntervalTicks() * 50_000_000L, getLogger());
 
         permissions = new PermissionTracker(this, this::markPermissionDirty, this::markAllPermissionsDirty);
@@ -141,6 +148,14 @@ public final class SkyHorizons extends JavaPlugin {
             workers.shutdownNow();
             try {
                 workers.awaitTermination(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (synthesizers != null) {
+            synthesizers.shutdownNow();
+            try {
+                synthesizers.awaitTermination(1, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
@@ -219,7 +234,11 @@ public final class SkyHorizons extends JavaPlugin {
                 }
             });
             getLogger().info("Horizon ready in " + world.getName()
-                + (source.encoder.hasAntiXray() ? " (anti-xray active)" : ""));
+                + (source.encoder.hasAntiXray() ? " (anti-xray active)" : "")
+                + (source.synthesizerStrategy() != dev.skyhorizons.chunk.SurfaceSynthesizer.Strategy.DISABLED
+                    ? " (unloaded=" + settings.unloadedChunks().mode().name().toLowerCase()
+                      + ", synth=" + source.synthesizerStrategy().name() + ")"
+                    : ""));
         } catch (RuntimeException | LinkageError e) {
             getLogger().log(Level.SEVERE, "Native view only in " + world.getName(), e);
         }
@@ -266,7 +285,7 @@ public final class SkyHorizons extends JavaPlugin {
         final ChunkSource initialSource = worlds.get(initialLevel);
         final int initialDistance = permitted(player);
         final int initialVanilla = Math.max(2, PlatformHooks.get().getSendViewDistance(handle));
-        final double initX = handle.getX(), initZ = handle.getZ();
+        final double initX = handle.getX(), initY = handle.getY(), initZ = handle.getZ();
         dirtyFlag.set(false);
         if (settings.farPlayers().enabled()) {
             farPlayers.update(handle);
@@ -276,7 +295,7 @@ public final class SkyHorizons extends JavaPlugin {
             var bridge = bridges.get(channel);
             if (bridge != null) {
                 bridge.joined();
-                bridge.bindSession(uuid, handle.getId(), initialLevel, initialSource, initX, initZ, initialDistance, initialVanilla);
+                bridge.bindSession(uuid, handle.getId(), initialLevel, initialSource, initX, initY, initZ, initialDistance, initialVanilla);
             }
         });
         // Adaptive entity sampler: 5-tick fast path when far-players enabled, 20-tick low-frequency path when disabled.
@@ -338,14 +357,14 @@ public final class SkyHorizons extends JavaPlugin {
         ChunkSource source = worlds.get(level);
         int dist = permitted(player);
         int vanilla = Math.max(2, PlatformHooks.get().getSendViewDistance(handle));
-        double px = handle.getX(), pz = handle.getZ();
+        double px = handle.getX(), py = handle.getY(), pz = handle.getZ();
         if (settings.farPlayers().enabled()) {
             farPlayers.update(handle);
         }
         channel.eventLoop().execute(() -> {
             var bridge = bridges.get(channel);
             if (bridge != null && !bridge.isRemoved()) {
-                bridge.updateSessionWorld(level, source, px, pz, dist, vanilla);
+                bridge.updateSessionWorld(level, source, px, py, pz, dist, vanilla);
             }
         });
     }

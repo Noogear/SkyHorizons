@@ -21,6 +21,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.CraftWorld;
 
@@ -51,6 +52,7 @@ public final class ChunkSource {
         }
     }
 
+
     private final Object watcherLock = new Object();
     private final ObjectOpenHashSet<ChunkView> watchers = new ObjectOpenHashSet<>();
     private volatile ChunkView[] watcherSnapshot = EMPTY_WATCHERS;
@@ -63,6 +65,8 @@ public final class ChunkSource {
     private volatile long invalidationSeq;
     private final RegionPresenceIndex index;
     private final SlimeStorage slime;
+    private final UndergroundHintIndex undergroundHints = new UndergroundHintIndex();
+    private final SurfaceSynthesizer synthesizer;
     private final DirtyPolicy dirtyPolicy;
     private final BlockDeltaBuffer deltaBuffer;
     private final boolean deltaEnabled;
@@ -80,10 +84,11 @@ public final class ChunkSource {
     }
     private static final CompletableFuture<ChunkFrame> SKIP = CompletableFuture.completedFuture(null);
 
-    // Packs lightPending/unsavedLive into CompletableFuture's existing 4-byte alignment padding (0 extra bytes/allocs).
     private static final class ChunkFuture extends CompletableFuture<ChunkFrame> {
         boolean lightPending;
         boolean unsavedLive;
+        boolean synthetic;
+        Semaphore lightPermit;
     }
     private final CompletableFuture<ChunkFrame> air;
     private long captureWindowStart;
@@ -106,6 +111,12 @@ public final class ChunkSource {
         slime = SlimeStorage.find(world.getName());
         index = new RegionPresenceIndex(slime == null ? world.getWorldPath().resolve("region") : null, plugin.io,
             pos -> enqueueInvalidateFromDisk((int) pos, (int) (pos >> 32)));
+        var unloadedCfg = plugin.settings.unloadedChunks();
+        synthesizer = new SurfaceSynthesizer(level, encoder, unloadedCfg.mode().synthesizes(), unloadedCfg.structures(), unloadedCfg.trees(), undergroundHints, this::upgradeSyntheticForUnderground);
+    }
+
+    public SurfaceSynthesizer.Strategy synthesizerStrategy() {
+        return synthesizer.strategy();
     }
 
     public void watch(ChunkView view) {
@@ -179,6 +190,31 @@ public final class ChunkSource {
         plugin.coordinator.submit(() -> invalidateFromDisk(x, z));
     }
 
+    public void enqueueUndergroundScan(int bx, int by, int bz, int vanillaRadius, int horizonRadius) {
+        if (closed || !synthesizer.isActive()) return;
+        plugin.coordinator.submit(() -> {
+            if (closed) return;
+            undergroundHints.scanAroundPlayer(level, synthesizer.supportsUndergroundHints(), bx, by, bz, vanillaRadius, horizonRadius, this::upgradeSyntheticForUnderground);
+        });
+    }
+
+    private synchronized void upgradeSyntheticForUnderground(long pos) {
+        if (closed) return;
+        long now = System.nanoTime();
+        CompletableFuture<ChunkFrame> cached = plugin.cache.peekDirect(cacheTable, pos, now);
+        ChunkFrame frame = (cached != null && cached.isDone()) ? cached.getNow(null) : null;
+        if (frame != null && frame.fingerprint() == ChunkFrame.SYNTHETIC) {
+            plugin.cache.removeDirect(cacheTable, pos);
+            scheduleWatchers(pos, now);
+            return;
+        }
+        var job = jobs.get(pos);
+        if (job instanceof ChunkFuture cf && cf.synthetic) {
+            inFlightDirtyDeadline.put(pos, now);
+            scheduleWatchers(pos, now);
+        }
+    }
+
     public synchronized void changed(int x, int z, boolean immediate, boolean present) {
         if (closed) return;
         long pos = HorizonPacer.key(x, z);
@@ -194,16 +230,14 @@ public final class ChunkSource {
             var job = jobs.remove(pos);
             if (job != null) job.complete(null);
             invalidationSeq++;
-        plugin.cache.removeDirect(cacheTable, pos);
+            plugin.cache.removeDirect(cacheTable, pos);
         } else if (!hasHorizonWatcher(pos)) {
-            // No player is currently viewing this chunk in horizon range: lazily drop cache with zero rebuild cost.
             dirtyPolicy.clear(pos);
             deltaBuffer.discard(pos);
             if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, now);
             invalidationSeq++;
-        plugin.cache.removeDirect(cacheTable, pos);
+            plugin.cache.removeDirect(cacheTable, pos);
         } else {
-            // Two-state fixed refresh interval (cold / hot); continuous edits do not cancel in-flight jobs.
             long deadline = dirtyPolicy.onDirty(pos, now);
             if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, deadline);
             plugin.cache.expireAtDirect(cacheTable, pos, deadline);
@@ -243,7 +277,6 @@ public final class ChunkSource {
 
     private record Dispatch(BlockDeltaBuffer.Batch batch, List<ChunkView> targets) {}
 
-    // 100% off-main-thread delta synthesis and dispatch: zero RegionScheduler / GlobalRegionScheduler hops.
     public void flushDeltas() {
         if (closed || !deltaEnabled) return;
         List<Dispatch> dispatches;
@@ -272,7 +305,7 @@ public final class ChunkSource {
                 }
                 List<ChunkView> targets = new ArrayList<>(views.length);
                 for (var view : views) {
-                    if (view.deltaSink != null && view.hasDeliveredHorizon(pos)) targets.add(view);
+                    if (view.deltaSink != null && view.hasDeliveredRealHorizon(pos)) targets.add(view);
                 }
                 if (!targets.isEmpty()) dispatches.add(new Dispatch(batch, targets));
             }
@@ -304,12 +337,11 @@ public final class ChunkSource {
             if (packets.isEmpty()) continue;
             for (var view : targets) {
                 var sink = view.deltaSink;
-                if (sink != null && view.hasDeliveredHorizon(pos)) sink.send(pos, packets);
+                if (sink != null && view.hasDeliveredRealHorizon(pos)) sink.send(pos, packets);
             }
         }
     }
 
-    // Coalesces burst per-player chunk resend packets within 1 server tick (50ms).
     synchronized boolean invalidateFromNetwork(int x, int z) {
         if (closed) return false;
         long pos = HorizonPacer.key(x, z);
@@ -325,7 +357,6 @@ public final class ChunkSource {
         return true;
     }
 
-    // Coalesces burst per-player, per-section block update packets within 250ms.
     synchronized boolean dirtyFromNetwork(int x, int z) {
         if (closed) return false;
         long pos = HorizonPacer.key(x, z);
@@ -345,7 +376,6 @@ public final class ChunkSource {
         map.long2LongEntrySet().removeIf(e -> now - e.getLongValue() > maxAge);
     }
 
-    // Immediate thread-safe invalidation for bulk/external edits (island paste/reset, chunk resends, explosions, API).
     public synchronized void invalidate(int x, int z) {
         if (closed) return;
         long pos = HorizonPacer.key(x, z);
@@ -363,7 +393,6 @@ public final class ChunkSource {
         for (var view : watcherSnapshot) view.schedule(pos, now);
     }
 
-    // Triggered by RegionPresenceIndex when an offline .mca header changes (does not overwrite fresh mask).
     synchronized void invalidateFromDisk(int x, int z) {
         if (closed) return;
         long pos = HorizonPacer.key(x, z);
@@ -396,7 +425,6 @@ public final class ChunkSource {
         plugin.cache.clearDirect(cacheTable);
     }
 
-    // Wait-free FrameCache fast-path before acquiring ChunkSource monitor on misses.
     public CompletableFuture<ChunkFrame> request(long pos, long now) {
         if (closed) return null;
         var fastCached = plugin.cache.getDirect(cacheTable, pos, now);
@@ -436,15 +464,17 @@ public final class ChunkSource {
                     capturesInWindow++;
                     useLiveCapture = true;
                 } else if (canSpilloverToDisk(liveChunk, pos, x, z, now)) {
-                    // Clean loaded/force-loaded chunk spills over to async disk I/O to prevent HOL blocking.
                     useLiveCapture = false;
                 } else {
                     return null;
                 }
             } else {
                 var state = index.get(x, z, now);
-                if (state == RegionPresenceIndex.State.EMPTY) return air;
-                if (state == RegionPresenceIndex.State.UNKNOWN && index.probing(x, z)) return null;
+                if (state == RegionPresenceIndex.State.EMPTY) {
+                    if (!synthesizer.isActive()) return air;
+                } else if (state == RegionPresenceIndex.State.UNKNOWN && index.probing(x, z)) {
+                    return null;
+                }
             }
             if (!plugin.slots.tryAcquire()) {
                 if (useLiveCapture) capturesInWindow--;
@@ -455,6 +485,7 @@ public final class ChunkSource {
             jobs.put(pos, future);
             final boolean trackEmptyLoaded = loaded;
             future.orTimeout(10, TimeUnit.SECONDS).whenComplete((frame, error) -> {
+                releaseLightPermit(future);
                 plugin.slots.release();
                 long completionNow;
                 long pendingDeadline;
@@ -484,7 +515,8 @@ public final class ChunkSource {
                         }
                     } else if (frame != null) {
                         if (!dirtyDuringFlight) {
-                            doObserve = true;
+                            // Synthetic frames do not exist on disk; never mark them PRESENT in RegionPresenceIndex.
+                            doObserve = !future.synthetic;
                             if (frame == encoder.empty && trackEmptyLoaded) {
                                 if (knownEmptyLoaded.size() > 16384) knownEmptyLoaded.clear();
                                 knownEmptyLoaded.add(pos);
@@ -493,9 +525,11 @@ public final class ChunkSource {
                         doCachePut = frame != encoder.empty && (!dirtyDuringFlight || watched);
                     }
                 }
-                // Run cross-component side effects outside ChunkSource monitor to eliminate nested lock contention.
                 if (watched) scheduleWatchers(pos, pendingDeadline);
                 if (doObserve) index.observe(x, z, frame != encoder.empty, completionNow);
+                if (future.synthetic && frame != null && frame != encoder.empty && !dirtyDuringFlight && !closed) {
+                    plugin.synthGenerated.increment();
+                }
                 if (doCachePut && !closed) {
                     long cacheDeadline = pendingDeadline;
                     if (!dirtyDuringFlight && future.unsavedLive) {
@@ -510,25 +544,9 @@ public final class ChunkSource {
             });
             try {
                 if (useLiveCapture) {
-                    Bukkit.getRegionScheduler().execute(plugin, level.getWorld(), x, z, () -> {
-                        if (future.isDone()) return;
-                        try {
-                            var chunk = level.moonrise$getFullChunkIfLoaded(x, z);
-                            if (chunk == null) future.complete(null);
-                            else if (!chunk.isLightCorrect()) {
-                                future.lightPending = true;
-                                future.complete(null);
-                            } else if (SkyChunkEncoder.allAir(chunk)) {
-                                future.complete(encoder.empty);
-                            } else {
-                                future.unsavedLive = chunk.isUnsaved();
-                                var snapshot = encoder.capture(chunk, x, z);
-                                encode(future, () -> encoder.pack(x, z, snapshot, false));
-                            }
-                        } catch (RuntimeException | LinkageError e) {
-                            future.completeExceptionally(e);
-                        }
-                    });
+                    captureLiveOnRegion(x, z, future);
+                } else if (!loaded && synthesizer.isActive() && index.get(x, z, now) == RegionPresenceIndex.State.EMPTY) {
+                    synthesizeAsync(x, z, future);
                 } else if (slime != null) {
                     encode(future, () -> {
                         var tag = slime.read(x, z, level.getMinSectionY(), level.getSectionsCount());
@@ -538,8 +556,12 @@ public final class ChunkSource {
                     MoonriseRegionFileIO.loadDataAsync(level, x, z, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA,
                         (tag, error) -> {
                             if (error != null) future.completeExceptionally(error);
-                            else if (tag == null) future.complete(encoder.empty);
-                            else encode(future, () -> encoder.disk(x, z, tag));
+                            else if (tag == null) {
+                                if (synthesizer.isActive()) synthesizeAsync(x, z, future);
+                                else future.complete(encoder.empty);
+                            } else {
+                                encodeDiskOrRelight(x, z, tag, future);
+                            }
                         }, false, Priority.LOW);
                 }
             } catch (RuntimeException | LinkageError e) {
@@ -547,6 +569,120 @@ public final class ChunkSource {
             }
             return future;
         }
+    }
+
+    private boolean tryAttachLightPermit(ChunkFuture future) {
+        Semaphore sem = plugin.lightLoads;
+        if (!sem.tryAcquire()) return false;
+        synchronized (future) {
+            if (future.isDone() || closed) {
+                sem.release();
+                return false;
+            }
+            future.lightPermit = sem;
+            return true;
+        }
+    }
+
+    private static void releaseLightPermit(ChunkFuture future) {
+        Semaphore sem;
+        synchronized (future) {
+            sem = future.lightPermit;
+            future.lightPermit = null;
+        }
+        if (sem != null) sem.release();
+    }
+
+    private void captureLiveOnRegion(int x, int z, ChunkFuture future) {
+        if (closed || future.isDone()) return;
+        Bukkit.getRegionScheduler().execute(plugin, level.getWorld(), x, z, () -> {
+            if (future.isDone()) return;
+            try {
+                var chunk = level.moonrise$getFullChunkIfLoaded(x, z);
+                if (chunk == null) future.complete(null);
+                else if (!chunk.isLightCorrect()) {
+                    future.lightPending = true;
+                    future.complete(null);
+                } else if (SkyChunkEncoder.allAir(chunk)) {
+                    future.complete(encoder.empty);
+                } else {
+                    future.unsavedLive = chunk.isUnsaved();
+                    var snapshot = encoder.capture(chunk, x, z);
+                    encode(future, () -> encoder.pack(x, z, snapshot, false));
+                }
+            } catch (RuntimeException | LinkageError e) {
+                future.completeExceptionally(e);
+            }
+        });
+    }
+
+    private void encodeDiskOrRelight(int x, int z, net.minecraft.nbt.CompoundTag tag, ChunkFuture future) {
+        if (closed || future.isDone()) return;
+        try {
+            plugin.workers.execute(() -> {
+                if (closed || future.isDone()) return;
+                try {
+                    var res = encoder.diskResult(x, z, tag);
+                    switch (res.status()) {
+                        case OK -> future.complete(res.frame());
+                        case NEEDS_LIGHT -> recoverLight(x, z, future);
+                        case UNAVAILABLE -> future.complete(null);
+                    }
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            future.completeExceptionally(e);
+        }
+    }
+
+    // Only verified FULL chunks missing valid disk lighting reach this point; Priority.LOWER avoids competing with live chunks.
+    private void recoverLight(int x, int z, ChunkFuture future) {
+        if (closed || future.isDone() || !tryAttachLightPermit(future)) {
+            future.lightPending = true;
+            future.complete(null);
+            return;
+        }
+        try {
+            level.moonrise$getChunkTaskScheduler().scheduleChunkLoad(
+                x, z, ChunkStatus.LIGHT, true, Priority.LOWER,
+                chunk -> {
+                    if (closed || future.isDone()) {
+                        releaseLightPermit(future);
+                        return;
+                    }
+                    try {
+                        if (chunk == null || !chunk.isLightCorrect()) {
+                            releaseLightPermit(future);
+                            future.lightPending = true;
+                            future.complete(null);
+                        } else if (chunk instanceof LevelChunk) {
+                            releaseLightPermit(future);
+                            captureLiveOnRegion(x, z, future);
+                        } else if (SkyChunkEncoder.allAir(chunk)) {
+                            releaseLightPermit(future);
+                            future.complete(encoder.empty);
+                        } else {
+                            var snap = encoder.capture(chunk, x, z);
+                            releaseLightPermit(future);
+                            encode(future, () -> encoder.pack(x, z, snap, false));
+                        }
+                    } catch (RuntimeException | LinkageError e) {
+                        releaseLightPermit(future);
+                        future.completeExceptionally(e);
+                    }
+                }
+            );
+        } catch (RuntimeException | LinkageError e) {
+            releaseLightPermit(future);
+            future.completeExceptionally(e);
+        }
+    }
+
+    public synchronized long retryDeadline(long pos, long now) {
+        long stored = retry.get(pos);
+        return stored != Long.MIN_VALUE && stored - now > 0L ? stored : now + RETRY;
     }
 
     public CompletableFuture<ChunkFrame> prepareLegacy(long pos) {
@@ -563,9 +699,22 @@ public final class ChunkSource {
         return slime != null || index.get(x, z, now) == RegionPresenceIndex.State.PRESENT;
     }
 
-    public synchronized long retryDeadline(long pos, long now) {
-        long stored = retry.get(pos);
-        return stored != Long.MIN_VALUE && stored - now > 0L ? stored : now + RETRY;
+
+    private void synthesizeAsync(int x, int z, ChunkFuture future) {
+        if (closed || future.isDone()) return;
+        future.synthetic = true;
+        try {
+            plugin.synthesizers.execute(() -> {
+                if (closed || future.isDone()) return;
+                try {
+                    future.complete(synthesizer.synthesize(x, z));
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            future.complete(null);
+        }
     }
 
     private void encode(CompletableFuture<ChunkFrame> future, Supplier<ChunkFrame> work) {

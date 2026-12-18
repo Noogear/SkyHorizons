@@ -54,7 +54,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
     private volatile UUID sessionWorldUid;
     private volatile int permittedDistance;
     private volatile int vanillaSendDistance = 2;
-    private double playerX, playerZ;
+    private double playerX, playerY = 64.0, playerZ;
     private double lastTickX, lastTickZ;
     private boolean hasLastTickPos;
     private ChunkSource lastTickSource;
@@ -97,7 +97,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
     }
 
     public void bindSession(UUID uuid, int entityId, ServerLevel level, ChunkSource source,
-                            double x, double z, int permittedDist, int vanillaDist) {
+                            double x, double y, double z, int permittedDist, int vanillaDist) {
         if (context == null || context.isRemoved()) return;
         this.playerUuid = uuid;
         this.selfEntityId = entityId;
@@ -107,6 +107,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
         this.permittedDistance = permittedDist;
         this.vanillaSendDistance = Math.max(2, vanillaDist);
         this.playerX = x;
+        this.playerY = y;
         this.playerZ = z;
         this.lastTickX = x;
         this.lastTickZ = z;
@@ -122,7 +123,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
     }
 
     public void updateSessionWorld(ServerLevel level, ChunkSource source,
-                                   double x, double z, int permittedDist, int vanillaDist) {
+                                   double x, double y, double z, int permittedDist, int vanillaDist) {
         if (context == null || context.isRemoved()) return;
         this.sessionLevel = level;
         this.sessionSource = source;
@@ -130,6 +131,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
         this.permittedDistance = permittedDist;
         this.vanillaSendDistance = Math.max(2, vanillaDist);
         this.playerX = x;
+        this.playerY = y;
         this.playerZ = z;
         this.hasLastTickPos = false;
         this.lastTickSource = source;
@@ -218,15 +220,28 @@ public final class NativeBridge extends ChannelDuplexHandler {
         return ctx != null && ctx.isRemoved();
     }
 
+    private void triggerVerticalUndergroundScan(double nx, double ny, double nz) {
+        ChunkSource src = sessionSource;
+        if (src == null || src.closed) return;
+        int vanilla = nativeRadius > 0 ? nativeRadius : vanillaSendDistance;
+        int horizonTarget = Math.min(permittedDistance, Math.max(2, client));
+        if (horizonTarget > vanilla) {
+            src.enqueueUndergroundScan(Mth.floor(nx), Mth.floor(ny), Mth.floor(nz), vanilla, horizonTarget);
+        }
+    }
+
     @Override public void channelRead(ChannelHandlerContext ctx, Object msg) {
         if (msg instanceof ServerboundMovePlayerPacket move) {
             if (move.hasPosition()) {
-                double nx = move.getX(playerX), nz = move.getZ(playerZ);
+                double nx = move.getX(playerX), ny = move.getY(playerY), nz = move.getZ(playerZ);
                 if ((Mth.floor(nx) >> 4) != (Mth.floor(playerX) >> 4)
                     || (Mth.floor(nz) >> 4) != (Mth.floor(playerZ) >> 4)) {
                     pacer.wake();
+                } else if ((Mth.floor(ny) >> 4) != (Mth.floor(playerY) >> 4)) {
+                    triggerVerticalUndergroundScan(nx, ny, nz);
                 }
                 playerX = nx;
+                playerY = ny;
                 playerZ = nz;
             }
         } else if (msg instanceof ServerboundPongPacket pong && pacer.link.acknowledge(pong.getId())) {
@@ -240,8 +255,11 @@ public final class NativeBridge extends ChannelDuplexHandler {
                 if ((Mth.floor(vpos.x) >> 4) != (Mth.floor(playerX) >> 4)
                     || (Mth.floor(vpos.z) >> 4) != (Mth.floor(playerZ) >> 4)) {
                     pacer.wake();
+                } else if ((Mth.floor(vpos.y) >> 4) != (Mth.floor(playerY) >> 4)) {
+                    triggerVerticalUndergroundScan(vpos.x, vpos.y, vpos.z);
                 }
                 playerX = vpos.x;
+                playerY = vpos.y;
                 playerZ = vpos.z;
             }
         } else if (msg instanceof ServerboundClientInformationPacket info && info.information().viewDistance() >= 2) {
@@ -341,6 +359,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
             var pos = posPkt.change().position();
             var rel = posPkt.relatives();
             playerX = rel.contains(Relative.X) ? playerX + pos.x : pos.x;
+            playerY = rel.contains(Relative.Y) ? playerY + pos.y : pos.y;
             playerZ = rel.contains(Relative.Z) ? playerZ + pos.z : pos.z;
             pacer.wake();
         } else if (msg instanceof ClientboundSetChunkCacheCenterPacket update) {
@@ -415,7 +434,7 @@ public final class NativeBridge extends ChannelDuplexHandler {
             advertised = radius;
         }
         // Player coordinates may advance before the client receives its new cache center.
-        pacer.tick(context, source, center == null ? x : center.getX(), center == null ? z : center.getZ(), target, nativeRadius, moveDx, moveDz, farPlayers);
+        pacer.tick(context, source, center == null ? x : center.getX(), center == null ? z : center.getZ(), Mth.floor(playerX), Mth.floor(playerY), Mth.floor(playerZ), target, nativeRadius, moveDx, moveDz, farPlayers);
     }
 
     private void recomputeFarMinDist() {

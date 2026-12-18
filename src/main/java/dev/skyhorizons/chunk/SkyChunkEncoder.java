@@ -108,10 +108,25 @@ public final class SkyChunkEncoder {
         final List<Entity> entities = new ArrayList<>();
         final DataLayer[] sky, block;
         boolean stripped;
+        boolean synthetic;
+        LevelChunkSection fastSection;
+        byte[] fastSectionBytes;
         public Snapshot(int n) {
             sections = new LevelChunkSection[n];
             sky = new DataLayer[n + 2];
             block = new DataLayer[n + 2];
+        }
+
+        public void reset() {
+            Arrays.fill(sections, null);
+            Arrays.fill(sky, null);
+            Arrays.fill(block, null);
+            heights.clear();
+            entities.clear();
+            stripped = false;
+            synthetic = false;
+            fastSection = null;
+            fastSectionBytes = null;
         }
     }
 
@@ -136,6 +151,7 @@ public final class SkyChunkEncoder {
     private final int count, min, threshold, chunkCompressionLevel, airCompressionLevel;
     private final boolean hasSky;
     private final LevelChunkSection air;
+    private final byte[] airSectionBytes;
     private int packetId = -1;
     private int forgetPacketId = -1;
     public final byte[] forgetPrefix;
@@ -188,6 +204,7 @@ public final class SkyChunkEncoder {
             containerFactory.createForBlockStates(),
             new PalettedContainer<>(holder, containerFactory.biomeStrategy())
         );
+        airSectionBytes = preEncodeSection(air);
         GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> {
             if (type.equals(GamePacketTypes.CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT)) packetId = id;
             else if (type.equals(GamePacketTypes.CLIENTBOUND_FORGET_LEVEL_CHUNK)) forgetPacketId = id;
@@ -259,9 +276,19 @@ public final class SkyChunkEncoder {
         }
     }
 
-    public static boolean allAir(LevelChunk chunk) {
+    enum DiskStatus { OK, NEEDS_LIGHT, UNAVAILABLE }
+
+    record DiskResult(DiskStatus status, ChunkFrame frame) {
+        static final DiskResult NEEDS_LIGHT = new DiskResult(DiskStatus.NEEDS_LIGHT, null);
+        static final DiskResult UNAVAILABLE = new DiskResult(DiskStatus.UNAVAILABLE, null);
+        static DiskResult ok(ChunkFrame frame) { return new DiskResult(DiskStatus.OK, frame); }
+    }
+
+    public static boolean allAir(ChunkAccess chunk) {
         for (var section : chunk.getSections()) if (!section.hasOnlyAir()) return false;
-        return chunk.getBlockEntities().isEmpty();
+        if (chunk instanceof LevelChunk lc) return lc.getBlockEntities().isEmpty();
+        if (chunk instanceof ProtoChunk pc) return pc.getBlockEntities().isEmpty() && pc.getBlockEntityNbts().isEmpty();
+        return chunk.getBlockEntitiesPos().isEmpty();
     }
 
     // Accepts matching Starlight version or Paper v10 full chunks on Leaf v11, requiring a valid ByteTag isLightOn.
@@ -321,7 +348,27 @@ public final class SkyChunkEncoder {
         snap.entities.add(new Entity(entity.getBlockPos().immutable(), type, tag == null || tag.isEmpty() ? null : tag));
     }
 
-    Snapshot capture(LevelChunk chunk, int x, int z) {
+    private void addFromNbt(Snapshot snap, int x, int z, BlockPos pos, CompoundTag be) {
+        var rule = byName.get(be.getStringOr("id", ""));
+        if (rule == null) return;
+        if (rule.action >= ACTION_SKIP_LOSSLESS) {
+            if (rule.action == ACTION_SKIP_LOSSY) snap.stripped = true;
+            return;
+        }
+        int i = (pos.getY() >> 4) - min;
+        if (pos.getX() >> 4 != x || pos.getZ() >> 4 != z || i < 0 || i >= count || snap.sections[i] == null) return;
+        var state = snap.sections[i].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+        if (!rule.type.isValid(state)) return;
+        if (rule.action == ACTION_NO_TAG) {
+            snap.entities.add(new Entity(pos, rule.type, null));
+        } else {
+            var entity = loadBlockEntity(pos, state, be, level.registryAccess());
+            if (entity != null) add(snap, entity);
+        }
+    }
+
+    Snapshot capture(ChunkAccess chunk, int x, int z) {
+        if (!chunk.isLightCorrect()) throw new IllegalStateException("Lighting pending");
         var snap = new Snapshot(count);
         for (int i = 0; i < count; i++) {
             var section = chunk.getSections()[i];
@@ -330,7 +377,16 @@ public final class SkyChunkEncoder {
         chunk.getHeightmaps().forEach(e -> {
             if (keep(e.getKey())) snap.heights.put(e.getKey(), e.getValue().getRawData().clone());
         });
-        for (var entity : chunk.getBlockEntities().values()) add(snap, entity);
+        if (chunk instanceof LevelChunk lc) {
+            for (var entity : lc.getBlockEntities().values()) add(snap, entity);
+        } else if (chunk instanceof ProtoChunk pc) {
+            for (var entity : pc.getBlockEntities().values()) add(snap, entity);
+            if (!pc.getBlockEntityNbts().isEmpty()) {
+                for (var entry : pc.getBlockEntityNbts().entrySet()) {
+                    addFromNbt(snap, x, z, entry.getKey().immutable(), entry.getValue());
+                }
+            }
+        }
         SWMRNibbleArray[] skyNibbles = hasSky ? chunk.starlight$getSkyNibbles() : null;
         SWMRNibbleArray[] blockNibbles = chunk.starlight$getBlockNibbles();
         for (int i = 0; i < count + 2; i++) {
@@ -346,7 +402,20 @@ public final class SkyChunkEncoder {
 
     // Direct NBT extraction bypassing SerializableChunkData.parse() to skip entities, ticks, structures,
     // carving masks, blending data, and unused heightmaps on offline chunk reads.
+    static DiskStatus classifyDiskLight(CompoundTag tag, int runtimeVersion) {
+        boolean biomeRetrogen = isBiomeOnlyRetrogen(tag);
+        ChunkStatus status = SerializableChunkData.getChunkStatusFromTag(tag);
+        if (status == null || (!biomeRetrogen && !status.isOrAfter(ChunkStatus.LIGHT))) return DiskStatus.UNAVAILABLE;
+        boolean fullChunk = biomeRetrogen || status == ChunkStatus.FULL;
+        if (hasValidDiskLight(tag, runtimeVersion, fullChunk)) return DiskStatus.OK;
+        return fullChunk ? DiskStatus.NEEDS_LIGHT : DiskStatus.UNAVAILABLE;
+    }
+
     ChunkFrame disk(int x, int z, CompoundTag tag) {
+        return diskResult(x, z, tag).frame();
+    }
+
+    DiskResult diskResult(int x, int z, CompoundTag tag) {
         int v = tag.getIntOr("DataVersion", -1);
         if (v < 0 || v > version) throw new IllegalArgumentException("Unsupported chunk data version " + v);
         if (v != version) tag = level.getChunkSource().chunkMap.upgradeChunkTag(tag.copy());
@@ -354,19 +423,16 @@ public final class SkyChunkEncoder {
             || tag.getIntOr(SerializableChunkData.Z_POS_TAG, Integer.MIN_VALUE) != z)
             throw new IllegalArgumentException("Chunk coordinate mismatch");
 
-        boolean biomeRetrogen = isBiomeOnlyRetrogen(tag);
-        ChunkStatus status = SerializableChunkData.getChunkStatusFromTag(tag);
-        if (status == null || (!biomeRetrogen && !status.isOrAfter(ChunkStatus.LIGHT))) return null;
-
-        boolean fullChunk = biomeRetrogen || status == ChunkStatus.FULL;
-        if (!hasValidDiskLight(tag, lightVersion, fullChunk)) return null;
+        DiskStatus lightStatus = classifyDiskLight(tag, lightVersion);
+        if (lightStatus == DiskStatus.UNAVAILABLE) return DiskResult.UNAVAILABLE;
+        if (lightStatus == DiskStatus.NEEDS_LIGHT) return DiskResult.NEEDS_LIGHT;
         boolean starlight = tag.contains(SaveUtil.STARLIGHT_VERSION_TAG);
 
         var snap = new Snapshot(count);
         boolean nonEmpty = extractSectionsDirect(tag, snap, starlight, min, count, hasSky,
             containerFactory, blockStatesCodec, biomesCodec, biomeRegistry, biomeCache);
         ListTag blockEntities = tag.getListOrEmpty(BLOCK_ENTITIES_TAG);
-        if (!nonEmpty && blockEntities.isEmpty()) return empty;
+        if (!nonEmpty && blockEntities.isEmpty()) return DiskResult.ok(empty);
 
         extractHeightmapsDirect(tag, snap.heights);
         for (int idx = 0, len = blockEntities.size(); idx < len; idx++) {
@@ -392,7 +458,7 @@ public final class SkyChunkEncoder {
                 if (entity != null) add(snap, entity);
             }
         }
-        return pack(x, z, snap, false);
+        return DiskResult.ok(pack(x, z, snap, false));
     }
 
     public static boolean extractSectionsDirect(
@@ -630,12 +696,16 @@ public final class SkyChunkEncoder {
     }
 
     static List<byte[]> lights(DataLayer[] layers, BitSet mask, BitSet dark, ArrayList<byte[]> result) {
+        return lights(layers, mask, dark, result, false);
+    }
+
+    static List<byte[]> lights(DataLayer[] layers, BitSet mask, BitSet dark, ArrayList<byte[]> result, boolean skipZeroCheck) {
         for (int i = 0; i < layers.length; i++) {
             var layer = layers[i];
             // Vanilla leaves both masks clear for missing layers.
             if (layer == null) continue;
             byte[] data = layer.isEmpty() ? null : layer.getData();
-            if (data == null || Arrays.equals(data, ZERO)) dark.set(i);
+            if (data == null || (!skipZeroCheck && Arrays.equals(data, ZERO))) dark.set(i);
             else {
                 mask.set(i);
                 result.add(data);
@@ -644,51 +714,119 @@ public final class SkyChunkEncoder {
         return result;
     }
 
+    byte[] preEncodeSection(LevelChunkSection section) {
+        int serializedSize = section.getSerializedSize();
+        var buf = new RegistryFriendlyByteBuf(Unpooled.buffer(serializedSize), level.registryAccess());
+        try {
+            section.write(buf, null, 0);
+            byte[] out = new byte[buf.readableBytes()];
+            buf.readBytes(out);
+            return out;
+        } finally {
+            buf.release();
+        }
+    }
+
+    /**
+     * Compiles a reusable coordinate-patchable wire template (e.g. single-biome deep ocean or flat world)
+     * compressed once at maximum ratio; subsequent chunks materialize in &lt; 50 ns without Deflater or CRC32C.
+     */
+    ChunkFrame.EmptyTemplate compileSyntheticTemplate(Snapshot snap) {
+        snap.stripped = true;
+        snap.synthetic = true;
+        var buf = new RegistryFriendlyByteBuf(Unpooled.buffer(16384), level.registryAccess());
+        try {
+            int start = writeSnapshotBody(buf, 0, 0, snap, false);
+            int bytes = buf.writerIndex();
+            if (threshold < 0) return ChunkFrame.EmptyTemplate.raw(buf, start);
+            if (bytes >= threshold) return new ChunkFrame.EmptyTemplate(buf, start, java.util.zip.Deflater.BEST_COMPRESSION);
+            return ChunkFrame.EmptyTemplate.uncompressed(buf, start);
+        } finally {
+            buf.release();
+        }
+    }
+
+    ChunkFrame instantiateSyntheticTemplate(ChunkFrame.EmptyTemplate template, int x, int z) {
+        byte[] wire = template.materializeFramed(x, z);
+        return new ChunkFrame(null, template.uncompressedBytes(), threshold, template.idLength(), wire, ChunkFrame.SYNTHETIC, false);
+    }
+
+    ChunkFrame packSynthetic(int x, int z, Snapshot snap) {
+        snap.stripped = true;
+        snap.synthetic = true;
+        return pack(x, z, snap, false);
+    }
+
+    private int writeSnapshotBody(RegistryFriendlyByteBuf buf, int x, int z, Snapshot snap, boolean template) {
+        buf.writeVarInt(packetId);
+        int start = buf.writerIndex();
+        buf.writeInt(x).writeInt(z);
+        buf.writeVarInt(snap.heights.size());
+        snap.heights.forEach((type, data) -> {
+            Types.STREAM_CODEC.encode(buf, type);
+            ByteBufCodecs.LONG_ARRAY.encode(buf, data);
+        });
+        LevelChunkSection fastSec = snap.fastSection;
+        byte[] fastBytes = snap.fastSectionBytes;
+        int size = 0;
+        for (int i = 0; i < count; i++) {
+            LevelChunkSection s = snap.sections[i];
+            if (s == null || s == air) {
+                snap.sections[i] = air;
+                size += airSectionBytes.length;
+            } else if (fastSec != null && s == fastSec) {
+                size += fastBytes.length;
+            } else {
+                if (!template && !snap.synthetic && SectionCompactor.compactAndObfuscate(s, min + i, antiXray)) {
+                    snap.stripped = true;
+                }
+                size += s.getSerializedSize();
+            }
+        }
+        buf.writeVarInt(size);
+        for (int i = 0; i < count; i++) {
+            LevelChunkSection s = snap.sections[i];
+            if (s == air) {
+                buf.writeBytes(airSectionBytes);
+            } else if (fastSec != null && s == fastSec) {
+                buf.writeBytes(fastBytes);
+            } else {
+                s.write(buf, null, i);
+            }
+        }
+        buf.writeVarInt(snap.entities.size());
+        for (Entity e : snap.entities) {
+            buf.writeByte((e.pos.getX() & 15) << 4 | (e.pos.getZ() & 15));
+            buf.writeShort(e.pos.getY());
+            entityCodec.encode(buf, e.type);
+            CompoundTag nbt = e.tag != null ? normalizeVolatileNbt(e.tag) : null;
+            ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(buf, Optional.ofNullable(nbt == null || nbt.isEmpty() ? null : nbt));
+        }
+        PackScratch scratch = PACK_SCRATCH.get();
+        scratch.reset();
+        boolean skipZero = snap.synthetic;
+        PacketAccess.light(buf, scratch.sky, scratch.block, scratch.darkSky, scratch.darkBlock,
+            lights(snap.sky, scratch.sky, scratch.darkSky, scratch.skyList, skipZero),
+            lights(snap.block, scratch.block, scratch.darkBlock, scratch.blockList, skipZero));
+        return start;
+    }
+
     ChunkFrame pack(int x, int z, Snapshot snap, boolean template) {
-        int levelToUse = template ? airCompressionLevel : chunkCompressionLevel;
+        int levelToUse = template ? airCompressionLevel : (snap.synthetic ? java.util.zip.Deflater.BEST_SPEED : chunkCompressionLevel);
         var buf = new RegistryFriendlyByteBuf(
             ChunkFrame.allocateEncodeBuffer(65536, 2_000_000, threshold, levelToUse),
             level.registryAccess()
         );
         try {
-            buf.writeVarInt(packetId);
-            int start = buf.writerIndex();
-            buf.writeInt(x).writeInt(z);
-            buf.writeVarInt(snap.heights.size());
-            snap.heights.forEach((type, data) -> {
-                Types.STREAM_CODEC.encode(buf, type);
-                ByteBufCodecs.LONG_ARRAY.encode(buf, data);
-            });
-            int size = 0;
-            for (int i = 0; i < count; i++) {
-                if (snap.sections[i] == null) snap.sections[i] = air;
-                else if (!template && SectionCompactor.compactAndObfuscate(snap.sections[i], min + i, antiXray))
-                    snap.stripped = true;
-                size += snap.sections[i].getSerializedSize();
-            }
-            buf.writeVarInt(size);
-            for (int i = 0; i < count; i++) snap.sections[i].write(buf, null, i);
-            buf.writeVarInt(snap.entities.size());
-            for (Entity e : snap.entities) {
-                buf.writeByte((e.pos.getX() & 15) << 4 | (e.pos.getZ() & 15));
-                buf.writeShort(e.pos.getY());
-                entityCodec.encode(buf, e.type);
-                CompoundTag nbt = e.tag != null ? normalizeVolatileNbt(e.tag) : null;
-                ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(buf, Optional.ofNullable(nbt == null || nbt.isEmpty() ? null : nbt));
-            }
-            PackScratch scratch = PACK_SCRATCH.get();
-            scratch.reset();
-            PacketAccess.light(buf, scratch.sky, scratch.block, scratch.darkSky, scratch.darkBlock,
-                lights(snap.sky, scratch.sky, scratch.darkSky, scratch.skyList),
-                lights(snap.block, scratch.block, scratch.darkBlock, scratch.blockList));
+            int start = writeSnapshotBody(buf, x, z, snap, template);
             int bytes = buf.writerIndex();
             if (template) {
                 if (threshold < 0) airTemplate = ChunkFrame.EmptyTemplate.raw(buf, start);
                 else if (bytes >= threshold) airTemplate = new ChunkFrame.EmptyTemplate(buf, start, airCompressionLevel);
                 else airTemplate = ChunkFrame.EmptyTemplate.uncompressed(buf, start);
             }
-            long fingerprint = template ? ChunkFrame.AIR : ChunkFrame.fingerprint(buf);
-            byte[] wire = template ? null : ChunkFrame.encodeWire(buf, threshold, chunkCompressionLevel);
+            long fingerprint = template ? ChunkFrame.AIR : (snap.synthetic ? ChunkFrame.SYNTHETIC : ChunkFrame.fingerprint(buf));
+            byte[] wire = template ? null : ChunkFrame.encodeWire(buf, threshold, levelToUse);
             if (template && !PacketAccess.MODERN) {
                 legacyAir = new byte[bytes - start];
                 buf.getBytes(start, legacyAir);

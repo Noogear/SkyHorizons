@@ -141,6 +141,11 @@ public final class SkyHorizonsCommand {
             totalReplicas
         );
         for (Component line : StatsFormatter.formatOverview(snap)) sender.sendMessage(line);
+        if (cfg.unloadedChunks().mode().synthesizes()) {
+            sender.sendMessage(Component.text("Unloaded: ", NamedTextColor.GRAY)
+                .append(Component.text("mode=" + cfg.unloadedChunks().mode().name().toLowerCase(java.util.Locale.ROOT), NamedTextColor.AQUA))
+                .append(Component.text(" | synth=" + plugin.synthGenerated.sum() + " structures=" + cfg.unloadedChunks().structures() + " trees=" + cfg.unloadedChunks().trees(), NamedTextColor.WHITE)));
+        }
     }
 
     private void sendPlayerStatsList(CommandSender sender) {

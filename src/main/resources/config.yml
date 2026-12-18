@@ -39,3 +39,9 @@ pacing:
   raw-global-mib-per-second: auto # 代理直通全服限速（auto 或 MiB/s）
 
 bedrock-skip: true               # 跳过 Geyser/Floodgate 基岩版玩家
+
+unloaded-chunks:
+  mode: empty                    # 未生成区块处理：empty（空模板，空岛推荐）/ synthesize（纯内存地表模拟，不写盘，走近由真实视距加载）
+  synthesizer-workers: 1         # 模拟地形后台线程数（1~8，默认 1 保持极低 CPU 占用）
+  structures: true               # 模拟地表大型结构（村庄/前哨站/神殿/府邸等，含 Beardifier 地形贴合）
+  trees: true                    # 模拟远景群系树木点缀（零邻居轻量树冠）

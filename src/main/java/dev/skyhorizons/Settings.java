@@ -20,7 +20,7 @@ public record Settings(int distance, int workers, Set<String> disabled, Strip st
                 FarPlayers farPlayers,
                 int real, int air, int liveCaptures,
                 long playerRate, long globalRate, long rawPlayerRate, long rawGlobalRate,
-                boolean bedrockSkip) {
+                boolean bedrockSkip, UnloadedChunks unloadedChunks) {
     static final int PAPER_COMPRESSION = Integer.MIN_VALUE;
 
     public record Strip(boolean logic, boolean far,
@@ -45,6 +45,17 @@ public record Settings(int distance, int workers, Set<String> disabled, Strip st
 
     public record FarPlayers(boolean enabled, int maxPerViewer, int maxDistance, int slowSampleTicks) {
         static final FarPlayers DEFAULT = new FarPlayers(true, 16, 512, 40);
+    }
+
+    public enum UnloadedMode {
+        EMPTY,
+        SYNTHESIZE;
+
+        public boolean synthesizes() { return this == SYNTHESIZE; }
+    }
+
+    public record UnloadedChunks(UnloadedMode mode, int synthesizerWorkers, boolean structures, boolean trees) {
+        public static final UnloadedChunks DEFAULT = new UnloadedChunks(UnloadedMode.EMPTY, 1, true, true);
     }
 
     private static final Map<String, Integer> DISTANCES = new HashMap<>();
@@ -151,7 +162,21 @@ public record Settings(int distance, int workers, Set<String> disabled, Strip st
             globalRate,
             rawPlayerRate,
             rawGlobalRate,
-            c.getBoolean("bedrock-skip"));
+            c.getBoolean("bedrock-skip"),
+            readUnloadedChunks(c));
+    }
+
+    private static UnloadedChunks readUnloadedChunks(FileConfiguration c) {
+        String rawMode = c.getString("unloaded-chunks.mode", "empty").trim().toLowerCase(Locale.ROOT);
+        UnloadedMode mode = switch (rawMode) {
+            case "", "empty", "off", "none" -> UnloadedMode.EMPTY;
+            case "synthesize", "synth", "preview", "hybrid", "lazy" -> UnloadedMode.SYNTHESIZE;
+            default -> throw new IllegalArgumentException("unloaded-chunks.mode must be empty or synthesize");
+        };
+        int synthWorkers = optionalNumber(c, "unloaded-chunks.synthesizer-workers", 1, 8, UnloadedChunks.DEFAULT.synthesizerWorkers());
+        boolean structures = c.getBoolean("unloaded-chunks.structures", UnloadedChunks.DEFAULT.structures());
+        boolean trees = c.getBoolean("unloaded-chunks.trees", UnloadedChunks.DEFAULT.trees());
+        return new UnloadedChunks(mode, synthWorkers, structures, trees);
     }
 
     private static Set<String> blockEntityList(FileConfiguration c, String key, Set<String> fallback) {
@@ -203,6 +228,7 @@ public record Settings(int distance, int workers, Set<String> disabled, Strip st
         }
         throw new IllegalArgumentException(key + " must be default or -1..9");
     }
+
 
     private static int optionalNumber(FileConfiguration c, String key, int min, int max, int fallback) {
         if (!c.contains(key)) return fallback;

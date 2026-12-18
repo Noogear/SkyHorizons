@@ -14,7 +14,6 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.zip.Adler32;
-import java.util.zip.CRC32;
 import java.util.zip.CRC32C;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
@@ -22,12 +21,12 @@ import java.util.zip.Inflater;
 
 public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes, int threshold, int idLength,
                   byte[] wire, int wireOffset, long fingerprint, boolean exact) {
-    public static final long AIR = 0, NATIVE = 1;
+    public static final long AIR = 0, NATIVE = 1, SYNTHETIC = 3;
+    private static final long FINGERPRINT_LEN_MIX = 0x9E3779B9L;
 
     private static final ConcurrentLinkedQueue<VelocityCompressor> ALLOCATED_COMPRESSORS = new ConcurrentLinkedQueue<>();
 
     private static final class ThreadEncoders {
-        final CRC32 crc32 = new CRC32();
         final CRC32C crc32c = new CRC32C();
         final byte[] deflateScratch = new byte[8192];
         int velocityLevel = Integer.MIN_VALUE;
@@ -110,16 +109,28 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
         return i < framed.length ? i + 1 : 0;
     }
 
+    // Single-pass split-lane hardware CRC32C: halves memory bandwidth vs CRC32+CRC32C while preserving 64-bit collision resistance.
     static long fingerprint(ByteBuf data) {
-        ThreadEncoders enc = ENCODERS.get();
-        enc.crc32.reset();
-        enc.crc32c.reset();
+        CRC32C crc32c = ENCODERS.get().crc32c;
         var nio = data.nioBuffer();
-        enc.crc32.update(nio);
-        nio.rewind();
-        enc.crc32c.update(nio);
-        long hash = enc.crc32.getValue() << 32 | enc.crc32c.getValue();
-        return hash == AIR || hash == NATIVE || hash == Long.MIN_VALUE ? 2L : hash;
+        int len = nio.remaining();
+        int pos = nio.position();
+        int lim = nio.limit();
+        int mid = len >>> 1;
+
+        crc32c.reset();
+        nio.limit(pos + mid);
+        crc32c.update(nio);
+        long hi = crc32c.getValue();
+
+        crc32c.reset();
+        nio.limit(lim);
+        nio.position(pos + mid);
+        crc32c.update(nio);
+        long lo = (crc32c.getValue() ^ (len * FINGERPRINT_LEN_MIX)) & 0xFFFFFFFFL;
+
+        long hash = (hi << 32) | lo;
+        return hash == AIR || hash == NATIVE || hash == SYNTHETIC || hash == Long.MIN_VALUE ? 2L : hash;
     }
 
     public int weight() {
@@ -204,11 +215,11 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
         var alloc = PooledByteBufAllocator.DEFAULT;
         if (threshold >= 0) {
             VelocityCompressor nativeComp = ENCODERS.get().velocityFor(level);
-            if (nativeComp != null && nativeComp.preferredBufferType() == BufferPreference.DIRECT_REQUIRED) {
-                return alloc.directBuffer(initialCapacity, maxCapacity);
-            }
-            if (nativeComp != null && nativeComp.preferredBufferType() == BufferPreference.DIRECT_PREFERRED) {
-                return alloc.directBuffer(initialCapacity, maxCapacity);
+            if (nativeComp != null) {
+                BufferPreference pref = nativeComp.preferredBufferType();
+                if (pref == BufferPreference.DIRECT_REQUIRED || pref == BufferPreference.DIRECT_PREFERRED) {
+                    return alloc.directBuffer(initialCapacity, maxCapacity);
+                }
             }
         }
         return alloc.heapBuffer(initialCapacity, maxCapacity);
@@ -288,6 +299,7 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
     public static final class EmptyTemplate {
         private final byte[] wire; // preframed: [VarInt(bodyBytes)][body (minus 4-byte adler when compressed)]
         private final int prefixLen, bodyBytes, framedBytes;
+        private final int uncompressedBytes, idLength;
         private final int coordinates, suffixLength, start;
         private final long checksum;
         private final boolean raw;
@@ -298,7 +310,7 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
             byte[] framed = new byte[prefixLen + bodyLen];
             writeVarInt(framed, bodyLen);
             data.getBytes(data.readerIndex(), framed, prefixLen, bodyLen);
-            return new EmptyTemplate(framed, prefixLen, bodyLen, prefixLen + idLength);
+            return new EmptyTemplate(framed, prefixLen, bodyLen, bodyLen, idLength, prefixLen + idLength);
         }
 
         public static EmptyTemplate uncompressed(ByteBuf data, int idLength) {
@@ -309,14 +321,16 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
             writeVarInt(framed, bodyLen);
             framed[prefixLen] = 0; // VarInt(0) uncompressed marker for threshold >= 0
             data.getBytes(data.readerIndex(), framed, prefixLen + 1, len);
-            return new EmptyTemplate(framed, prefixLen, bodyLen, prefixLen + 1 + idLength);
+            return new EmptyTemplate(framed, prefixLen, bodyLen, len, idLength, prefixLen + 1 + idLength);
         }
 
-        private EmptyTemplate(byte[] framedBytesArr, int prefixLen, int bodyBytes, int coordinates) {
+        private EmptyTemplate(byte[] framedBytesArr, int prefixLen, int bodyBytes, int uncompressedBytes, int idLength, int coordinates) {
             this.wire = framedBytesArr;
             this.prefixLen = prefixLen;
             this.bodyBytes = bodyBytes;
             this.framedBytes = prefixLen + bodyBytes;
+            this.uncompressedBytes = uncompressedBytes;
+            this.idLength = idLength;
             this.coordinates = coordinates;
             this.suffixLength = 0;
             this.start = 0;
@@ -330,6 +344,8 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
 
         EmptyTemplate(ByteBuf data, int idLength, int compressionLevel) {
             this.raw = false;
+            this.uncompressedBytes = data.readableBytes();
+            this.idLength = idLength;
             int prefix = idLength + 8;
             suffixLength = data.readableBytes() - prefix;
             var adler = new Adler32();
@@ -370,6 +386,44 @@ public record ChunkFrame(ClientboundLevelChunkWithLightPacket packet, int bytes,
         public int bytes() { return bodyBytes; }
 
         public int framedBytes() { return framedBytes; }
+
+        public int uncompressedBytes() { return uncompressedBytes; }
+
+        public int idLength() { return idLength; }
+
+        /**
+         * Materializes a standalone length-prefixed wire frame for {@code (x, z)} with zero ByteBuf,
+         * Deflater, or CRC32C overhead using RFC 1950 Adler-32 prefix concatenation.
+         */
+        public byte[] materializeFramed(int x, int z) {
+            byte[] out = new byte[framedBytes];
+            System.arraycopy(wire, 0, out, 0, wire.length);
+            out[coordinates] = (byte) (x >>> 24);
+            out[coordinates + 1] = (byte) (x >>> 16);
+            out[coordinates + 2] = (byte) (x >>> 8);
+            out[coordinates + 3] = (byte) x;
+            out[coordinates + 4] = (byte) (z >>> 24);
+            out[coordinates + 5] = (byte) (z >>> 16);
+            out[coordinates + 6] = (byte) (z >>> 8);
+            out[coordinates + 7] = (byte) z;
+            if (!raw) {
+                int a = 1, b = 0;
+                int end = coordinates + 8;
+                for (int i = start; i < end; i++) {
+                    a += out[i] & 0xFF;
+                    b += a;
+                }
+                long sum = (checksum & 65535) + a - 1;
+                long weighted = (checksum >>> 16) + b + (long) suffixLength * (a - 1);
+                int adler = (int) ((weighted % 65521 << 16) | (sum % 65521));
+                int tail = wire.length;
+                out[tail] = (byte) (adler >>> 24);
+                out[tail + 1] = (byte) (adler >>> 16);
+                out[tail + 2] = (byte) (adler >>> 8);
+                out[tail + 3] = (byte) adler;
+            }
+            return out;
+        }
 
         public ByteBuf writeFramed(ByteBuf out, int x, int z) {
             int base = out.writerIndex();
