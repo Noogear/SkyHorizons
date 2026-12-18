@@ -1,4 +1,4 @@
-package dev.skyhorizons.chunk;
+package dev.skyhorizons.chunk.synth;
 
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
@@ -115,7 +115,7 @@ public final class WorldModel {
             }
         } else if (!hasSolidFloor && worldHeight > 128) {
             // Void-bottom floating island dimensions (e.g. End): keep 128-block primary noise band;
-            // taller structures spill lazily into SingleChunkWorldGenLevel.extraTopSections.
+            // taller structures spill lazily into IsolatedChunkGenLevel.extraTopSections.
             activeTopY = minY + 128;
         }
 

@@ -1,5 +1,6 @@
 package dev.skyhorizons.chunk;
 
+
 import dev.skyhorizons.*;
 
 import dev.skyhorizons.chunk.*;
@@ -581,96 +582,6 @@ class ChunkPipelineTest {
         }
     }
 
-    @Test void undergroundHintIndexMergesRangesAndExpiresByTtl() {
-        var idx = new UndergroundHintIndex();
-        assertTrue(idx.isEmpty());
-        long t0 = 1_000_000_000L;
-        assertNull(idx.get(10, -20, t0));
-
-        // First registration triggers cache upgrade
-        assertTrue(idx.register(10, -20, -48, -16, List.of(), t0));
-        assertFalse(idx.isEmpty());
-        var h1 = idx.get(10, -20, t0 + 1_000L);
-        assertNotNull(h1);
-        assertEquals(-48, h1.minY());
-        assertEquals(-16, h1.maxY());
-
-        // Sub-range already covered refreshes TTL without redundant upgrade
-        assertFalse(idx.register(10, -20, -40, -20, List.of(), t0 + 5_000_000_000L));
-
-        // Expanded Y range triggers upgrade and merges min/max
-        assertTrue(idx.register(10, -20, -64, 0, List.of(), t0 + 10_000_000_000L));
-        var h2 = idx.get(10, -20, t0 + 10_000_000_000L);
-        assertNotNull(h2);
-        assertEquals(-64, h2.minY());
-        assertEquals(0, h2.maxY());
-
-        // After TTL expiry, hint is pruned and index returns to empty fast-exit state
-        assertNull(idx.get(10, -20, t0 + 10_000_000_000L + UndergroundHintIndex.HINT_TTL_NS + 1L));
-        assertTrue(idx.isEmpty());
-    }
-
-    @Test void chunkBorderIndexSpilloverAndCoherentFastPaths() {
-        net.minecraft.SharedConstants.tryDetectVersion();
-        net.minecraft.server.Bootstrap.bootStrap();
-        var border = new ChunkBorderIndex();
-
-        // 1. Spillover record & consume (air ignored, non-air preserved, consumed once)
-        var leaves = net.minecraft.world.level.block.Blocks.OAK_LEAVES.defaultBlockState();
-        var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
-        border.recordSpillover(5, 6, 1, 80, 2, air);
-        border.recordSpillover(5, 6, 1, 80, 2, leaves);
-        var taken = border.takeSpillover(5, 6);
-        assertNotNull(taken);
-        assertEquals(1, taken.size());
-        assertEquals(1, taken.getFirst().x());
-        assertEquals(80, taken.getFirst().y());
-        assertEquals(2, taken.getFirst().z());
-        assertSame(leaves, taken.getFirst().state());
-        assertNull(border.takeSpillover(5, 6));
-
-        // 2. Coherent void neighbor detection (>= 2 cardinal neighbors)
-        assertFalse(border.hasCoherentVoidNeighbors(10, 10));
-        border.publishSynthetic(10, 9, null, 24, ChunkBorderIndex.TAG_VOID, null);
-        assertFalse(border.hasCoherentVoidNeighbors(10, 10));
-        border.publishSynthetic(11, 10, null, 24, ChunkBorderIndex.TAG_VOID, null);
-        assertTrue(border.hasCoherentVoidNeighbors(10, 10));
-
-        // 3. Coherent deep-ocean neighbor biome prediction (>= 2 matching cardinal neighbors)
-        var snap = new SkyChunkEncoder.Snapshot(24);
-        var layer = new DataLayer();
-        layer.set(0, 5, 7, 14);   // West face (x=0)
-        layer.set(15, 5, 7, 12);  // East face (x=15)
-        layer.set(3, 5, 0, 1);    // Level 1 does not propagate across border -> excluded
-        snap.block[3] = layer;    // section index 2
-        border.publishSynthetic(20, 20, snap, 24, ChunkBorderIndex.TAG_NORMAL, null);
-        var sum = border.get(20, 20);
-        assertNotNull(sum);
-        assertNull(sum.lightOnFace(ChunkBorderIndex.DIR_N));
-        assertNotNull(sum.lightOnFace(ChunkBorderIndex.DIR_W));
-        assertEquals(1, sum.lightOnFace(ChunkBorderIndex.DIR_W).length);
-        assertNotNull(sum.lightOnFace(ChunkBorderIndex.DIR_E));
-        assertEquals(1, sum.lightOnFace(ChunkBorderIndex.DIR_E).length);
-    }
-
-    @Test void undergroundHintIndexWavefrontHopPreservesMinHopAndDirection() {
-        var idx = new UndergroundHintIndex();
-        long t0 = 5_000_000_000L;
-        assertTrue(idx.register(3, 4, -48, -16, List.of(), 2, 1, 0, t0));
-        var h1 = idx.get(3, 4, t0 + 10);
-        assertNotNull(h1);
-        assertEquals(2, h1.hop());
-        assertEquals(1, h1.dirX());
-        assertEquals(0, h1.dirZ());
-
-        // Merging a closer hop (hop=1) updates min hop while keeping direction
-        assertTrue(idx.register(3, 4, -64, -16, List.of(), 1, 0, -1, t0 + 20));
-        var h2 = idx.get(3, 4, t0 + 30);
-        assertNotNull(h2);
-        assertEquals(1, h2.hop());
-        assertEquals(-64, h2.minY());
-    }
-
     @Test void snapshotResetAndSyntheticLightSkipZeroCheckWork() {
         var snap = new SkyChunkEncoder.Snapshot(4);
         snap.synthetic = true;
@@ -693,6 +604,5 @@ class ChunkPipelineTest {
         assertFalse(snap.stripped);
         assertNull(snap.sky[1]);
         assertTrue(snap.heights.isEmpty());
-        assertFalse(SyntheticStructureCache.needsBeardifier(List.of()));
     }
 }

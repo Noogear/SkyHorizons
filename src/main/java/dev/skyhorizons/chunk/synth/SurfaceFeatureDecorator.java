@@ -1,4 +1,4 @@
-package dev.skyhorizons.chunk;
+package dev.skyhorizons.chunk.synth;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -48,7 +48,7 @@ import java.util.function.Supplier;
  * {@link BasaltPillarFeature}, {@link DeltaFeature}, {@link SnowAndFreezeFeature}, etc.).
  * Automatically supports custom datapack trees and macro formations regardless of naming.
  */
-final class VanillaSurfaceDecorator {
+final class SurfaceFeatureDecorator {
     private static final Set<Heightmap.Types> DECORATION_HEIGHTMAPS = EnumSet.of(
         Heightmap.Types.WORLD_SURFACE,
         Heightmap.Types.WORLD_SURFACE_WG,
@@ -94,7 +94,7 @@ final class VanillaSurfaceDecorator {
     private final IdentityHashMap<PlacedFeature, IndexedFeature> whitelistedByInstance;
     private final Map<Biome, List<IndexedFeature>> biomeCache = new ConcurrentHashMap<>();
 
-    VanillaSurfaceDecorator(ServerLevel level, ChunkGenerator generator) {
+    SurfaceFeatureDecorator(ServerLevel level, ChunkGenerator generator) {
         this.generator = generator;
         this.seed = level.getSeed();
         this.whitelistedByInstance = buildSemanticWhitelist(level, generator);

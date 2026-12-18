@@ -1,4 +1,6 @@
-package dev.skyhorizons.chunk;
+package dev.skyhorizons.chunk.synth;
+
+import dev.skyhorizons.chunk.SkyChunkEncoder;
 
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;

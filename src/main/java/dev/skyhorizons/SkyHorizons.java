@@ -235,7 +235,7 @@ public final class SkyHorizons extends JavaPlugin {
             });
             getLogger().info("Horizon ready in " + world.getName()
                 + (source.encoder.hasAntiXray() ? " (anti-xray active)" : "")
-                + (source.synthesizerStrategy() != dev.skyhorizons.chunk.SurfaceSynthesizer.Strategy.DISABLED
+                + (source.synthesizerStrategy() != dev.skyhorizons.chunk.synth.ChunkSynthesizer.Strategy.DISABLED
                     ? " (unloaded=" + settings.unloadedChunks().mode().name().toLowerCase()
                       + ", synth=" + source.synthesizerStrategy().name() + ")"
                     : ""));

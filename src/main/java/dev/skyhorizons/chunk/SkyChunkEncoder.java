@@ -106,11 +106,11 @@ public final class SkyChunkEncoder {
         public final LevelChunkSection[] sections;
         public final Map<Types, long[]> heights = new EnumMap<>(Types.class);
         final List<Entity> entities = new ArrayList<>();
-        final DataLayer[] sky, block;
+        public final DataLayer[] sky, block;
         boolean stripped;
         boolean synthetic;
-        LevelChunkSection fastSection;
-        byte[] fastSectionBytes;
+        public LevelChunkSection fastSection;
+        public byte[] fastSectionBytes;
         public Snapshot(int n) {
             sections = new LevelChunkSection[n];
             sky = new DataLayer[n + 2];
@@ -714,7 +714,7 @@ public final class SkyChunkEncoder {
         return result;
     }
 
-    byte[] preEncodeSection(LevelChunkSection section) {
+    public byte[] preEncodeSection(LevelChunkSection section) {
         int serializedSize = section.getSerializedSize();
         var buf = new RegistryFriendlyByteBuf(Unpooled.buffer(serializedSize), level.registryAccess());
         try {
@@ -731,7 +731,7 @@ public final class SkyChunkEncoder {
      * Compiles a reusable coordinate-patchable wire template (e.g. single-biome deep ocean or flat world)
      * compressed once at maximum ratio; subsequent chunks materialize in &lt; 50 ns without Deflater or CRC32C.
      */
-    ChunkFrame.EmptyTemplate compileSyntheticTemplate(Snapshot snap) {
+    public ChunkFrame.EmptyTemplate compileSyntheticTemplate(Snapshot snap) {
         snap.stripped = true;
         snap.synthetic = true;
         var buf = new RegistryFriendlyByteBuf(Unpooled.buffer(16384), level.registryAccess());
@@ -746,12 +746,12 @@ public final class SkyChunkEncoder {
         }
     }
 
-    ChunkFrame instantiateSyntheticTemplate(ChunkFrame.EmptyTemplate template, int x, int z) {
+    public ChunkFrame instantiateSyntheticTemplate(ChunkFrame.EmptyTemplate template, int x, int z) {
         byte[] wire = template.materializeFramed(x, z);
         return new ChunkFrame(null, template.uncompressedBytes(), threshold, template.idLength(), wire, ChunkFrame.SYNTHETIC, false);
     }
 
-    ChunkFrame packSynthetic(int x, int z, Snapshot snap) {
+    public ChunkFrame packSynthetic(int x, int z, Snapshot snap) {
         snap.stripped = true;
         snap.synthetic = true;
         return pack(x, z, snap, false);

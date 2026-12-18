@@ -1,4 +1,4 @@
-package dev.skyhorizons.chunk;
+package dev.skyhorizons.chunk.synth;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import net.minecraft.core.BlockPos;
@@ -49,7 +49,7 @@ import java.util.function.Predicate;
  * hardcoding), caches candidate {@link StructureStart}s per 4x4 chunk Macro-Tile (16 adjacent
  * chunks share 1 grid query), and uses per-{@link SurfaceSet} LRU caches with negative caching.
  */
-final class SyntheticStructureCache {
+final class StructureIndex {
     private static final int SEARCH_RADIUS = 6;
     private static final int PER_SET_CACHE_LIMIT = 512;
     private static final int EVICT_BATCH = PER_SET_CACHE_LIMIT / 4;
@@ -162,7 +162,7 @@ final class SyntheticStructureCache {
     // 4x4 chunk Macro-Tile candidate cache: 16 adjacent chunks share 1 structure-grid evaluation.
     private final Long2ObjectLinkedOpenHashMap<List<StructureStart>> macroTileCache = new Long2ObjectLinkedOpenHashMap<>(128);
 
-    SyntheticStructureCache(
+    StructureIndex(
         ServerLevel level,
         ChunkGenerator generator,
         RandomState randomState,

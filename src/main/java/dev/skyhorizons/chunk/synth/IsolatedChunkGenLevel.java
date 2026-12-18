@@ -1,4 +1,4 @@
-package dev.skyhorizons.chunk;
+package dev.skyhorizons.chunk.synth;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -54,7 +54,7 @@ import java.util.function.Predicate;
  * and cross-chunk spillover capture (1..4 blocks into cardinal neighbors) for seamless tree
  * canopies and roof eaves across chunk boundaries.
  */
-final class SingleChunkWorldGenLevel implements WorldGenLevel {
+final class IsolatedChunkGenLevel implements WorldGenLevel {
     private static final BlockState AIR = Blocks.AIR.defaultBlockState();
     private static final FluidState EMPTY_FLUID = Fluids.EMPTY.defaultFluidState();
     private static final int SPILL_MARGIN = 4;
@@ -84,7 +84,7 @@ final class SingleChunkWorldGenLevel implements WorldGenLevel {
     private LevelChunkSection[] extraTopSections;
     private int highestExtraIdx = -1;
 
-    SingleChunkWorldGenLevel(
+    IsolatedChunkGenLevel(
         ServerLevel level,
         ProtoChunk proto,
         int cx, int cz,
@@ -96,7 +96,7 @@ final class SingleChunkWorldGenLevel implements WorldGenLevel {
         this.proto = proto;
         this.sections = proto.getSections();
         this.containerFactory = level.palettedContainerFactory();
-        this.biomeManager = SurfaceSynthesizer.biomeManagerForChunk(level.getBiomeManager(), proto);
+        this.biomeManager = SynthNmsAdapter.biomeManagerForChunk(level.getBiomeManager(), proto);
         this.belowBandFiller = belowBandFiller;
         this.borderIndex = borderIndex;
         this.cx = cx;

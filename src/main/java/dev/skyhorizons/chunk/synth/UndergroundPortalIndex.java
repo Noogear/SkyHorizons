@@ -1,4 +1,4 @@
-package dev.skyhorizons.chunk;
+package dev.skyhorizons.chunk.synth;
 
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -32,7 +32,7 @@ import java.util.function.Predicate;
  *       continuing caverns—stopping immediately when a cave closes off.</li>
  * </ul>
  */
-public final class UndergroundHintIndex {
+final class UndergroundPortalIndex {
     static final long HINT_TTL_NS = 30_000_000_000L;
     private static final long PORTAL_SCAN_COOLDOWN_NS = 2_500_000_000L;
     private static final int MAX_HINTS = 1024;

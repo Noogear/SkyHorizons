@@ -1,5 +1,7 @@
 package dev.skyhorizons.chunk;
 
+import dev.skyhorizons.chunk.synth.ChunkSynthesizer;
+
 import dev.skyhorizons.SkyHorizons;
 import dev.skyhorizons.stream.ChunkView;
 import dev.skyhorizons.stream.HorizonPacer;
@@ -65,8 +67,7 @@ public final class ChunkSource {
     private volatile long invalidationSeq;
     private final RegionPresenceIndex index;
     private final SlimeStorage slime;
-    private final UndergroundHintIndex undergroundHints = new UndergroundHintIndex();
-    private final SurfaceSynthesizer synthesizer;
+    private final ChunkSynthesizer synthesizer;
     private final DirtyPolicy dirtyPolicy;
     private final BlockDeltaBuffer deltaBuffer;
     private final boolean deltaEnabled;
@@ -112,10 +113,10 @@ public final class ChunkSource {
         index = new RegionPresenceIndex(slime == null ? world.getWorldPath().resolve("region") : null, plugin.io,
             pos -> enqueueInvalidateFromDisk((int) pos, (int) (pos >> 32)));
         var unloadedCfg = plugin.settings.unloadedChunks();
-        synthesizer = new SurfaceSynthesizer(level, encoder, unloadedCfg.mode().synthesizes(), unloadedCfg.structures(), unloadedCfg.trees(), undergroundHints, this::upgradeSyntheticForUnderground);
+        synthesizer = new ChunkSynthesizer(level, encoder, unloadedCfg.mode().synthesizes(), unloadedCfg.structures(), unloadedCfg.trees(), this::upgradeSyntheticForUnderground);
     }
 
-    public SurfaceSynthesizer.Strategy synthesizerStrategy() {
+    public ChunkSynthesizer.Strategy synthesizerStrategy() {
         return synthesizer.strategy();
     }
 
@@ -194,7 +195,7 @@ public final class ChunkSource {
         if (closed || !synthesizer.isActive()) return;
         plugin.coordinator.submit(() -> {
             if (closed) return;
-            undergroundHints.scanAroundPlayer(level, synthesizer.supportsUndergroundHints(), bx, by, bz, vanillaRadius, horizonRadius, this::upgradeSyntheticForUnderground);
+            synthesizer.scanUndergroundAroundPlayer(bx, by, bz, vanillaRadius, horizonRadius);
         });
     }
 
