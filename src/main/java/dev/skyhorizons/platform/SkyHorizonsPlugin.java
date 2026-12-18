@@ -105,12 +105,18 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
         cache = new FrameCache(config.maxBytes(), config.ttl());
         globalBucket = TokenBucket.shared(config.effectiveGlobalRate(isRawMode()));
 
-        workerCount = config.workers();
+        int configuredWorkers = config.workers();
+        workerCount = clampWorkerCount(configuredWorkers);
+        if (workerCount < configuredWorkers) {
+            getLogger().info("Clamped encoder workers from " + configuredWorkers + " to " + workerCount
+                + " (" + Runtime.getRuntime().availableProcessors() + " available processors)");
+        }
         maxChunkSlots = 256;
         chunkSlots = new Semaphore(maxChunkSlots);
         lightLoads = new Semaphore(Math.max(4, workerCount * 2));
         ioWorkers = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("SkyHorizons-IO-", 1).factory());
-        encodeWorkers = newDaemonPool(workerCount, "SkyHorizons-Encode");
+        encodeWorkers = newDaemonPool(workerCount, "SkyHorizons-Encode",
+            Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
 
         farPlayers = new FarPlayerIndex();
         scheduler = new HorizonScheduler(() -> worldLifecycle == null ? List.of() : worldLifecycle.activeServices(),
@@ -381,7 +387,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
             try { next = PluginConfig.read(getConfig(), loadStripConfig()); }
             catch (IllegalArgumentException e) { sender.sendMessage("Reload failed: " + e.getMessage()); return; }
             boolean resetSynthPool = !next.terrainSynthesis().enabled()
-                || (synthWorkers != null && synthWorkerCount != next.terrainSynthesis().workers());
+                || (synthWorkers != null && synthWorkerCount != clampWorkerCount(next.terrainSynthesis().workers()));
             // Close existing world services before replacing cache so in-flight jobs cannot pollute the new FrameCache.
             worldLifecycle.closeAll();
             if (resetSynthPool) shutdownSynthPool();
@@ -466,7 +472,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
         if (current != null || stopped) return current;
         synchronized (this) {
             if (synthWorkers == null && !stopped && config != null && config.terrainSynthesis().enabled()) {
-                int count = config.terrainSynthesis().workers();
+                int count = clampWorkerCount(config.terrainSynthesis().workers());
                 synthWorkerCount = count;
                 synthWorkers = newDaemonPool(count, "SkyHorizons-Synth", Thread.MIN_PRIORITY);
             }
@@ -481,8 +487,8 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
         shutdownPool(old);
     }
 
-    private static ExecutorService newDaemonPool(int size, String prefix) {
-        return newDaemonPool(size, prefix, Thread.NORM_PRIORITY);
+    private static int clampWorkerCount(int configured) {
+        return Math.min(configured, Math.max(1, Runtime.getRuntime().availableProcessors() - 1));
     }
 
     private static ExecutorService newDaemonPool(int size, String prefix, int priority) {
