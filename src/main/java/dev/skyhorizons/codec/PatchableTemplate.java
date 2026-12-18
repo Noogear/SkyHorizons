@@ -4,6 +4,9 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import net.minecraft.network.VarInt;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.zip.Adler32;
 import java.util.zip.Deflater;
 
@@ -12,6 +15,7 @@ import java.util.zip.Deflater;
  * Enables ~50 ns zero-compression chunk materialization for air, flat, and deep-ocean chunks.
  */
 public final class PatchableTemplate {
+    private static final VarHandle INT_BE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
     private final byte[] wire;
     private final int prefixLen;
     private final int bodyBytes;
@@ -109,14 +113,8 @@ public final class PatchableTemplate {
     public byte[] materializeFramed(int x, int z) {
         byte[] out = new byte[framedBytes];
         System.arraycopy(wire, 0, out, 0, wire.length);
-        out[coordinates] = (byte) (x >>> 24);
-        out[coordinates + 1] = (byte) (x >>> 16);
-        out[coordinates + 2] = (byte) (x >>> 8);
-        out[coordinates + 3] = (byte) x;
-        out[coordinates + 4] = (byte) (z >>> 24);
-        out[coordinates + 5] = (byte) (z >>> 16);
-        out[coordinates + 6] = (byte) (z >>> 8);
-        out[coordinates + 7] = (byte) z;
+        INT_BE.set(out, coordinates, x);
+        INT_BE.set(out, coordinates + 4, z);
         if (!raw) {
             int a = 1, b = 0;
             int end = coordinates + 8;
@@ -127,11 +125,7 @@ public final class PatchableTemplate {
             long sum = (checksum & 65535) + a - 1;
             long weighted = (checksum >>> 16) + b + (long) suffixLength * (a - 1);
             int adler = (int) ((weighted % 65521 << 16) | (sum % 65521));
-            int tail = wire.length;
-            out[tail] = (byte) (adler >>> 24);
-            out[tail + 1] = (byte) (adler >>> 16);
-            out[tail + 2] = (byte) (adler >>> 8);
-            out[tail + 3] = (byte) adler;
+            INT_BE.set(out, wire.length, adler);
         }
         return out;
     }

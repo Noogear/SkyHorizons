@@ -204,8 +204,7 @@ public final class WireCompressor {
             if (dataLength <= idLength || dataLength > 8 * 1024 * 1024)
                 throw new IllegalStateException("Invalid compressed chunk frame size: " + dataLength);
             byte[] inflated = new byte[dataLength];
-            Inflater inflater = new Inflater();
-            try {
+            try (var inflater = new Inflater()) {
                 inflater.setInput(wire, offset + in.readerIndex(), in.readableBytes());
                 int pos = 0;
                 while (pos < dataLength && !inflater.finished()) {
@@ -216,8 +215,6 @@ public final class WireCompressor {
                 if (pos != dataLength) throw new IllegalStateException("Truncated compressed chunk frame: " + pos + "/" + dataLength);
             } catch (DataFormatException e) {
                 throw new IllegalStateException("Corrupted compressed chunk frame", e);
-            } finally {
-                inflater.end();
             }
             byte[] payload = new byte[dataLength - idLength];
             System.arraycopy(inflated, idLength, payload, 0, payload.length);

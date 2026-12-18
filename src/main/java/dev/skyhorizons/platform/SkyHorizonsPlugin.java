@@ -41,7 +41,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 
@@ -110,7 +109,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
         maxChunkSlots = 256;
         chunkSlots = new Semaphore(maxChunkSlots);
         lightLoads = new Semaphore(Math.max(4, workerCount * 2));
-        ioWorkers = newDaemonPool(Math.max(2, Math.min(4, workerCount)), "SkyHorizons-IO");
+        ioWorkers = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("SkyHorizons-IO-", 1).factory());
         encodeWorkers = newDaemonPool(workerCount, "SkyHorizons-Encode");
 
         farPlayers = new FarPlayerIndex();
@@ -487,13 +486,8 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
     }
 
     private static ExecutorService newDaemonPool(int size, String prefix, int priority) {
-        AtomicInteger counter = new AtomicInteger(1);
-        return Executors.newFixedThreadPool(size, r -> {
-            Thread t = new Thread(r, prefix + "-" + counter.getAndIncrement());
-            t.setDaemon(true);
-            t.setPriority(priority);
-            return t;
-        });
+        return Executors.newFixedThreadPool(size,
+            Thread.ofPlatform().daemon().name(prefix + "-", 1).priority(priority).factory());
     }
 
     private static void shutdownPool(ExecutorService pool) {

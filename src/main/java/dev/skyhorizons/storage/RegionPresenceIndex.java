@@ -2,16 +2,19 @@ package dev.skyhorizons.storage;
 
 import dev.skyhorizons.core.BoundedLongLruMap;
 import dev.skyhorizons.core.ChunkKeys;
-import dev.skyhorizons.core.ScratchPool;
 
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executor;
 import java.util.function.LongConsumer;
 
@@ -33,6 +36,7 @@ public final class RegionPresenceIndex {
     static final long FAILURE_BACKOFF_NS = 2_000_000_000L;
     static final long OBSERVE_HALF_TTL_NS = 15_000_000_000L;
     private static final int HEADER_BYTES = 4096;
+    private static final VarHandle INT_BE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
 
     static final class Mask {
         final long[] known = new long[16];
@@ -60,12 +64,12 @@ public final class RegionPresenceIndex {
             return (present[w] & bit) != 0L ? ChunkStore.Presence.PRESENT : ChunkStore.Presence.ABSENT;
         }
 
-        static Mask fromHeader(ByteBuffer table, long fileBytes) {
+        static Mask fromHeader(byte[] table, long fileBytes) {
             if (fileBytes < HEADER_BYTES * 2L) return OPAQUE_REGION;
             Mask mask = new Mask();
             Arrays.fill(mask.known, -1L);
             for (int i = 0; i < 1024; i++) {
-                int entry = table.getInt(i << 2);
+                int entry = (int) INT_BE.get(table, i << 2);
                 if (entry == 0) continue;
                 int sector = entry >>> 8;
                 int count = entry & 0xFF;
@@ -97,7 +101,7 @@ public final class RegionPresenceIndex {
     private static final Mask OPAQUE_REGION = new Mask();
     static { Arrays.fill(MISSING.known, -1L); }
 
-    private static final ScratchPool<ByteBuffer> HEADER_BUF = ScratchPool.of(() -> ByteBuffer.allocate(HEADER_BYTES));
+    private static final ArrayBlockingQueue<ByteBuffer> HEADER_BUF_POOL = new ArrayBlockingQueue<>(MAX_PENDING_PROBES);
 
     private static final class Entry {
         Mask mask;
@@ -241,17 +245,21 @@ public final class RegionPresenceIndex {
             confirmedAnvilDir = true;
             long bytes = ch.size();
             if (bytes < HEADER_BYTES * 2L) return OPAQUE_REGION;
-            ByteBuffer buf = HEADER_BUF.get();
-            buf.clear();
-            int total = 0;
-            while (total < HEADER_BYTES) {
-                int n = ch.read(buf);
-                if (n < 0) break;
-                total += n;
+            ByteBuffer buf = HEADER_BUF_POOL.poll();
+            if (buf == null) buf = ByteBuffer.allocate(HEADER_BYTES);
+            try {
+                buf.clear();
+                int total = 0;
+                while (total < HEADER_BYTES) {
+                    int n = ch.read(buf);
+                    if (n < 0) break;
+                    total += n;
+                }
+                if (total < HEADER_BYTES) return OPAQUE_REGION;
+                return Mask.fromHeader(buf.array(), bytes);
+            } finally {
+                HEADER_BUF_POOL.offer(buf);
             }
-            if (total < HEADER_BYTES) return OPAQUE_REGION;
-            buf.flip();
-            return Mask.fromHeader(buf, bytes);
         } catch (NoSuchFileException missing) {
             if (confirmedAnvilDir) return MISSING;
             try (var files = Files.newDirectoryStream(directory, "r.*.*.mca")) {
