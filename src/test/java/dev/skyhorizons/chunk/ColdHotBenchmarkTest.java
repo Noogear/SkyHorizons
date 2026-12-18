@@ -60,12 +60,19 @@ class ColdHotBenchmarkTest {
             baselineMaps[idx].put(i, sample);
         }
 
-        // Warmup
-        runHotCacheBench(threads, 30_000, entries, baselineLocks, baselineMaps, cache, table, now, false);
-        runHotCacheBench(threads, 30_000, entries, baselineLocks, baselineMaps, cache, table, now, true);
+        // Warm up several rounds so both paths are C2-compiled before measuring.
+        for (int i = 0; i < 4; i++) {
+            runHotCacheBench(threads, 50_000, entries, baselineLocks, baselineMaps, cache, table, now, false);
+            runHotCacheBench(threads, 50_000, entries, baselineLocks, baselineMaps, cache, table, now, true);
+        }
 
-        long oldNs = runHotCacheBench(threads, opsPerThread, entries, baselineLocks, baselineMaps, cache, table, now, false);
-        long newNs = runHotCacheBench(threads, opsPerThread, entries, baselineLocks, baselineMaps, cache, table, now, true);
+        // Take the best of several rounds to filter GC/scheduler noise on shared runners.
+        long oldNs = Long.MAX_VALUE;
+        long newNs = Long.MAX_VALUE;
+        for (int round = 0; round < 4; round++) {
+            oldNs = Math.min(oldNs, runHotCacheBench(threads, opsPerThread, entries, baselineLocks, baselineMaps, cache, table, now, false));
+            newNs = Math.min(newNs, runHotCacheBench(threads, opsPerThread, entries, baselineLocks, baselineMaps, cache, table, now, true));
+        }
 
         System.out.printf("[HOT 1+2 CACHE] %d threads x %d hits: readLock=%.1f ms vs optimistic+directTable=%.1f ms (%.2fx faster)%n",
             threads, opsPerThread, oldNs / 1e6, newNs / 1e6, (double) oldNs / Math.max(1, newNs));
