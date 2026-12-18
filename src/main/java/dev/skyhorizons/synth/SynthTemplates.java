@@ -73,12 +73,19 @@ final class SynthTemplates {
             BlockState water = Blocks.WATER.defaultBlockState();
             BlockState gravel = Blocks.GRAVEL.defaultBlockState();
             BlockState stone = topology.defaultBlock();
-            int topLocalY = (seaLevel - 1) & 15, bedLocalY = (seaLevel - DEEP_OCEAN_DEPTH) & 15;
+            int bedSecY = (seaLevel - DEEP_OCEAN_DEPTH) >> 4;
+            int topSecY = (seaLevel - 1) >> 4;
+            int topLocalY = (seaLevel - 1) & 15;
+            int bedLocalY = (seaLevel - DEEP_OCEAN_DEPTH) & 15;
+            boolean sameSec = bedSecY == topSecY;
             this.solidWaterStates = new PalettedContainer<>(water, containerFactory.blockStatesStrategy());
             this.deepOceanTopStates = fillLayers(y -> y <= topLocalY ? water : null);
-            this.deepOceanBedStates = fillLayers(y -> y < bedLocalY ? stone : (y == bedLocalY ? gravel : water));
-            this.deepOceanBedSec = ((seaLevel - DEEP_OCEAN_DEPTH) >> 4) - minSectionY;
-            this.deepOceanTopSec = ((seaLevel - 1) >> 4) - minSectionY;
+            this.deepOceanBedStates = fillLayers(y -> {
+                if (sameSec && y > topLocalY) return null;
+                return y < bedLocalY ? stone : (y == bedLocalY ? gravel : water);
+            });
+            this.deepOceanBedSec = bedSecY - minSectionY;
+            this.deepOceanTopSec = topSecY - minSectionY;
             this.deepOceanByBiome = new ConcurrentHashMap<>(8);
             this.deepOceanFrames = new ConcurrentHashMap<>(8);
 

@@ -188,18 +188,4 @@ public final class ChunkSpiral {
         }
         return packed;
     }
-
-    /** Spiral coordinate generator for index i around (x, z). */
-    public static long spiral(int x, int z, int i) {
-        if (i == 0) return ChunkKeys.pack(x, z);
-        int k = (int) Math.ceil((Math.sqrt(i + 1) - 1) / 2);
-        int t = 2 * k + 1, m = t * t;
-        t--;
-        if (i >= m - t) return ChunkKeys.pack(x + k - (m - i), z - k);
-        m -= t;
-        if (i >= m - t) return ChunkKeys.pack(x - k, z - k + (m - i));
-        m -= t;
-        if (i >= m - t) return ChunkKeys.pack(x - k + (m - i), z + k);
-        return ChunkKeys.pack(x + k, z + k - (m - i - t));
-    }
 }

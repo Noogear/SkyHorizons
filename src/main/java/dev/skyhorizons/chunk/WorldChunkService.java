@@ -2,8 +2,10 @@ package dev.skyhorizons.chunk;
 
 import dev.skyhorizons.codec.ChunkFrame;
 import dev.skyhorizons.codec.ChunkFrameEncoder;
+import dev.skyhorizons.core.BoundedLong2LongLruMap;
 import dev.skyhorizons.core.ChunkKeys;
 import dev.skyhorizons.core.DirtyThrottle;
+import dev.skyhorizons.core.LongCooldownMap;
 import dev.skyhorizons.core.PluginConfig;
 import dev.skyhorizons.nms.NmsPlatformInfo;
 import dev.skyhorizons.nms.NmsWorldAccess;
@@ -11,7 +13,6 @@ import dev.skyhorizons.storage.AnvilChunkStore;
 import dev.skyhorizons.storage.ChunkStore;
 import dev.skyhorizons.storage.SlimeChunkStore;
 import dev.skyhorizons.synth.ChunkSynthesizer;
-import it.unimi.dsi.fastutil.longs.Long2LongLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
@@ -23,9 +24,9 @@ import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
-import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.plugin.Plugin;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -60,6 +61,7 @@ public final class WorldChunkService {
     public final ServerLevel level;
     public final ChunkFrameEncoder encoder;
     public final int playerTrackingRange;
+    public final boolean farPlayersEnabled;
 
     private final SharedDeps deps;
     private final FrameCache.SourceTable cacheTable;
@@ -74,16 +76,13 @@ public final class WorldChunkService {
 
     private final Long2ObjectOpenHashMap<CompletableFuture<ChunkFrame>> jobs = new Long2ObjectOpenHashMap<>();
     private final Long2LongOpenHashMap inFlightDirtyDeadline = new Long2LongOpenHashMap();
-    private final Long2LongLinkedOpenHashMap retry = new Long2LongLinkedOpenHashMap();
-    private final Long2LongOpenHashMap recentInvalidate = new Long2LongOpenHashMap();
-    private final Long2LongOpenHashMap recentDirty = new Long2LongOpenHashMap();
+    private final BoundedLong2LongLruMap retry = new BoundedLong2LongLruMap(8192, Long.MIN_VALUE);
+    private final LongCooldownMap recentInvalidate = new LongCooldownMap(64, 4096, INVALIDATE_WINDOW_NS * 20L);
+    private final LongCooldownMap recentDirty = new LongCooldownMap(64, 4096, DIRTY_THROTTLE_NS * 20L);
     private final LongOpenHashSet knownEmptyLoaded = new LongOpenHashSet();
 
     {
         inFlightDirtyDeadline.defaultReturnValue(Long.MIN_VALUE);
-        retry.defaultReturnValue(Long.MIN_VALUE);
-        recentInvalidate.defaultReturnValue(Long.MIN_VALUE);
-        recentDirty.defaultReturnValue(Long.MIN_VALUE);
     }
 
     private volatile long invalidationSeq;
@@ -92,25 +91,26 @@ public final class WorldChunkService {
     private boolean warned;
     public volatile boolean closed;
 
-    public WorldChunkService(SharedDeps deps, CraftWorld world) {
+    public WorldChunkService(SharedDeps deps, ServerLevel level, String worldName, Path worldPath) {
         this.deps = deps;
         this.cacheTable = deps.cache().register(this);
-        this.level = world.getHandle();
+        this.level = level;
         this.playerTrackingRange = NmsPlatformInfo.playerTrackingRange(level);
+        this.farPlayersEnabled = deps.config().farPlayers().isEnabledIn(worldName);
         this.encoder = new ChunkFrameEncoder(level, deps.config());
         this.dirtyThrottle = new DirtyThrottle(deps.config().refresh());
         this.deltaEnabled = deps.config().deltaIntervalTicks() > 0 && !encoder.hasAntiXray();
         this.deltaAggregator = new DeltaAggregator(deps.config().deltaMaxBlocks(), DeltaAggregator.DEFAULT_MAX_WINDOWS);
         this.airFuture = CompletableFuture.completedFuture(encoder.emptyFrame);
 
-        ChunkStore slimeStore = SlimeChunkStore.tryOpen(world.getName(), level.getMinSectionY(), level.getSectionsCount(), deps.ioWorkers());
+        ChunkStore slimeStore = SlimeChunkStore.tryOpen(worldName, level.getMinSectionY(), level.getSectionsCount(), deps.ioWorkers());
         this.store = slimeStore != null ? slimeStore
-            : new AnvilChunkStore(level, world.getWorldPath().resolve("region"), deps.ioWorkers(),
+            : new AnvilChunkStore(level, worldPath.resolve("region"), deps.ioWorkers(),
                 pos -> submit(() -> invalidate(ChunkKeys.x(pos), ChunkKeys.z(pos), false)));
 
         var synthCfg = deps.config().terrainSynthesis();
         this.synthesizer = new ChunkSynthesizer(
-            level, encoder, synthCfg.isEnabledIn(world.getName()), slimeStore != null, synthCfg.structures(), synthCfg.trees(),
+            level, encoder, synthCfg.isEnabledIn(worldName), slimeStore != null, synthCfg.structures(), synthCfg.trees(),
             this::upgradeSyntheticForUnderground, deps.logger());
         this.pipeline = new ChunkPipeline(
             deps.plugin(), level, encoder, store, synthesizer,
@@ -120,6 +120,7 @@ public final class WorldChunkService {
     private void submit(Runnable r) { if (!closed) deps.scheduler().submit(r); }
 
     public ChunkSynthesizer.Strategy synthesizerStrategy() { return synthesizer.strategy(); }
+    public boolean isDeltaEnabled() { return deltaEnabled; }
     public void watch(WatcherRegistry.Watcher watcher) { if (!closed) watchers.add(watcher); }
     public void unwatch(WatcherRegistry.Watcher watcher) { watchers.remove(watcher); }
 
@@ -265,15 +266,11 @@ public final class WorldChunkService {
         }
     }
 
-    private boolean acceptNetworkEvent(Long2LongOpenHashMap map, long pos, long windowNs) {
-        long now = System.nanoTime();
-        long prev = map.get(pos);
-        if (prev != Long.MIN_VALUE && now - prev < windowNs) {
+    private boolean acceptNetworkEvent(LongCooldownMap map, long pos, long windowNs) {
+        if (!map.tryAcquire(pos, System.nanoTime(), windowNs)) {
             deps.dedupedInvalidates().increment();
             return false;
         }
-        if (map.size() > 4096) map.long2LongEntrySet().removeIf(e -> now - e.getLongValue() > windowNs * 20);
-        map.put(pos, now);
         return true;
     }
 
@@ -334,7 +331,7 @@ public final class WorldChunkService {
             if (closed) return null;
             var job = jobs.get(pos);
             if (job != null) return job;
-            long after = retry.get(pos);
+            long after = retry.peek(pos);
             if (after != Long.MIN_VALUE) {
                 if (now - after < 0) return SKIP;
                 retry.remove(pos);
@@ -411,9 +408,8 @@ public final class WorldChunkService {
             dirtyDuringFlight = pendingDeadline != Long.MIN_VALUE;
             watched = dirtyDuringFlight && watchers.hasHorizonWatcher(pos);
             seqSnapshot = invalidationSeq;
-            if (frame == null && !dirtyDuringFlight) {
+            if (frame == null && !dirtyDuringFlight && !future.cancelled) {
                 retry.put(pos, completionNow + (future.lightPending ? LIGHT_PENDING_RETRY : RETRY));
-                if (retry.size() > 8192) retry.removeFirstLong();
             }
             if (error != null) {
                 if (!warned || completionNow - lastWarning > 10_000_000_000L) {
@@ -452,7 +448,7 @@ public final class WorldChunkService {
     }
 
     public synchronized long retryDeadline(long pos, long now) {
-        long stored = retry.get(pos);
+        long stored = retry.peek(pos);
         return stored != Long.MIN_VALUE && stored - now > 0L ? stored : now + RETRY;
     }
 
@@ -464,7 +460,7 @@ public final class WorldChunkService {
 
     public synchronized void close() {
         closed = true;
-        watchers.clear();
+        watchers.close();
         resetAllState();
     }
 }

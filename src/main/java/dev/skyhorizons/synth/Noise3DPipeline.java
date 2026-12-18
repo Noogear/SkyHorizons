@@ -27,8 +27,6 @@ import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.ticks.ProtoChunkTicks;
 
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.function.IntBinaryOperator;

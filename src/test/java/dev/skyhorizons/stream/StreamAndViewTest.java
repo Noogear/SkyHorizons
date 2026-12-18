@@ -50,4 +50,11 @@ final class StreamAndViewTest {
         assertEquals(8, PlayerSessionHandler.advertisedRadius(8, 4));
         assertTrue(PlayerSessionHandler.advertisedRadius(8, 32) > 32);
     }
+
+    @Test
+    void packetObserverDefaultDespawnReplicasIsNoOp() {
+        PacketObserver observer = new PacketObserver() {};
+        assertDoesNotThrow(() -> observer.onDespawnReplicas(null));
+        assertEquals(0, observer.activeCount());
+    }
 }

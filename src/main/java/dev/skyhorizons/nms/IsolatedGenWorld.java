@@ -26,6 +26,7 @@ import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkSource;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.DimensionType;
@@ -59,6 +60,7 @@ public final class IsolatedGenWorld implements WorldGenLevel {
 
     private final ServerLevel level;
     private final ProtoChunk proto;
+    private final BiomeManager biomeManager;
     private final int cx;
     private final int cz;
     private final int baseX;
@@ -86,6 +88,7 @@ public final class IsolatedGenWorld implements WorldGenLevel {
     ) {
         this.level = level;
         this.proto = proto;
+        this.biomeManager = NmsWorldGen.biomeManagerForChunk(level.getBiomeManager(), proto);
         this.cx = cx;
         this.cz = cz;
         this.baseX = cx << 4;
@@ -128,6 +131,7 @@ public final class IsolatedGenWorld implements WorldGenLevel {
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public boolean setBlock(BlockPos pos, BlockState state, int flags, int maxUpdateDepth) {
         int x = pos.getX();
         int y = pos.getY();
@@ -148,14 +152,17 @@ public final class IsolatedGenWorld implements WorldGenLevel {
             proto.setBlockState(pos, state, flags);
             return true;
         }
+        if (state.isAir() && extraTopSections == null) return false;
         int idx = (y >> 4) - extraStartSecY;
         int maxExtra = ((worldMaxYExclusive - 1) >> 4) - extraStartSecY + 1;
         if (idx < 0 || idx >= maxExtra) return false;
         if (extraTopSections == null) extraTopSections = new LevelChunkSection[maxExtra];
         LevelChunkSection sec = extraTopSections[idx];
         if (sec == null) {
+            if (state.isAir()) return false;
             LevelChunkSection topBand = proto.getSections()[proto.getSections().length - 1];
-            sec = new LevelChunkSection(level.palettedContainerFactory().createForBlockStates(), topBand.getBiomes().copy());
+            PalettedContainer<Holder<Biome>> sharedBiomes = (PalettedContainer<Holder<Biome>>) topBand.getBiomes();
+            sec = new LevelChunkSection(level.palettedContainerFactory().createForBlockStates(), sharedBiomes);
             extraTopSections[idx] = sec;
         }
         sec.setBlockState(x & 15, y & 15, z & 15, state, false);
@@ -196,7 +203,7 @@ public final class IsolatedGenWorld implements WorldGenLevel {
                 }
             }
         }
-        return proto.getHeight(heightmapType, lx, lz);
+        return proto.getHeight(heightmapType, lx, lz) + 1;
     }
 
     @Override public boolean isOutsideBuildHeight(int y) { return y < worldMinY || y >= worldMaxYExclusive; }
@@ -214,11 +221,11 @@ public final class IsolatedGenWorld implements WorldGenLevel {
     public Holder<Biome> getUncachedNoiseBiome(int qx, int qy, int qz) {
         int minQy = bandMinY >> 2;
         int maxQy = (bandMaxYExclusive - 1) >> 2;
-        int cy = Math.max(minQy, Math.min(maxQy, qy));
-        return proto.getNoiseBiome(qx & 3, cy, qz & 3);
+        int cy = Math.clamp(qy, minQy, maxQy);
+        return proto.getNoiseBiome(Math.clamp(qx - (cx << 2), 0, 3), cy, Math.clamp(qz - (cz << 2), 0, 3));
     }
 
-    @Override public BiomeManager getBiomeManager() { return level.getBiomeManager(); }
+    @Override public BiomeManager getBiomeManager() { return biomeManager; }
     @Override public boolean isStateAtPosition(BlockPos pos, Predicate<BlockState> state) { return state.test(getBlockState(pos)); }
     @Override public boolean isFluidAtPosition(BlockPos pos, Predicate<FluidState> predicate) { return predicate.test(getFluidState(pos)); }
     @Override public @Nullable ChunkAccess getChunk(int x, int z, ChunkStatus requiredStatus, boolean nonnull) { return (x == cx && z == cz) ? proto : null; }

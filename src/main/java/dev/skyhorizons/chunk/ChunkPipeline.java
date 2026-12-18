@@ -32,6 +32,7 @@ final class ChunkPipeline {
         boolean lightPending;
         boolean unsavedLive;
         boolean synthetic;
+        boolean cancelled;
         Semaphore lightPermit;
     }
 
@@ -124,12 +125,12 @@ final class ChunkPipeline {
             future.complete(encoder.emptyFrame);
             return;
         }
+        future.synthetic = true;
         Executor exec = synthWorkers.get();
         if (exec == null) {
             future.complete(encoder.emptyFrame);
             return;
         }
-        future.synthetic = true;
         long pos = ChunkKeys.pack(x, z);
         try {
             exec.execute(() -> {
@@ -139,6 +140,7 @@ final class ChunkPipeline {
                     return;
                 }
                 if (!isStillWatched.test(pos)) {
+                    future.cancelled = true;
                     future.complete(null);
                     return;
                 }

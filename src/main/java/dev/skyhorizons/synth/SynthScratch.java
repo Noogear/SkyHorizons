@@ -9,7 +9,6 @@ import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -31,7 +30,6 @@ public final class SynthScratch {
     public final Holder<Biome>[] biomes4x4 = new Holder[16];
     @SuppressWarnings("unchecked")
     public final Holder<Biome>[] uniqueBiomes = new Holder[16];
-    public final List<StructureStart> ugStartsScratch = new ArrayList<>(4);
 
     // Band planning fields populated by Noise3DPipeline / BandPlanner
     public int minEst;
@@ -105,8 +103,10 @@ public final class SynthScratch {
 
     /** Zeroes only {@code [0, zeroLimit)} so callers filling {@code [zeroLimit, 2048)} touch each byte once. */
     public DataLayer borrowSkyLayer(int sectionIndex, int sectionCount, int zeroLimit) {
-        if (pooledSky == null || pooledSky.length != sectionCount) {
+        if (pooledSky == null) {
             pooledSky = new DataLayer[sectionCount];
+        } else if (pooledSky.length < sectionCount) {
+            pooledSky = Arrays.copyOf(pooledSky, sectionCount);
         }
         DataLayer layer = pooledSky[sectionIndex];
         if (layer == null) {
@@ -119,8 +119,10 @@ public final class SynthScratch {
     }
 
     public DataLayer borrowBlockLayer(int sectionIndex, int sectionCount) {
-        if (pooledBlock == null || pooledBlock.length != sectionCount) {
+        if (pooledBlock == null) {
             pooledBlock = new DataLayer[sectionCount];
+        } else if (pooledBlock.length < sectionCount) {
+            pooledBlock = Arrays.copyOf(pooledBlock, sectionCount);
         }
         DataLayer layer = pooledBlock[sectionIndex];
         if (layer == null) {

@@ -36,7 +36,6 @@ import java.util.function.Supplier;
  */
 public final class FarPlayerSession implements PacketObserver {
     static final double MIN_FAR_DIST = 32.0;
-    public static final double DEFAULT_MIN_DIST_SQ = MIN_FAR_DIST * MIN_FAR_DIST;
     static final double TIER1_MAX_DIST = 200.0, TIER2_MAX_DIST = 350.0;
     public static final int TIER1_TICKS = 5;
     static final int TIER2_TICKS = 10, TIER3_TICKS = 20;
@@ -114,6 +113,7 @@ public final class FarPlayerSession implements PacketObserver {
             && (hiddenTargets.isEmpty() || !hiddenTargets.contains(id));
     }
 
+    @Override
     public void setHidden(ChannelHandlerContext ctx, UUID targetUuid, boolean hidden) {
         if (!hidden) { hiddenTargets.remove(targetUuid); return; }
         hiddenTargets.add(targetUuid);
@@ -227,6 +227,11 @@ public final class FarPlayerSession implements PacketObserver {
         nativeEntityIds.clear();
         if (clearTabInfo) { knownProfiles.clear(); hiddenTargets.clear(); }
         despawnAll(ctx, dimensionChanged);
+    }
+
+    @Override
+    public void onDespawnReplicas(ChannelHandlerContext ctx) {
+        despawnAll(ctx, false);
     }
 
     @Override
@@ -396,7 +401,4 @@ public final class FarPlayerSession implements PacketObserver {
         activeReplicaIds.clear();
         activeCount = 0;
     }
-
-    void addKnownProfileForTest(UUID uuid) { knownProfiles.add(uuid); }
-    boolean isReplicaActive(UUID uuid) { return active.containsKey(uuid); }
 }

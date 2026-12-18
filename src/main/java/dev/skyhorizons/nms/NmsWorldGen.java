@@ -79,7 +79,8 @@ public final class NmsWorldGen {
     public static final boolean HAS_NOISE_3D_26_1 = NOISE_FILL_26_1 != null && NOISE_SURFACE_26_1 != null;
     public static final boolean HAS_NOISE_3D_26_3 = NOISE_TERRAIN_26_3 != null;
     public static final boolean HAS_NOISE_3D = HAS_NOISE_3D_26_1 || HAS_NOISE_3D_26_3;
-    public static final boolean HAS_STRUCTURE_GEN = (STRUCT_GEN_26_1 != null || STRUCT_GEN_26_3 != null) && IS_STRUCTURE_CHUNK != null;
+    public static final boolean HAS_STRUCTURE_GEN_26_1 = STRUCT_GEN_26_1 != null && IS_STRUCTURE_CHUNK != null;
+    public static final boolean HAS_STRUCTURE_GEN_26_3 = STRUCT_GEN_26_3 != null && IS_STRUCTURE_CHUNK != null;
     public static final boolean HAS_PLACE_FEATURE = PLACE_FEATURE != null;
 
     private NmsWorldGen() {}
@@ -123,7 +124,7 @@ public final class NmsWorldGen {
             if (CLIMATE_SAMPLER_26_3 != null && EMPTY_SAMPLER_CONTEXT != null) {
                 return (Climate.Sampler) CLIMATE_SAMPLER_26_3.invoke(randomState, EMPTY_SAMPLER_CONTEXT);
             }
-        } catch (Throwable ignored) {}
+        } catch (Error e) { throw e; } catch (Throwable ignored) {}
         return null;
     }
 
@@ -147,7 +148,7 @@ public final class NmsWorldGen {
                     catch (RuntimeException | Error e) { throw e; }
                     catch (Throwable t) { throw new IllegalStateException(t); }
                 };
-            } catch (Throwable ignored) {}
+            } catch (Error e) { throw e; } catch (Throwable ignored) {}
         }
         return null;
     }
@@ -167,37 +168,48 @@ public final class NmsWorldGen {
             Class<?> ctxIface = ReflectionKit.findClass("net.minecraft.world.level.levelgen.DensityFunction$FunctionContext");
             Class<?> singleCtx = ReflectionKit.findClass("net.minecraft.world.level.levelgen.DensityFunction$SinglePointContext");
             if (routerCls != null && dfCls != null && ctxIface != null && singleCtx != null) {
-                Object router = ReflectionKit.findVirtual(RandomState.class, methodType(routerCls), "router").invoke(randomState);
-                Object prelimFn = ReflectionKit.findVirtual(router.getClass(), methodType(dfCls), "preliminarySurfaceLevel").invoke(router);
+                MethodHandle routerMh = ReflectionKit.findVirtual(RandomState.class, methodType(routerCls), "router");
                 MethodHandle ctxCtor = ReflectionKit.findConstructor(singleCtx, methodType(void.class, int.class, int.class, int.class));
-                MethodHandle computeMh = ReflectionKit.findVirtual(dfCls, methodType(double.class, ctxIface), "compute").bindTo(prelimFn);
-                return (bx, bz) -> {
-                    try { return (int) Math.floor((double) computeMh.invoke(ctxCtor.invoke(bx, 0, bz))); }
-                    catch (Throwable t) { return Integer.MIN_VALUE; }
-                };
+                MethodHandle computeBase = ReflectionKit.findVirtual(dfCls, methodType(double.class, ctxIface), "compute");
+                if (routerMh != null && ctxCtor != null && computeBase != null) {
+                    Object router = routerMh.invoke(randomState);
+                    MethodHandle prelimMh = router == null ? null : ReflectionKit.findVirtual(router.getClass(), methodType(dfCls), "preliminarySurfaceLevel");
+                    Object prelimFn = prelimMh == null ? null : prelimMh.invoke(router);
+                    if (prelimFn != null) {
+                        MethodHandle computeMh = computeBase.bindTo(prelimFn);
+                        return (bx, bz) -> {
+                            try { return (int) Math.floor((double) computeMh.invoke(ctxCtor.invoke(bx, 0, bz))); }
+                            catch (Error e) { throw e; } catch (Throwable t) { return Integer.MIN_VALUE; }
+                        };
+                    }
+                }
             }
-        } catch (Throwable ignored) {}
+        } catch (Error e) { throw e; } catch (Throwable ignored) {}
         try {
             var routerField = RandomState.class.getDeclaredField("router");
             routerField.setAccessible(true);
             Object router = routerField.get(randomState);
             Class<?> dfCls = ReflectionKit.findClass("net.minecraft.world.level.levelgen.densityfunction.DensityFunction");
-            if (dfCls != null) {
-                Object surfFn = ReflectionKit.findVirtual(router.getClass(), methodType(dfCls), "chunkSurfaceLevel").invoke(router);
-                MethodHandle sampleMh = ReflectionKit.findVirtual(RandomState.class,
-                    methodType(float.class, dfCls, int.class, int.class, int.class), "sampleBlockValueUncached").bindTo(randomState).bindTo(surfFn);
-                return (bx, bz) -> {
-                    try { return (int) Math.floor((float) sampleMh.invoke(bx, 0, bz)); }
-                    catch (Throwable t) { return Integer.MIN_VALUE; }
-                };
+            if (router != null && dfCls != null) {
+                MethodHandle surfMh = ReflectionKit.findVirtual(router.getClass(), methodType(dfCls), "chunkSurfaceLevel");
+                MethodHandle sampleBase = ReflectionKit.findVirtual(RandomState.class,
+                    methodType(float.class, dfCls, int.class, int.class, int.class), "sampleBlockValueUncached");
+                Object surfFn = surfMh == null ? null : surfMh.invoke(router);
+                if (surfFn != null && sampleBase != null) {
+                    MethodHandle sampleMh = sampleBase.bindTo(randomState).bindTo(surfFn);
+                    return (bx, bz) -> {
+                        try { return (int) Math.floor((float) sampleMh.invoke(bx, 0, bz)); }
+                        catch (Error e) { throw e; } catch (Throwable t) { return Integer.MIN_VALUE; }
+                    };
+                }
             }
-        } catch (Throwable ignored) {}
+        } catch (Error e) { throw e; } catch (Throwable ignored) {}
         return null;
     }
 
     public static boolean isStructureChunk(StructurePlacement placement, ChunkGeneratorStructureState state, int cx, int cz) {
         if (IS_STRUCTURE_CHUNK == null) return false;
-        try { return (boolean) IS_STRUCTURE_CHUNK.invoke(placement, state, cx, cz); } catch (Throwable t) { return false; }
+        try { return (boolean) IS_STRUCTURE_CHUNK.invoke(placement, state, cx, cz); } catch (Error e) { throw e; } catch (Throwable t) { return false; }
     }
 
     public static StructureStart generateStructure(
@@ -211,23 +223,23 @@ public final class NmsWorldGen {
                 return (StructureStart) STRUCT_GEN_26_1.invoke(structure, holder, dimension, registries, generator,
                     biomeSource, randomState, templates, seed, pos, 0, height, biomePred);
             }
-            if (STRUCT_GEN_26_3 != null) {
+            if (STRUCT_GEN_26_3 != null && climateSampler != null) {
                 return (StructureStart) STRUCT_GEN_26_3.invoke(structure, holder, dimension, registries, generator,
                     biomeSource, climateSampler, randomState, templates, seed, pos, 0, height, biomePred);
             }
-        } catch (Throwable ignored) {}
+        } catch (Error e) { throw e; } catch (Throwable ignored) {}
         return null;
     }
 
     public static StructureTemplateManager resolveTemplateManager(ServerLevel level) {
         MethodHandle mh = ReflectionKit.findVirtual(ServerLevel.class, methodType(StructureTemplateManager.class), "getStructureTemplateManager", "getStructureManager");
         if (mh == null) return null;
-        try { return (StructureTemplateManager) mh.invoke(level); } catch (Throwable ignored) { return null; }
+        try { return (StructureTemplateManager) mh.invoke(level); } catch (Error e) { throw e; } catch (Throwable ignored) { return null; }
     }
 
     public static boolean placeFeature(PlacedFeature feature, WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin) {
         if (PLACE_FEATURE == null) return false;
-        try { return (boolean) PLACE_FEATURE.invoke(feature, level, generator, random, origin); } catch (Throwable ignored) { return false; }
+        try { return (boolean) PLACE_FEATURE.invoke(feature, level, generator, random, origin); } catch (Error e) { throw e; } catch (Throwable ignored) { return false; }
     }
 
     @SuppressWarnings("unchecked")
@@ -241,7 +253,7 @@ public final class NmsWorldGen {
                         && (list.isEmpty() || list.getFirst() instanceof FeatureSorter.StepFeatureData)) {
                         return (List<FeatureSorter.StepFeatureData>) list;
                     }
-                } catch (Throwable ignored) {}
+                } catch (Error e) { throw e; } catch (Throwable ignored) {}
             }
         }
         return null;
@@ -253,7 +265,7 @@ public final class NmsWorldGen {
         if (val != null) return val;
         for (var m : SAMPLER_CTX_CLS.getMethods()) {
             if (m.getParameterCount() == 0 && m.getReturnType() == SAMPLER_CTX_CLS) {
-                try { return m.invoke(null); } catch (Throwable ignored) {}
+                try { return m.invoke(null); } catch (Error e) { throw e; } catch (Throwable ignored) {}
             }
         }
         return null;
@@ -262,6 +274,7 @@ public final class NmsWorldGen {
     private static MethodHandle resolveBiomeManagerWithSource() {
         for (String name : new String[]{"net.minecraft.world.level.biome.BiomeManager$NoiseBiomeSource", "net.minecraft.world.level.biome.BiomeResolver"}) {
             Class<?> iface = ReflectionKit.findClass(name);
+            if (iface == null) continue;
             MethodHandle mh = ReflectionKit.findVirtualAs(BiomeManager.class,
                 methodType(BiomeManager.class, iface), methodType(BiomeManager.class, BiomeManager.class, ChunkAccess.class), "withDifferentSource");
             if (mh != null) return mh;

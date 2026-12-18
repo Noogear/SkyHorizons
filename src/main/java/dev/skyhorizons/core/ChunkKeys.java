@@ -2,7 +2,6 @@ package dev.skyhorizons.core;
 
 /**
  * Single source of truth for zero-allocation 2D coordinate bit-packing and hashing.
- * Replaces 9 duplicated chunkKey/packKey/ChunkPos.asLong helpers across the legacy codebase.
  */
 public final class ChunkKeys {
     private ChunkKeys() {}
@@ -19,10 +18,6 @@ public final class ChunkKeys {
         return (int) (key >>> 32);
     }
 
-    public static long fromBlock(int blockX, int blockZ) {
-        return pack(blockX >> 4, blockZ >> 4);
-    }
-
     public static long regionKey(int chunkX, int chunkZ) {
         return pack(chunkX >> 5, chunkZ >> 5);
     }
@@ -31,8 +26,8 @@ public final class ChunkKeys {
         return pack(chunkX >> 2, chunkZ >> 2);
     }
 
-    public static long cellKey(int cellX, int cellZ) {
-        return pack(cellX, cellZ);
+    public static long cellKeyFromChunk(int chunkX, int chunkZ) {
+        return pack(chunkX >> 3, chunkZ >> 3);
     }
 
     /** Murmur3 fmix64 avalanche for lock-sharding and hash-table distribution. */

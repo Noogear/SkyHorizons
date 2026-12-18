@@ -1,15 +1,24 @@
 package dev.skyhorizons.core;
 
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
-
 /**
  * Adaptive cold/hot refresh throttle per chunk key.
  * Prevents redstone contraptions or flowing fluids from triggering endless far-chunk rebuilds.
  */
 public final class DirtyThrottle {
-    public static final long DEFAULT_COLD_REFRESH_NS = 5_000_000_000L;
+    public static final long DEFAULT_COLD_REFRESH_NS = 8_000_000_000L;
+    static final int MAX_ENTRIES = 16_384;
 
     public record Config(long coldRefreshNs, long hotRefreshNs, long quietResetNs) {
+        public Config {
+            if (coldRefreshNs < 0L || hotRefreshNs < coldRefreshNs || quietResetNs < 0L) {
+                throw new IllegalArgumentException(
+                    "Invalid DirtyThrottle.Config: coldRefreshNs=" + coldRefreshNs
+                        + ", hotRefreshNs=" + hotRefreshNs
+                        + ", quietResetNs=" + quietResetNs
+                );
+            }
+        }
+
         public static final Config DEFAULT = new Config(
             DEFAULT_COLD_REFRESH_NS,
             30_000_000_000L,
@@ -19,12 +28,12 @@ public final class DirtyThrottle {
 
     private static final class State {
         boolean hot;
-        long lastDirtyNs;
-        long lastRebuildNs = Long.MIN_VALUE;
+        long deadline = Long.MIN_VALUE;
+        long lastRefresh = Long.MIN_VALUE;
     }
 
     private final Config config;
-    private final Long2ObjectOpenHashMap<State> states = new Long2ObjectOpenHashMap<>();
+    private final BoundedLongLruMap<State> states = new BoundedLongLruMap<>(MAX_ENTRIES);
 
     public DirtyThrottle(Config config) {
         this.config = config;
@@ -33,29 +42,31 @@ public final class DirtyThrottle {
     public long onDirty(long pos, long now) {
         State state = getOrCreate(pos);
         coolIfQuiet(state, now);
-        state.lastDirtyNs = now;
-        if (state.lastRebuildNs != Long.MIN_VALUE && now - state.lastRebuildNs < config.hotRefreshNs()) {
-            state.hot = true;
+        if (state.deadline == Long.MIN_VALUE) {
+            state.deadline = now + (state.hot ? config.hotRefreshNs() : config.coldRefreshNs());
         }
-        return now + (state.hot ? config.hotRefreshNs() : config.coldRefreshNs());
+        return state.deadline;
     }
 
     public long trip(long pos, long now) {
         State state = getOrCreate(pos);
         state.hot = true;
-        state.lastDirtyNs = now;
-        return now + config.hotRefreshNs();
+        if (state.deadline == Long.MIN_VALUE) {
+            state.deadline = now + config.hotRefreshNs();
+        }
+        return state.deadline;
     }
 
     public void onRebuildStart(long pos, long now) {
-        State state = states.get(pos);
-        if (state == null) return;
-        coolIfQuiet(state, now);
-        state.lastRebuildNs = now;
+        State state = states.touch(pos);
+        if (state != null && state.deadline != Long.MIN_VALUE) {
+            state.deadline = Long.MIN_VALUE;
+            state.lastRefresh = now;
+        }
     }
 
     public boolean isHot(long pos, long now) {
-        State state = states.get(pos);
+        State state = states.peek(pos);
         if (state == null) return false;
         coolIfQuiet(state, now);
         return state.hot;
@@ -74,19 +85,15 @@ public final class DirtyThrottle {
     }
 
     private void coolIfQuiet(State state, long now) {
-        if (!state.hot) return;
-        if (config.quietResetNs() == 0L || now - state.lastDirtyNs >= config.quietResetNs()) {
+        if (state.hot && state.deadline == Long.MIN_VALUE
+            && state.lastRefresh != Long.MIN_VALUE
+            && now - state.lastRefresh >= config.quietResetNs()) {
             state.hot = false;
-            state.lastRebuildNs = Long.MIN_VALUE;
+            state.lastRefresh = Long.MIN_VALUE;
         }
     }
 
     private State getOrCreate(long pos) {
-        State state = states.get(pos);
-        if (state == null) {
-            state = new State();
-            states.put(pos, state);
-        }
-        return state;
+        return states.getOrCreate(pos, State::new);
     }
 }

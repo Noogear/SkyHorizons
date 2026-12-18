@@ -1,5 +1,6 @@
 package dev.skyhorizons.nms;
 
+import ca.spottedleaf.moonrise.common.PlatformHooks;
 import io.netty.channel.Channel;
 import io.papermc.paper.configuration.GlobalConfiguration;
 import net.minecraft.server.MinecraftServer;
@@ -66,8 +67,13 @@ public final class NmsPlatformInfo {
         }
     }
 
+    public static ServerPlayer handleOf(Player player) {
+        return player instanceof CraftPlayer cp ? cp.getHandle() : null;
+    }
+
     public static Channel channelOf(Player player) {
-        return ((CraftPlayer) player).getHandle().connection.connection.channel;
+        ServerPlayer handle = handleOf(player);
+        return handle != null ? handle.connection.connection.channel : null;
     }
 
     public static boolean isFakeChannel(Channel channel) {
@@ -77,7 +83,7 @@ public final class NmsPlatformInfo {
     }
 
     public static ServerLevel levelOf(World world) {
-        return ((CraftWorld) world).getHandle();
+        return world instanceof CraftWorld cw ? cw.getHandle() : null;
     }
 
     public static int playerTrackingRange(ServerLevel level) {
@@ -90,7 +96,7 @@ public final class NmsPlatformInfo {
 
     public static int sendViewDistance(ServerPlayer player) {
         try {
-            int d = player.getBukkitEntity().getSendViewDistance();
+            int d = PlatformHooks.get().getSendViewDistance(player);
             if (d >= 2) return d;
         } catch (RuntimeException | LinkageError ignored) {}
         return Math.max(2, player.level().getServer().getPlayerList().getViewDistance());

@@ -101,7 +101,6 @@ public final class PatchableTemplate {
         }
     }
 
-    public boolean isRaw() { return raw; }
     public int bytes() { return bodyBytes; }
     public int framedBytes() { return framedBytes; }
     public int uncompressedBytes() { return uncompressedBytes; }

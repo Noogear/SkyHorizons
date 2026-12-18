@@ -262,6 +262,11 @@ public final class FrameCache {
     }
 
     public void put(Object source, long pos, ChunkFrame frame, long now) {
+        if (frame.weight() > limit) {
+            SourceTable table = bySource.get(sourceKey(source));
+            if (table != null) removeDirect(table, pos);
+            return;
+        }
         putDirect(register(source), pos, frame, now);
     }
 

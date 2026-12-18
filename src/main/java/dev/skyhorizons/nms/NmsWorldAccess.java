@@ -63,7 +63,7 @@ public final class NmsWorldAccess {
     }
 
     public static boolean isChunkCleanOnDisk(ChunkAccess chunk) {
-        if (CHUNK_UNSAVED == null) return false;
+        if (CHUNK_UNSAVED == null || chunk == null || !chunk.isLightCorrect()) return false;
         try {
             return !(boolean) CHUNK_UNSAVED.get(chunk);
         } catch (Throwable t) {
@@ -73,7 +73,9 @@ public final class NmsWorldAccess {
 
     @SuppressWarnings("unchecked")
     public static Strategy<BlockState> blockStateStrategy(PalettedContainer<BlockState> container) {
-        if (CONTAINER_STRATEGY == null) return null;
+        if (CONTAINER_STRATEGY == null) {
+            throw new IllegalStateException("Cannot resolve PalettedContainer.strategy");
+        }
         return (Strategy<BlockState>) CONTAINER_STRATEGY.get(container);
     }
 

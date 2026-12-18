@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Block-entity stripping and volatile NBT normalization rules extracted from legacy {@code SkyChunkEncoder}.
+ * Block-entity stripping and volatile NBT normalization rules for distant chunk encoding.
  */
 public final class BlockEntityFilter {
     private static final byte ACTION_KEEP = 0;
@@ -37,66 +37,73 @@ public final class BlockEntityFilter {
         for (var entry : BuiltInRegistries.BLOCK_ENTITY_TYPE.entrySet()) {
             Identifier id = entry.getKey().identifier();
             BlockEntityType<?> type = entry.getValue();
-            String path = id.getPath();
             byte action = ACTION_KEEP;
-            if (strip.logic() && strip.logicBlocks().contains(path)) {
-                action = ACTION_SKIP_LOSSLESS;
-            } else if (strip.far() && strip.farBlocks().contains(path)) {
-                action = ACTION_SKIP_LOSSY;
-            } else if (strip.noTagBlocks().contains(path)) {
-                action = ACTION_EMPTY_TAG;
+            if (id.getNamespace().equals("minecraft")) {
+                String path = id.getPath();
+                if (strip.far() && strip.farBlocks().contains(path)) {
+                    action = ACTION_SKIP_LOSSY;
+                } else if (strip.logic() && strip.logicBlocks().contains(path)) {
+                    action = ACTION_SKIP_LOSSLESS;
+                } else if (strip.noTagBlocks().contains(path)) {
+                    action = ACTION_EMPTY_TAG;
+                }
+                if (action != ACTION_KEEP) actionByType.put(type, action);
+                Rule rule = new Rule(type, action);
+                rulesById.put(id.toString(), rule);
+                rulesById.put(path, rule);
+            } else {
+                rulesById.put(id.toString(), new Rule(type, ACTION_KEEP));
             }
-            Rule rule = new Rule(type, action);
-            rulesById.put(id.toString(), rule);
-            rulesById.put(path, rule);
-            actionByType.put(type, action);
         }
-    }
-
-    public static boolean shouldStrip(String name, PluginConfig.Strip strip) {
-        if (name == null) return false;
-        String path = name.startsWith("minecraft:") ? name.substring("minecraft:".length()) : name;
-        return (strip.logic() && strip.logicBlocks().contains(path))
-            || (strip.far() && strip.farBlocks().contains(path));
     }
 
     public static CompoundTag normalizeVolatileNbt(CompoundTag tag) {
         if (tag == null || tag.isEmpty()) return tag;
-        if (tag.contains("LootTable") || tag.contains("LootTableSeed")) {
+        if (tag.contains("Delay")) {
             CompoundTag copy = tag.copy();
-            copy.remove("LootTable");
-            copy.remove("LootTableSeed");
+            copy.remove("Delay");
             return copy;
         }
         return tag;
     }
 
-    public void addLive(List<Entry> out, BlockEntity entity) {
+    public boolean addLive(List<Entry> out, BlockEntity entity) {
         byte action = actionByType.getOrDefault(entity.getType(), ACTION_KEEP);
-        if (action == ACTION_SKIP_LOSSLESS || action == ACTION_SKIP_LOSSY) return;
-        CompoundTag tag = action == ACTION_EMPTY_TAG
-            ? new CompoundTag()
-            : normalizeVolatileNbt(NmsWorldAccess.blockEntityUpdateTag(entity, registries));
-        out.add(new Entry(entity.getBlockPos(), entity.getType(), tag));
+        if (action >= ACTION_SKIP_LOSSLESS) {
+            return action == ACTION_SKIP_LOSSY;
+        }
+        CompoundTag tag = null;
+        if (action == ACTION_KEEP) {
+            CompoundTag raw = entity.sanitizeSentNbt(NmsWorldAccess.blockEntityUpdateTag(entity, registries));
+            if (raw != null && !raw.isEmpty()) {
+                raw = normalizeVolatileNbt(raw);
+                if (raw != null && !raw.isEmpty()) tag = raw;
+            }
+        }
+        out.add(new Entry(entity.getBlockPos().immutable(), entity.getType(), tag));
+        return false;
     }
 
-    public void addFromNbt(List<Entry> out, BlockPos pos, BlockState state, CompoundTag beTag) {
+    public boolean addFromNbt(List<Entry> out, BlockPos pos, BlockState state, CompoundTag beTag) {
         String id = beTag.getStringOr("id", "");
-        if (id.isEmpty()) return;
+        if (id.isEmpty()) return false;
         Rule rule = rulesById.get(id);
-        if (rule == null) return;
-        if (rule.action == ACTION_SKIP_LOSSLESS || rule.action == ACTION_SKIP_LOSSY) return;
+        if (rule == null) return false;
+        if (rule.action >= ACTION_SKIP_LOSSLESS) {
+            return rule.action == ACTION_SKIP_LOSSY;
+        }
+        if (!rule.type.isValid(state)) return false;
         if (rule.action == ACTION_EMPTY_TAG) {
-            out.add(new Entry(pos, rule.type, new CompoundTag()));
-            return;
+            out.add(new Entry(pos.immutable(), rule.type, null));
+            return false;
         }
         try {
             BlockEntity loaded = NmsWorldAccess.loadBlockEntity(pos, state, beTag, registries);
             if (loaded != null) {
-                CompoundTag update = normalizeVolatileNbt(NmsWorldAccess.blockEntityUpdateTag(loaded, registries));
-                out.add(new Entry(pos, rule.type, update));
+                return addLive(out, loaded);
             }
         } catch (RuntimeException ignored) {
         }
+        return false;
     }
 }

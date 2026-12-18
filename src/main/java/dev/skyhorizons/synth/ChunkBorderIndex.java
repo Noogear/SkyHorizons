@@ -35,7 +35,6 @@ public final class ChunkBorderIndex {
     private static final int MAX_SPILLOVER_CHUNKS = 1024;
     private static final int MAX_SPILL_BLOCKS_PER_CHUNK = 96;
     private static final long SPILLOVER_TTL_NS = 120_000_000_000L;
-    private static final int MAX_HALO_ENTRIES_PER_FACE = 128;
 
     public record SpillBlock(int x, int y, int z, BlockState state) {}
 
@@ -77,6 +76,10 @@ public final class ChunkBorderIndex {
     private final ExpiringLongMap<SpilloverEntry> spillovers = new ExpiringLongMap<>(
         64, MAX_SPILLOVER_CHUNKS, 10_000_000_000L, e -> e.expiresAtNs);
 
+    private volatile boolean anyVoid;
+    private volatile boolean anyDeepOcean;
+    private volatile boolean anySyntheticLight;
+
     public BorderSummary get(int cx, int cz) {
         return summaries.get(ChunkKeys.pack(cx, cz));
     }
@@ -86,17 +89,20 @@ public final class ChunkBorderIndex {
     }
 
     public void recordSpillover(int tx, int tz, int localX, int worldY, int localZ, BlockState state) {
+        if (state == null || state.isAir()) return;
         long now = System.nanoTime();
+        long expiresAt = now + SPILLOVER_TTL_NS;
         long key = ChunkKeys.pack(tx, tz);
         SpillBlock block = new SpillBlock(localX, worldY, localZ, state);
-        SpilloverEntry incoming = new SpilloverEntry(now + SPILLOVER_TTL_NS);
-        incoming.blocks.add(block);
-        spillovers.upsert(key, incoming, now, (existing, add) -> {
+        spillovers.mutateOrPut(key, now, () -> {
+            SpilloverEntry created = new SpilloverEntry(expiresAt);
+            created.blocks.add(block);
+            return created;
+        }, existing -> {
             if (existing.blocks.size() < MAX_SPILL_BLOCKS_PER_CHUNK) {
                 existing.blocks.add(block);
-                existing.expiresAtNs = add.expiresAtNs;
+                existing.expiresAtNs = expiresAt;
             }
-            return existing;
         });
     }
 
@@ -106,6 +112,7 @@ public final class ChunkBorderIndex {
     }
 
     public boolean hasCoherentVoidNeighbors(int cx, int cz) {
+        if (!anyVoid) return false;
         int hits = 0;
         BorderSummary n = get(cx, cz - 1); if (n != null && n.tag == TAG_VOID) hits++;
         BorderSummary s = get(cx, cz + 1); if (s != null && s.tag == TAG_VOID) hits++;
@@ -117,6 +124,7 @@ public final class ChunkBorderIndex {
     }
 
     public Holder<Biome> coherentDeepOceanBiome(int cx, int cz) {
+        if (!anyDeepOcean) return null;
         BorderSummary n = get(cx, cz - 1);
         BorderSummary s = get(cx, cz + 1);
         BorderSummary w = get(cx - 1, cz);
@@ -132,19 +140,29 @@ public final class ChunkBorderIndex {
     }
 
     public void publishSynthetic(int cx, int cz, ChunkFrameEncoder.Snapshot snap, int sectionCount, byte tag, Holder<Biome> dominantBiome) {
-        int[] lN = null, lS = null, lW = null, lE = null;
-        if (snap != null && tag == TAG_NORMAL) {
-            boolean anyBlockLight = false;
-            for (int si = 0; si < sectionCount; si++) {
-                if (snap.block[si + 1] != null) { anyBlockLight = true; break; }
-            }
-            if (anyBlockLight) {
-                lN = extractFaceHalo(snap.block, sectionCount, true, 0);
-                lS = extractFaceHalo(snap.block, sectionCount, true, 15);
-                lW = extractFaceHalo(snap.block, sectionCount, false, 0);
-                lE = extractFaceHalo(snap.block, sectionCount, false, 15);
-            }
+        if (snap == null) {
+            if (tag == TAG_NORMAL) return;
+            if (tag == TAG_VOID && !anyVoid) anyVoid = true;
+            else if (tag == TAG_DEEP_OCEAN && !anyDeepOcean) anyDeepOcean = true;
+            put(cx, cz, new BorderSummary(tag, dominantBiome, null, null, null, null));
+            return;
         }
+        int[] lN = null, lS = null, lW = null, lE = null;
+        boolean anyBlockLight = false;
+        for (int si = 0; si < sectionCount; si++) {
+            if (snap.block[si + 1] != null) { anyBlockLight = true; break; }
+        }
+        if (anyBlockLight) {
+            lN = extractFaceHalo(snap.block, sectionCount, true, 0);
+            lS = extractFaceHalo(snap.block, sectionCount, true, 15);
+            lW = extractFaceHalo(snap.block, sectionCount, false, 0);
+            lE = extractFaceHalo(snap.block, sectionCount, false, 15);
+        }
+        boolean hasHalo = lN != null || lS != null || lW != null || lE != null;
+        if (tag == TAG_NORMAL && !hasHalo) return;
+        if (hasHalo && !anySyntheticLight) anySyntheticLight = true;
+        if (tag == TAG_VOID && !anyVoid) anyVoid = true;
+        else if (tag == TAG_DEEP_OCEAN && !anyDeepOcean) anyDeepOcean = true;
         put(cx, cz, new BorderSummary(tag, dominantBiome, lN, lS, lW, lE));
     }
 
@@ -158,33 +176,31 @@ public final class ChunkBorderIndex {
                 for (int u = 0; u < 16; u++) {
                     int lvl = scanX ? dl.get(u, ly, fixedCoord) : dl.get(fixedCoord, ly, u);
                     if (lvl >= 2) {
-                        if (buf == null) buf = new int[16];
-                        else if (count == buf.length) {
-                            if (count >= MAX_HALO_ENTRIES_PER_FACE) return buf;
-                            buf = Arrays.copyOf(buf, Math.min(MAX_HALO_ENTRIES_PER_FACE, buf.length << 1));
-                        }
+                        if (buf == null) buf = new int[32];
+                        else if (count == buf.length) buf = Arrays.copyOf(buf, buf.length << 1);
                         buf[count++] = (si << 12) | (ly << 8) | (u << 4) | lvl;
                     }
                 }
             }
         }
-        return (buf == null || count == buf.length) ? buf : Arrays.copyOf(buf, count);
+        if (count == 0) return null;
+        return count == buf.length ? buf : Arrays.copyOf(buf, count);
     }
 
     public int seedBlockLightFromNeighbors(
-        ServerLevel level, int cx, int cz,
+        ServerLevel level, WorldTopology topology, int cx, int cz,
         ChunkFrameEncoder.Snapshot snap, LevelChunkSection solidStoneSection,
         int sectionCount, int[] queue, int tail, int maxQ, SynthScratch pool
     ) {
-        tail = seedFromNeighborDir(level, cx, cz - 1, DIR_S, true, 15, 0, 1, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
-        tail = seedFromNeighborDir(level, cx, cz + 1, DIR_N, true, 0, 15, 0, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
-        tail = seedFromNeighborDir(level, cx - 1, cz, DIR_E, false, 15, 0, 3, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
-        tail = seedFromNeighborDir(level, cx + 1, cz, DIR_W, false, 0, 15, 2, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
+        tail = seedFromNeighborDir(level, topology, cx, cz - 1, DIR_S, true, 15, 0, SyntheticLighting.DIR_NEG_Z, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
+        tail = seedFromNeighborDir(level, topology, cx, cz + 1, DIR_N, true, 0, 15, SyntheticLighting.DIR_POS_Z, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
+        tail = seedFromNeighborDir(level, topology, cx - 1, cz, DIR_E, false, 15, 0, SyntheticLighting.DIR_NEG_X, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
+        tail = seedFromNeighborDir(level, topology, cx + 1, cz, DIR_W, false, 0, 15, SyntheticLighting.DIR_POS_X, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
         return tail;
     }
 
     private int seedFromNeighborDir(
-        ServerLevel level, int nx, int nz, int neighborFace,
+        ServerLevel level, WorldTopology topology, int nx, int nz, int neighborFace,
         boolean scanX, int nFixed, int ourFixed, int skipDir,
         ChunkFrameEncoder.Snapshot snap, LevelChunkSection solidStoneSection,
         int sectionCount, int[] queue, int tail, int maxQ, SynthScratch pool
@@ -192,6 +208,7 @@ public final class ChunkBorderIndex {
         if (tail >= maxQ) return tail;
         LevelChunk realNeighbor = NmsWorldAccess.getFullChunkIfLoaded(level, nx, nz);
         if (realNeighbor != null) {
+            if (topology != null) topology.observeLoadedChunk(realNeighbor);
             var blockNibbles = NmsWorldAccess.blockNibbles(realNeighbor);
             if (blockNibbles != null) {
                 for (int si = 0; si < sectionCount && tail < maxQ; si++) {
@@ -216,6 +233,7 @@ public final class ChunkBorderIndex {
             }
             return tail;
         }
+        if (!anySyntheticLight) return tail;
         BorderSummary summary = get(nx, nz);
         if (summary == null) return tail;
         int[] halo = summary.lightOnFace(neighborFace);
@@ -252,7 +270,7 @@ public final class ChunkBorderIndex {
         if (nextLvl > dl.get(x, ly, z)) {
             dl.set(x, ly, z, nextLvl);
             if (nextLvl > 1 && tail < maxQ) {
-                queue[tail++] = (skipDir << 20) | (nextLvl << 16) | (si << 12) | (ly << 8) | (z << 4) | x;
+                queue[tail++] = SyntheticLighting.packBfsEntry(skipDir, nextLvl, si, ly, z, x);
             }
         }
         return tail;

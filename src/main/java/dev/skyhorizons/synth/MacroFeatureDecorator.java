@@ -206,14 +206,11 @@ public final class MacroFeatureDecorator {
         int baseX = cx << 4, baseZ = cz << 4;
         scratch.origin.set(baseX, proto.getMinY(), baseZ);
         long decorationSeed = scratch.random.setDecorationSeed(seed, baseX, baseZ);
-        boolean placedAny = false;
         for (int i = 0, n = merged.size(); i < n; i++) {
             IndexedFeature f = merged.get(i);
             scratch.random.setFeatureSeed(decorationSeed, f.featureIndex(), f.stepOrdinal());
-            if (NmsWorldGen.placeFeature(f.feature(), singleChunkLevel, generator, scratch.random, scratch.origin)) {
-                placedAny = true;
-            }
+            NmsWorldGen.placeFeature(f.feature(), singleChunkLevel, generator, scratch.random, scratch.origin);
         }
-        return placedAny;
+        return primeHeightmaps;
     }
 }

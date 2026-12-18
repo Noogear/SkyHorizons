@@ -9,21 +9,23 @@ import dev.skyhorizons.core.ScratchPool;
 import dev.skyhorizons.core.TokenBucket;
 import dev.skyhorizons.farplayer.FarPlayerIndex;
 import dev.skyhorizons.farplayer.FarPlayerSession;
+import dev.skyhorizons.nms.NmsNbtReader;
 import dev.skyhorizons.nms.NmsPlatformInfo;
+import dev.skyhorizons.nms.NmsTransport;
 import dev.skyhorizons.stream.HorizonStreamer;
 import dev.skyhorizons.stream.PacketObserver;
 import dev.skyhorizons.stream.PlayerSessionHandler;
 import io.netty.channel.Channel;
-import io.papermc.paper.network.ChannelInitializeListenerHolder;
-import net.kyori.adventure.key.Key;
+import io.papermc.paper.connection.PaperCommonConnection;
+import io.papermc.paper.event.connection.configuration.PlayerConnectionInitialConfigureEvent;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import org.bukkit.Bukkit;
+import org.bukkit.World;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
-import org.bukkit.craftbukkit.CraftServer;
-import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -31,22 +33,21 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 
 /** Composition root for SkyHorizons v2. */
 public final class SkyHorizonsPlugin extends JavaPlugin {
-    private static final Key CHANNEL_KEY = Key.key("skyhorizons", "stream");
+    private static volatile SkyHorizonsPlugin instance;
 
     private volatile PluginConfig config;
     private volatile FrameCache cache;
@@ -58,23 +59,38 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
     private ExecutorService ioWorkers, encodeWorkers;
     private volatile ExecutorService synthWorkers;
     private int synthWorkerCount;
-    private ScheduledExecutorService auxScheduler;
-    private ScheduledFuture<?> permissionTask;
     private Semaphore chunkSlots, lightLoads;
     private int maxChunkSlots, workerCount;
     private WorldLifecycle worldLifecycle;
     private FarPlayerIndex farPlayers;
     private ExternalHooks.Permissions permissions;
 
+    private final Object lifecycleLock = new Object();
     private final Map<Channel, PlayerSessionHandler> sessions = new ConcurrentHashMap<>();
-    private final Set<UUID> dirtyPermissions = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, AtomicBoolean> permissionDirty = new ConcurrentHashMap<>();
     private final LongAdder realSends = new LongAdder(), airSends = new LongAdder(), directSends = new LongAdder(),
         fallbackSends = new LongAdder(), wireBytes = new LongAdder(), dedupedInvalidates = new LongAdder(),
         suppressedPromotions = new LongAdder(), synthGenerated = new LongAdder();
     private long startNanos;
 
+    // Public API for skyblock plugins / FAWE scripts to force immediate refresh of modified chunks.
+    public static void invalidate(World world, int chunkX, int chunkZ) {
+        SkyHorizonsPlugin plugin = instance;
+        if (plugin == null || plugin.stopped || world == null || plugin.worldLifecycle == null) return;
+        WorldChunkService source = plugin.worldLifecycle.get(world);
+        if (source != null) source.invalidate(chunkX, chunkZ, true);
+    }
+
+    public static void invalidate(World world) {
+        SkyHorizonsPlugin plugin = instance;
+        if (plugin == null || plugin.stopped || world == null || plugin.worldLifecycle == null) return;
+        WorldChunkService source = plugin.worldLifecycle.get(world);
+        if (source != null) source.invalidateAll();
+    }
+
     @Override
     public void onEnable() {
+        instance = this;
         startNanos = System.nanoTime();
         stopped = false;
         saveDefaultConfig();
@@ -91,73 +107,81 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
         globalBucket = TokenBucket.shared(config.effectiveGlobalRate(isRawMode()));
 
         workerCount = config.workers();
-        maxChunkSlots = Math.max(16, workerCount * 16);
+        maxChunkSlots = 256;
         chunkSlots = new Semaphore(maxChunkSlots);
         lightLoads = new Semaphore(Math.max(4, workerCount * 2));
         ioWorkers = newDaemonPool(Math.max(2, Math.min(4, workerCount)), "SkyHorizons-IO");
         encodeWorkers = newDaemonPool(workerCount, "SkyHorizons-Encode");
-        auxScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "SkyHorizons-Aux");
-            t.setDaemon(true);
-            return t;
-        });
 
         farPlayers = new FarPlayerIndex();
         scheduler = new HorizonScheduler(() -> worldLifecycle == null ? List.of() : worldLifecycle.activeServices(),
             config.deltaIntervalTicks() * 50_000_000L, getLogger());
         worldLifecycle = new WorldLifecycle(this, () -> config, () -> cache, scheduler,
-            ioWorkers, encodeWorkers, this::lazySynthWorkers, chunkSlots, lightLoads, dedupedInvalidates, synthGenerated, getLogger());
+            ioWorkers, encodeWorkers, this::lazySynthWorkers, chunkSlots, lightLoads, dedupedInvalidates, synthGenerated,
+            farPlayers::clearWorld, getLogger());
         worldLifecycle.openAllLoaded();
 
-        permissions = ExternalHooks.Permissions.hook(dirtyPermissions::add, this::markAllPermissionsDirty, getLogger());
-        ChannelInitializeListenerHolder.addListener(CHANNEL_KEY, this::attachChannel);
+        permissions = Bukkit.getPluginManager().isPluginEnabled("LuckPerms")
+            ? ExternalHooks.Permissions.hook(this, this::markPermissionDirty, this::markAllPermissionsDirty, getLogger())
+            : ExternalHooks.Permissions.polling();
         Bukkit.getPluginManager().registerEvents(new PlatformListeners(this), this);
         AdminCommands.register(this);
 
-        schedulePermissionRefresh();
         logProxyCompressionStatus();
 
         for (Player player : Bukkit.getOnlinePlayers()) {
-            Channel ch = NmsPlatformInfo.channelOf(player);
-            if (ch != null && ch.isActive()) {
-                attachChannel(ch);
-                onPlayerJoin(player);
-            }
+            player.getScheduler().run(this, task -> onPlayerJoin(player), null);
         }
     }
 
     @Override
     public void onDisable() {
-        stopped = true;
-        ChannelInitializeListenerHolder.removeListener(CHANNEL_KEY);
-        if (permissionTask != null) permissionTask.cancel(false);
-        if (permissions != null) permissions.close();
-        sessions.forEach((ch, h) -> { if (ch.isActive()) ch.eventLoop().execute(h::detach); });
-        sessions.clear();
-        if (worldLifecycle != null) worldLifecycle.closeAll();
-        if (farPlayers != null) farPlayers.clear();
-        if (scheduler != null) scheduler.close();
-        shutdownPool(ioWorkers);
-        shutdownPool(encodeWorkers);
-        shutdownSynthPool();
-        shutdownPool(auxScheduler);
-        ScratchPool.closeAll();
+        synchronized (lifecycleLock) {
+            stopped = true;
+            instance = null;
+            if (permissions != null) permissions.close();
+            permissionDirty.clear();
+            sessions.forEach((ch, h) -> { if (ch.isActive()) ch.eventLoop().execute(h::detach); });
+            sessions.clear();
+            if (worldLifecycle != null) worldLifecycle.closeAll();
+            if (farPlayers != null) farPlayers.clear();
+            if (scheduler != null) scheduler.close();
+            shutdownPool(ioWorkers);
+            shutdownPool(encodeWorkers);
+            shutdownSynthPool();
+            ScratchPool.closeAll();
+            NmsNbtReader.clearCaches();
+        }
     }
 
     public WorldLifecycle worlds() { return worldLifecycle; }
 
+    public void onPlayerConfigure(PlayerConnectionInitialConfigureEvent event) {
+        if (stopped) return;
+        var connection = event.getConnection();
+        UUID id = connection.getProfile().getId();
+        if ((id != null && bedrock.isBedrock(id)) || !(connection instanceof PaperCommonConnection<?> paper)) return;
+        try {
+            Channel ch = NmsTransport.channel(paper);
+            if (!NmsPlatformInfo.isFakeChannel(ch)) {
+                ch.eventLoop().execute(() -> attachChannel(ch));
+            }
+        } catch (ReflectiveOperationException | LinkageError e) {
+            getLogger().warning("Attaching after login: " + e);
+        }
+    }
+
     private void attachChannel(Channel channel) {
-        if (stopped || channel == null || !channel.isActive()) return;
+        if (stopped || NmsPlatformInfo.isFakeChannel(channel)
+            || channel.pipeline().get(PlayerSessionHandler.NAME) != null
+            || channel.pipeline().get("packet_handler") == null) return;
         sessions.computeIfAbsent(channel, ch -> {
             var streamerDeps = new HorizonStreamer.SharedDeps(() -> config, globalBucket, isRawMode(),
                 directSends, fallbackSends, realSends, airSends, wireBytes);
             var sessionDeps = new PlayerSessionHandler.SessionDeps(streamerDeps, () -> config, () -> stopped,
                 worldLifecycle::get, worldLifecycle::isDimensionEnabled, suppressedPromotions, getLogger());
             var handler = new PlayerSessionHandler(sessionDeps, new FarPlayerSession(farPlayers, () -> config.farPlayers()));
-            if (ch.pipeline().get(PlayerSessionHandler.NAME) == null) {
-                if (ch.pipeline().get("packet_handler") != null) ch.pipeline().addBefore("packet_handler", PlayerSessionHandler.NAME, handler);
-                else ch.pipeline().addLast(PlayerSessionHandler.NAME, handler);
-            }
+            ch.pipeline().addBefore("packet_handler", PlayerSessionHandler.NAME, handler);
             ch.closeFuture().addListener(f -> sessions.remove(ch, handler));
             return handler;
         });
@@ -169,73 +193,154 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
     private void syncPlayerSession(Player player, boolean initialJoin) {
         if (stopped) return;
         Channel ch = NmsPlatformInfo.channelOf(player);
-        if (ch == null || !ch.isActive()) return;
-        if (initialJoin && bedrock.isBedrock(player.getUniqueId())) {
-            PlayerSessionHandler removed = sessions.remove(ch);
-            if (removed != null) ch.eventLoop().execute(removed::detach);
+        if (NmsPlatformInfo.isFakeChannel(ch)) return;
+        UUID uuid = player.getUniqueId();
+        if (bedrock.isBedrock(uuid)) {
+            permissionDirty.remove(uuid);
+            ch.eventLoop().execute(() -> {
+                PlayerSessionHandler removed = sessions.remove(ch);
+                if (removed != null) removed.detach();
+            });
             return;
         }
-        ServerPlayer handle = ((CraftPlayer) player).getHandle();
+        ServerPlayer handle = NmsPlatformInfo.handleOf(player);
+        if (handle == null) return;
         ServerLevel level = handle.level();
         WorldChunkService source = worldLifecycle.get(level);
         int dist = permittedDistance(player), vanilla = Math.max(2, NmsPlatformInfo.sendViewDistance(handle));
         double px = handle.getX(), py = handle.getY(), pz = handle.getZ();
-        if (config.farPlayers().isEnabledIn(player.getWorld().getName())) farPlayers.update(handle);
-        else farPlayers.remove(handle.getUUID());
+        if (source != null && source.farPlayersEnabled) farPlayers.update(handle);
+        else farPlayers.remove(uuid);
+
+        if (!initialJoin) {
+            ch.eventLoop().execute(() -> {
+                attachChannel(ch);
+                PlayerSessionHandler h = sessions.get(ch);
+                if (h != null && !h.isRemoved()) h.updateSessionWorld(level, source, px, py, pz, dist, vanilla);
+            });
+            return;
+        }
+
+        var dirtyFlag = new AtomicBoolean(false);
+        permissionDirty.put(uuid, dirtyFlag);
+        ch.closeFuture().addListener(f -> permissionDirty.remove(uuid, dirtyFlag));
+
         ch.eventLoop().execute(() -> {
+            attachChannel(ch);
             PlayerSessionHandler h = sessions.get(ch);
-            if (h == null || h.isRemoved()) return;
-            if (initialJoin) {
+            if (h != null && !h.isRemoved()) {
                 h.joined();
-                h.bindSession(handle.getUUID(), handle.getId(), level, source, px, py, pz, dist, vanilla);
-            } else {
-                h.updateSessionWorld(level, source, px, py, pz, dist, vanilla);
+                h.bindSession(uuid, handle.getId(), level, source, px, py, pz, dist, vanilla);
             }
         });
-    }
 
-    public void onPlayerQuit(Player player) {
-        dirtyPermissions.remove(player.getUniqueId());
-        farPlayers.remove(player.getUniqueId());
-        Channel ch = NmsPlatformInfo.channelOf(player);
-        if (ch != null) sessions.remove(ch);
-    }
+        // Adaptive Folia-safe per-player regional sampler: 5-tick fast path when far-players enabled, 20-tick otherwise.
+        final int periodTicks = config.farPlayers().enabled() ? FarPlayerSession.TIER1_TICKS : 20;
+        final int permModulo = Math.max(1, 250 / periodTicks);
+        player.getScheduler().runAtFixedRate(this, new Consumer<ScheduledTask>() {
+            int permTicks = Math.floorMod(uuid.hashCode(), permModulo);
+            int slowTicks = 0;
+            int lastDistance = dist;
+            int lastVanilla = vanilla;
+            PlayerSessionHandler cachedHandler;
 
-    private void markAllPermissionsDirty() {
-        for (Player p : Bukkit.getOnlinePlayers()) dirtyPermissions.add(p.getUniqueId());
-    }
-
-    private void schedulePermissionRefresh() {
-        if (permissionTask != null) permissionTask.cancel(false);
-        long periodSec = permissions.eventDriven ? 2L : 5L;
-        permissionTask = auxScheduler.scheduleAtFixedRate(() -> {
-            if (stopped) return;
-            if (!permissions.eventDriven) markAllPermissionsDirty();
-            if (!dirtyPermissions.isEmpty()) {
-                for (var it = dirtyPermissions.iterator(); it.hasNext(); ) {
-                    UUID id = it.next();
-                    it.remove();
-                    Player p = Bukkit.getPlayer(id);
-                    if (p == null || !p.isOnline()) continue;
-                    int dist = permittedDistance(p);
-                    int vanilla = Math.max(2, NmsPlatformInfo.sendViewDistance(((CraftPlayer) p).getHandle()));
-                    Channel ch = NmsPlatformInfo.channelOf(p);
-                    if (ch != null && ch.isActive()) {
-                        ch.eventLoop().execute(() -> {
-                            PlayerSessionHandler h = sessions.get(ch);
-                            if (h != null && !h.isRemoved()) h.updateSessionPermission(dist, vanilla);
-                        });
+            @Override
+            public void accept(ScheduledTask task) {
+                if (stopped || !ch.isActive()) {
+                    permissionDirty.remove(uuid, dirtyFlag);
+                    farPlayers.remove(uuid);
+                    task.cancel();
+                    return;
+                }
+                var fp = config.farPlayers();
+                if (fp.enabled()) {
+                    WorldChunkService svc = worldLifecycle.get(handle.level());
+                    if (svc == null || !svc.farPlayersEnabled) {
+                        farPlayers.remove(uuid);
+                    } else if (sessions.size() > 1) {
+                        boolean sampleSlow = false;
+                        if (slowTicks <= 0) {
+                            sampleSlow = true;
+                            slowTicks = fp.slowSampleTicks();
+                        }
+                        slowTicks -= periodTicks;
+                        farPlayers.update(handle, sampleSlow);
+                    }
+                }
+                if ((dirtyFlag.get() && dirtyFlag.getAndSet(false))
+                    || (!(permissions != null && permissions.eventDriven) && ++permTicks % permModulo == 0)) {
+                    int nextDist = permittedDistance(player);
+                    int nextVanilla = Math.max(2, NmsPlatformInfo.sendViewDistance(handle));
+                    if (nextDist != lastDistance || nextVanilla != lastVanilla) {
+                        lastDistance = nextDist;
+                        lastVanilla = nextVanilla;
+                        var handler = cachedHandler;
+                        if (handler == null || handler.isRemoved()) handler = cachedHandler = sessions.get(ch);
+                        if (handler != null) handler.updateSessionPermission(nextDist, nextVanilla);
                     }
                 }
             }
-            var fpCfg = config.farPlayers();
-            if (fpCfg.enabled()) {
-                for (Player p : Bukkit.getOnlinePlayers()) {
-                    if (fpCfg.isEnabledIn(p.getWorld().getName())) farPlayers.update(((CraftPlayer) p).getHandle());
-                    else farPlayers.remove(p.getUniqueId());
-                }
-            }
-        }, periodSec, periodSec, TimeUnit.SECONDS);
+        }, () -> {
+            permissionDirty.remove(uuid, dirtyFlag);
+            farPlayers.remove(uuid);
+        }, periodTicks, periodTicks);
+    }
+
+    public void onPlayerQuit(Player player) {
+        permissionDirty.remove(player.getUniqueId());
+        farPlayers.remove(player.getUniqueId());
+    }
+
+    private void runOnSession(Player player, Consumer<PlayerSessionHandler> action) {
+        runOnSession(NmsPlatformInfo.channelOf(player), action);
+    }
+
+    private void runOnSession(Channel ch, Consumer<PlayerSessionHandler> action) {
+        if (ch != null && ch.isActive()) {
+            ch.eventLoop().execute(() -> {
+                PlayerSessionHandler h = sessions.get(ch);
+                if (h != null && !h.isRemoved()) action.accept(h);
+            });
+        }
+    }
+
+    public void setFarPlayerHidden(Player viewer, UUID target, boolean hidden) {
+        runOnSession(viewer, h -> h.setFarPlayerHidden(target, hidden));
+    }
+
+    public void onCrossWorldTeleport(Player player) {
+        runOnSession(player, PlayerSessionHandler::teleport);
+    }
+
+    public synchronized void onLuckPermsStateChanged(boolean enabled) {
+        if (stopped) return;
+        if (permissions != null) permissions.close();
+        permissions = enabled
+            ? ExternalHooks.Permissions.hook(this, this::markPermissionDirty, this::markAllPermissionsDirty, getLogger())
+            : ExternalHooks.Permissions.polling();
+        markAllPermissionsDirty();
+    }
+
+    public boolean hasActiveSession(Player player) {
+        Channel ch = NmsPlatformInfo.channelOf(player);
+        return ch != null && sessions.containsKey(ch);
+    }
+
+    public String diagnoseNoSession(Player player) {
+        if (bedrock != null && bedrock.isBedrock(player.getUniqueId())) return "Bedrock player skipped";
+        Channel ch = NmsPlatformInfo.channelOf(player);
+        if (NmsPlatformInfo.isFakeChannel(ch)) return "fake/embedded channel skipped";
+        if (worldLifecycle != null && worldLifecycle.get(player.getWorld()) == null) return "world disabled";
+        return "not attached";
+    }
+
+    private void markPermissionDirty(UUID uuid) {
+        var flag = permissionDirty.get(uuid);
+        if (flag != null) flag.set(true);
+    }
+
+    private void markAllPermissionsDirty() {
+        for (var flag : permissionDirty.values()) flag.set(true);
     }
 
     private int permittedDistance(Player player) {
@@ -246,8 +351,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
         return result == 0 ? config.distance() : result;
     }
 
-    private int compressionThreshold() { return ((CraftServer) Bukkit.getServer()).getServer().getCompressionThreshold(); }
-    public boolean isRawMode() { return compressionThreshold() < 0; }
+    public boolean isRawMode() { return NmsPlatformInfo.compressionThreshold() < 0; }
 
     public String transportMode() {
         String base = isRawMode() ? "raw" : "compressed", proxy = NmsPlatformInfo.proxyLabel();
@@ -255,7 +359,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
     }
 
     private void logProxyCompressionStatus() {
-        int threshold = compressionThreshold();
+        int threshold = NmsPlatformInfo.compressionThreshold();
         if (NmsPlatformInfo.isVelocityProxy()) {
             if (threshold < 0) getLogger().info("Velocity proxy detected (network-compression-threshold=-1); raw direct path enabled.");
             else getLogger().warning("Velocity proxy detected with backend compression enabled (threshold=" + threshold + ").");
@@ -271,32 +375,38 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
     }
 
     public void reloadFromCommand(CommandSender sender) {
-        reloadConfig();
-        PluginConfig next;
-        try { next = PluginConfig.read(getConfig(), loadStripConfig()); }
-        catch (IllegalArgumentException e) { sender.sendMessage("Reload failed: " + e.getMessage()); return; }
-        boolean resetSynthPool = !next.terrainSynthesis().enabled()
-            || (synthWorkers != null && synthWorkerCount != next.terrainSynthesis().workers());
-        config = next;
-        bedrock = ExternalHooks.Bedrock.create(next.bedrockSkip(), getLogger());
-        cache = new FrameCache(next.maxBytes(), next.ttl());
-        worldLifecycle.closeAll();
-        if (resetSynthPool) shutdownSynthPool();
-        worldLifecycle.openAllLoaded();
-        scheduler.setDeltaIntervalNs(next.deltaIntervalTicks() * 50_000_000L);
-        if (!next.farPlayers().enabled()) {
-            farPlayers.clear();
-        } else if (!next.farPlayers().disabledWorlds().isEmpty()) {
-            for (Player p : Bukkit.getOnlinePlayers()) {
-                if (!next.farPlayers().isEnabledIn(p.getWorld().getName())) farPlayers.remove(p.getUniqueId());
+        synchronized (lifecycleLock) {
+            if (stopped) return;
+            reloadConfig();
+            PluginConfig next;
+            try { next = PluginConfig.read(getConfig(), loadStripConfig()); }
+            catch (IllegalArgumentException e) { sender.sendMessage("Reload failed: " + e.getMessage()); return; }
+            boolean resetSynthPool = !next.terrainSynthesis().enabled()
+                || (synthWorkers != null && synthWorkerCount != next.terrainSynthesis().workers());
+            // Close existing world services before replacing cache so in-flight jobs cannot pollute the new FrameCache.
+            worldLifecycle.closeAll();
+            if (resetSynthPool) shutdownSynthPool();
+            config = next;
+            bedrock = ExternalHooks.Bedrock.create(next.bedrockSkip(), getLogger());
+            cache = new FrameCache(next.maxBytes(), next.ttl());
+            worldLifecycle.openAllLoaded();
+            scheduler.setDeltaIntervalNs(next.deltaIntervalTicks() * 50_000_000L);
+            if (!next.farPlayers().enabled()) {
+                farPlayers.clear();
+            } else if (!next.farPlayers().disabledWorlds().isEmpty()) {
+                for (World world : Bukkit.getWorlds()) {
+                    if (!next.farPlayers().isEnabledIn(world.getName())) {
+                        farPlayers.clearWorld(world.getUID());
+                    }
+                }
             }
+            boolean raw = isRawMode();
+            globalBucket.updateRate(next.effectiveGlobalRate(raw));
+            long playerRate = next.effectivePlayerRate(raw);
+            sessions.forEach((ch, h) -> ch.eventLoop().execute(() -> { h.updateRate(playerRate); h.resetObserver(); h.teleport(); }));
+            markAllPermissionsDirty();
+            sender.sendMessage("SkyHorizons reloaded (distance=" + next.distance() + ", worlds=" + worldLifecycle.count() + ").");
         }
-        boolean raw = isRawMode();
-        globalBucket.updateRate(next.effectiveGlobalRate(raw));
-        long playerRate = next.effectivePlayerRate(raw);
-        sessions.forEach((ch, h) -> ch.eventLoop().execute(() -> { h.updateRate(playerRate); h.resetObserver(); h.teleport(); }));
-        markAllPermissionsDirty();
-        sender.sendMessage("SkyHorizons reloaded (distance=" + next.distance() + ", worlds=" + worldLifecycle.count() + ").");
     }
 
     public void refreshFromCommand(CommandSender sender) {
@@ -308,8 +418,7 @@ public final class SkyHorizonsPlugin extends JavaPlugin {
         }
         WorldChunkService svc = worldLifecycle.get(player.getWorld());
         if (svc != null) svc.invalidateAll();
-        Channel ch = NmsPlatformInfo.channelOf(player);
-        if (ch != null) ch.eventLoop().execute(() -> { PlayerSessionHandler h = sessions.get(ch); if (h != null) h.teleport(); });
+        runOnSession(player, PlayerSessionHandler::teleport);
         sender.sendMessage("Refreshed your horizon view.");
     }
 

@@ -1,15 +1,15 @@
 package dev.skyhorizons.nms;
 
 import io.papermc.paper.configuration.WorldConfiguration;
-import io.papermc.paper.configuration.type.EngineMode;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
+import java.util.List;
+
 /**
- * Paper Engine Mode 1 Anti-Xray configuration snapshot isolated in L1 {@code nms}.
+ * Paper Anti-Xray configuration snapshot isolated in L1 {@code nms}.
  */
 public final class AntiXrayEngine {
     private final boolean[] hidden;
@@ -29,12 +29,16 @@ public final class AntiXrayEngine {
         WorldConfiguration wc = level.paperConfig();
         if (wc == null || wc.anticheat == null || wc.anticheat.antiXray == null) return null;
         var cfg = wc.anticheat.antiXray;
-        if (!cfg.enabled || cfg.engineMode != EngineMode.HIDE) return null;
+        if (!cfg.enabled || cfg.hiddenBlocks == null || cfg.hiddenBlocks.isEmpty()) return null;
+        if (cfg.maxBlockHeight <= level.getMinY()) return null;
 
         int stateCount = Block.BLOCK_STATE_REGISTRY.size();
         boolean[] hidden = new boolean[stateCount];
         boolean any = false;
-        for (Block block : cfg.hiddenBlocks) {
+        List<Block> blocks = cfg.hiddenBlocks;
+        for (int i = 0, len = blocks.size(); i < len; i++) {
+            Block block = blocks.get(i);
+            if (block == null) continue;
             for (BlockState state : block.getStateDefinition().getPossibleStates()) {
                 int id = Block.getId(state);
                 if (id >= 0 && id < stateCount) {
@@ -47,26 +51,23 @@ public final class AntiXrayEngine {
 
         BlockState above;
         BlockState below;
-        if (level.dimension() == Level.NETHER) {
-            above = Blocks.NETHERRACK.defaultBlockState();
-            below = above;
-        } else if (level.dimension() == Level.END) {
-            above = Blocks.END_STONE.defaultBlockState();
-            below = above;
-        } else {
-            above = Blocks.STONE.defaultBlockState();
-            below = Blocks.DEEPSLATE.defaultBlockState();
+        switch (level.getWorld().getEnvironment()) {
+            case NETHER -> above = below = Blocks.NETHERRACK.defaultBlockState();
+            case THE_END -> above = below = Blocks.END_STONE.defaultBlockState();
+            default -> {
+                above = Blocks.STONE.defaultBlockState();
+                below = Blocks.DEEPSLATE.defaultBlockState();
+            }
         }
         return new AntiXrayEngine(hidden, cfg.maxBlockHeight, above, below);
     }
 
     public boolean affectsSection(int sectionY) {
-        return (sectionY << 4) <= maxBlockHeight;
+        return (sectionY << 4) < maxBlockHeight;
     }
 
     public int maxLocalY(int sectionY) {
-        int rel = maxBlockHeight - (sectionY << 4);
-        return Math.min(15, rel);
+        return Math.min(16, Math.max(0, maxBlockHeight - (sectionY << 4)));
     }
 
     public BlockState replacement(int sectionY) {

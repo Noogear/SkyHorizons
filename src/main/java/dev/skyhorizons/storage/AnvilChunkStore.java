@@ -1,8 +1,9 @@
 package dev.skyhorizons.storage;
 
+import ca.spottedleaf.concurrentutil.util.Priority;
+import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.ChunkPos;
 
 import java.nio.file.Path;
 import java.util.Optional;
@@ -11,7 +12,9 @@ import java.util.concurrent.Executor;
 import java.util.function.LongConsumer;
 
 /**
- * Standard Anvil (.mca) read-only chunk store backed by Paper's async ChunkMap reader + {@link RegionPresenceIndex}.
+ * Region-backed read-only chunk store using Moonrise's {@link Priority#LOW} async IO channel
+ * (transparently supporting Paper/Folia Anvil {@code .mca} and Leaf {@code .linear} / {@code .b_linear})
+ * paired with {@link RegionPresenceIndex}.
  */
 public final class AnvilChunkStore implements ChunkStore {
     private final ServerLevel level;
@@ -39,6 +42,15 @@ public final class AnvilChunkStore implements ChunkStore {
 
     @Override
     public CompletableFuture<Optional<CompoundTag>> readAsync(int cx, int cz) {
-        return level.getChunkSource().chunkMap.read(new ChunkPos(cx, cz));
+        CompletableFuture<Optional<CompoundTag>> future = new CompletableFuture<>();
+        MoonriseRegionFileIO.loadDataAsync(
+            level, cx, cz, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA,
+            (tag, error) -> {
+                if (error != null) future.completeExceptionally(error);
+                else future.complete(Optional.ofNullable(tag));
+            },
+            false, Priority.LOW
+        );
+        return future;
     }
 }

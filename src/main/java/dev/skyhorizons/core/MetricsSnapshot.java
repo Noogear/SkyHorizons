@@ -64,6 +64,7 @@ public final class MetricsSnapshot {
         long minRttMillis,
         boolean fallback,
         String pathMode,
-        int farReplicas
+        int farReplicas,
+        boolean writable
     ) {}
 }

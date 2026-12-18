@@ -1,6 +1,7 @@
 package dev.skyhorizons.nms;
 
 import com.mojang.datafixers.util.Pair;
+import dev.skyhorizons.core.ScratchPool;
 import io.netty.buffer.Unpooled;
 import it.unimi.dsi.fastutil.ints.IntList;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -25,7 +26,6 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
 import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -44,8 +44,8 @@ public final class NmsEntityPackets {
     };
 
     private static final AtomicInteger FALLBACK_ENTITY_IDS = new AtomicInteger(1_000_000_000);
-    private static final ThreadLocal<FriendlyByteBuf> SCRATCH_BUF =
-        ThreadLocal.withInitial(() -> new FriendlyByteBuf(Unpooled.buffer(8)));
+    private static final ScratchPool<FriendlyByteBuf> SCRATCH_BUF =
+        ScratchPool.of(() -> new FriendlyByteBuf(Unpooled.buffer(8)), FriendlyByteBuf::release);
 
     private static final EntityDataAccessor<Byte> DATA_SHARED_FLAGS = findAccessor(Entity.class, "DATA_SHARED_FLAGS_ID");
     private static final EntityDataAccessor<Pose> DATA_POSE = findAccessor(Entity.class, "DATA_POSE");
@@ -225,7 +225,7 @@ public final class NmsEntityPackets {
                 List<ClientboundUpdateAttributesPacket.AttributeSnapshot> list = List.of(
                     new ClientboundUpdateAttributesPacket.AttributeSnapshot(Attributes.SCALE, scale, List.of()));
                 return (ClientboundUpdateAttributesPacket) ATTRIBUTES_SNAPSHOT_CTOR.invokeExact(replicaId, list);
-            } catch (Throwable ignored) {}
+            } catch (Error e) { throw e; } catch (Throwable ignored) {}
         }
         var instance = new AttributeInstance(Attributes.SCALE, ignored -> {});
         instance.setBaseValue(scale);
@@ -236,7 +236,7 @@ public final class NmsEntityPackets {
         if (msg == null || msg.getClass() != INBOUND_SWING_CLASS) return -1;
         if (!INBOUND_SWING_HAS_HAND) return 0;
         try { return ((InteractionHand) SB_SWING_HAND.invokeExact(msg)) == InteractionHand.OFF_HAND ? 1 : 0; }
-        catch (Throwable ignored) { return 0; }
+        catch (Error e) { throw e; } catch (Throwable ignored) { return 0; }
     }
 
     public static int outboundSelfSwingHand(Object msg, int selfEntityId) {
@@ -245,7 +245,7 @@ public final class NmsEntityPackets {
             try {
                 if ((int) CB_SWING_ID.invokeExact(msg) != selfEntityId) return -1;
                 return ((InteractionHand) CB_SWING_HAND.invokeExact(msg)) == InteractionHand.OFF_HAND ? 1 : 0;
-            } catch (Throwable ignored) { return -1; }
+            } catch (Error e) { throw e; } catch (Throwable ignored) { return -1; }
         }
         ClientboundAnimatePacket anim = (ClientboundAnimatePacket) msg;
         if (anim.getId() != selfEntityId) return -1;
@@ -258,7 +258,7 @@ public final class NmsEntityPackets {
             try {
                 return (Packet<? super ClientGamePacketListener>) CB_SWING_CTOR.invokeExact(
                     replicaId, offHand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND, DEFAULT_SWING_ANIM);
-            } catch (Throwable ignored) {}
+            } catch (Error e) { throw e; } catch (Throwable ignored) {}
         }
         FriendlyByteBuf buf = SCRATCH_BUF.get();
         buf.clear();

@@ -195,10 +195,6 @@ public final class ChunkSynthesizer {
         return s != Strategy.DISABLED && s != Strategy.VOID;
     }
 
-    public WorldTopology topology() {
-        return topology;
-    }
-
     /**
      * Non-blocking ~50 ns synchronous fast path for {@code DISABLED}, {@code VOID}, and structure-free {@code FLAT} chunks.
      * Returns {@code null} when asynchronous synthesis on {@code synthWorkers} is required.
@@ -253,7 +249,7 @@ public final class ChunkSynthesizer {
                 demoteToVoid("failed " + CIRCUIT_BREAKER_THRESHOLD + " consecutive times ("
                     + t.getClass().getSimpleName() + ": " + t.getMessage() + ")");
             }
-            return null;
+            return encoder.emptyFrame;
         }
     }
 

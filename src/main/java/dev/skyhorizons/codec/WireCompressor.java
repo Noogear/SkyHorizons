@@ -127,10 +127,6 @@ public final class WireCompressor {
         return alloc.heapBuffer(initialCapacity, maxCapacity);
     }
 
-    public static byte[] encodeWire(ByteBuf data, int threshold) {
-        return encodeWire(data, threshold, Deflater.DEFAULT_COMPRESSION);
-    }
-
     public static byte[] encodeWire(ByteBuf data, int threshold, int level) {
         int size = data.readableBytes();
         if (threshold < 0) {

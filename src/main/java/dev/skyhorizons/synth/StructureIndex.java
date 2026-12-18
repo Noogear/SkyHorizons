@@ -7,7 +7,6 @@ import dev.skyhorizons.nms.AbstractStructureManager;
 import dev.skyhorizons.nms.NmsWorldGen;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
-import net.minecraft.core.SectionPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
@@ -20,6 +19,7 @@ import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
 import net.minecraft.world.level.chunk.ProtoChunk;
+import net.minecraft.world.level.levelgen.Beardifier;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -99,7 +99,8 @@ public final class StructureIndex {
     }
 
     public boolean isUsable() {
-        return NmsWorldGen.HAS_STRUCTURE_GEN && templateManager != null && surfaceSets.length > 0;
+        return (NmsWorldGen.HAS_STRUCTURE_GEN_26_1 || (NmsWorldGen.HAS_STRUCTURE_GEN_26_3 && climateSampler != null))
+            && templateManager != null && surfaceSets.length > 0;
     }
 
     private static SurfaceSet[] filterSetsByTopology(ChunkGeneratorStructureState state, boolean hasCeiling) {
@@ -107,16 +108,19 @@ public final class StructureIndex {
         List<SurfaceSet> result = new ArrayList<>();
         for (Holder<StructureSet> holder : state.possibleStructureSets()) {
             StructureSet set = holder.value();
+            StructurePlacement placement = set.placement();
+            RandomSpreadStructurePlacement rs = placement instanceof RandomSpreadStructurePlacement r && r.spacing() > 0 ? r : null;
             List<StructureSet.StructureSelectionEntry> matching = new ArrayList<>();
             for (var entry : set.structures()) {
                 GenerationStep.Decoration step = entry.structure().value().step();
                 boolean keep = step == GenerationStep.Decoration.SURFACE_STRUCTURES
-                    || (hasCeiling && step == GenerationStep.Decoration.UNDERGROUND_DECORATION);
-                if (keep) matching.add(entry);
+                    || (hasCeiling && rs != null && step == GenerationStep.Decoration.UNDERGROUND_DECORATION);
+                if (!keep) continue;
+                String keyPath = entry.structure().unwrapKey().map(k -> k.identifier().getPath()).orElse("");
+                if (keyPath.contains("buried_treasure") || keyPath.contains("trail_ruins")) continue;
+                matching.add(entry);
             }
             if (matching.isEmpty()) continue;
-            StructurePlacement placement = set.placement();
-            RandomSpreadStructurePlacement rs = placement instanceof RandomSpreadStructurePlacement r ? r : null;
             int spacing = rs != null ? rs.spacing() : 0;
             result.add(new SurfaceSet(placement, rs, spacing, List.copyOf(matching)));
         }
@@ -125,11 +129,12 @@ public final class StructureIndex {
 
     public boolean isCachedEmpty(int cx, int cz) {
         if (!isUsable()) return true;
-        List<StructureStart> tileCandidates = macroTileCache.peek(ChunkKeys.pack(cx >> 2, cz >> 2));
+        List<StructureStart> tileCandidates = macroTileCache.peek(ChunkKeys.macroTileKey(cx, cz));
         if (tileCandidates == null) return false;
         if (tileCandidates.isEmpty()) return true;
-        int minX = cx << 4, maxX = minX + 15;
-        int minZ = cz << 4, maxZ = minZ + 15;
+        int pad = Beardifier.BEARD_KERNEL_RADIUS;
+        int minX = (cx << 4) - pad, maxX = (cx << 4) + 15 + pad;
+        int minZ = (cz << 4) - pad, maxZ = (cz << 4) + 15 + pad;
         for (int i = 0, n = tileCandidates.size(); i < n; i++) {
             BoundingBox bb = tileCandidates.get(i).getBoundingBox();
             if (bb.maxX() >= minX && bb.minX() <= maxX && bb.maxZ() >= minZ && bb.minZ() <= maxZ) return false;
@@ -142,8 +147,9 @@ public final class StructureIndex {
         List<StructureStart> tileCandidates = getOrComputeMacroTile(cx >> 2, cz >> 2);
         if (tileCandidates.isEmpty()) return List.of();
 
-        int minX = cx << 4, maxX = minX + 15;
-        int minZ = cz << 4, maxZ = minZ + 15;
+        int pad = Beardifier.BEARD_KERNEL_RADIUS;
+        int minX = (cx << 4) - pad, maxX = (cx << 4) + 15 + pad;
+        int minZ = (cz << 4) - pad, maxZ = (cz << 4) + 15 + pad;
         List<StructureStart> result = null;
         for (int i = 0, n = tileCandidates.size(); i < n; i++) {
             StructureStart start = tileCandidates.get(i);
@@ -161,8 +167,9 @@ public final class StructureIndex {
         return macroTileCache.getOrCompute(tileKey, k -> {
             int baseCx = tx << 2;
             int baseCz = tz << 2;
-            int minBlockX = baseCx << 4, maxBlockX = ((baseCx + 3) << 4) + 15;
-            int minBlockZ = baseCz << 4, maxBlockZ = ((baseCz + 3) << 4) + 15;
+            int pad = Beardifier.BEARD_KERNEL_RADIUS;
+            int minBlockX = (baseCx << 4) - pad, maxBlockX = ((baseCx + 3) << 4) + 15 + pad;
+            int minBlockZ = (baseCz << 4) - pad, maxBlockZ = ((baseCz + 3) << 4) + 15 + pad;
             int searchMinCx = baseCx - SEARCH_RADIUS, searchMaxCx = baseCx + 3 + SEARCH_RADIUS;
             int searchMinCz = baseCz - SEARCH_RADIUS, searchMaxCz = baseCz + 3 + SEARCH_RADIUS;
 
@@ -224,15 +231,28 @@ public final class StructureIndex {
         if (set.entries.size() == 1) {
             return invokeGenerate(set.entries.getFirst().structure(), pos);
         }
+        List<StructureSet.StructureSelectionEntry> remaining = new ArrayList<>(set.entries);
         int totalWeight = 0;
-        for (var e : set.entries) totalWeight += e.weight();
+        for (int i = 0, n = remaining.size(); i < n; i++) totalWeight += remaining.get(i).weight();
         if (totalWeight <= 0) return StructureStart.INVALID_START;
-        WorldgenRandom rand = new WorldgenRandom(new LegacyRandomSource(0L));
+        WorldgenRandom rand = PLACE_RANDOM.get();
         rand.setLargeFeatureSeed(seed, sx, sz);
-        int pick = rand.nextInt(totalWeight);
-        for (var e : set.entries) {
-            pick -= e.weight();
-            if (pick < 0) return invokeGenerate(e.structure(), pos);
+        while (!remaining.isEmpty() && totalWeight > 0) {
+            int pick = rand.nextInt(totalWeight);
+            int idx = 0;
+            for (int i = 0, n = remaining.size(); i < n; i++) {
+                pick -= remaining.get(i).weight();
+                if (pick < 0) {
+                    idx = i;
+                    break;
+                }
+            }
+            var chosen = remaining.remove(idx);
+            totalWeight -= chosen.weight();
+            StructureStart start = invokeGenerate(chosen.structure(), pos);
+            if (start != StructureStart.INVALID_START && start.isValid()) {
+                return start;
+            }
         }
         return StructureStart.INVALID_START;
     }
@@ -261,19 +281,25 @@ public final class StructureIndex {
         int cx, int cz, List<StructureStart> starts, StructureManager sm
     ) {
         if (starts.isEmpty()) return false;
-        BoundingBox chunkBox = new BoundingBox(cx << 4, proto.getMinY(), cz << 4,
-            (cx << 4) + 15, proto.getMinY() + proto.getHeight() - 1, (cz << 4) + 15);
+        int minX = cx << 4, maxX = minX + 15;
+        int minZ = cz << 4, maxZ = minZ + 15;
+        BoundingBox chunkBox = new BoundingBox(minX, proto.getMinY(), minZ,
+            maxX, proto.getMinY() + proto.getHeight() - 1, maxZ);
         ChunkPos chunkPos = new ChunkPos(cx, cz);
         WorldgenRandom rand = PLACE_RANDOM.get();
+        long decorationSeed = rand.setDecorationSeed(seed, minX, minZ);
+        int idx = 0;
         boolean placedAny = false;
         for (int i = 0, n = starts.size(); i < n; i++) {
             StructureStart start = starts.get(i);
             if (!start.isValid()) continue;
+            BoundingBox bb = start.getBoundingBox();
+            if (bb.maxX() < minX || bb.minX() > maxX || bb.maxZ() < minZ || bb.minZ() > maxZ) continue;
+            rand.setFeatureSeed(decorationSeed, idx++, start.getStructure().step().ordinal());
             try {
-                rand.setDecorationSeed(seed, cx << 4, cz << 4);
                 start.placeInChunk(singleChunkLevel, sm, generator, rand, chunkBox, chunkPos);
                 placedAny = true;
-            } catch (Throwable ignored) {}
+            } catch (Error e) { throw e; } catch (Throwable ignored) {}
         }
         return placedAny;
     }

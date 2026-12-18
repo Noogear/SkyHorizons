@@ -3,9 +3,13 @@ package dev.skyhorizons.codec;
 import dev.skyhorizons.chunk.FrameCache;
 import dev.skyhorizons.chunk.WatcherRegistry;
 import dev.skyhorizons.core.ChunkKeys;
+import dev.skyhorizons.nms.AntiXrayEngine;
+import dev.skyhorizons.nms.NmsNbtReader;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.world.level.levelgen.Heightmap;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -103,5 +107,61 @@ final class CodecAndCacheTest {
         registry.remove(w);
         registry.scheduleAll(ChunkKeys.pack(0, 0), 200L);
         assertEquals(1, scheduled.get());
+    }
+
+    @Test
+    void diskCoordinateValidationRejectsMismatchedOrMissingCoords() {
+        assertFalse(NmsNbtReader.hasMatchingCoords(null, 0, 0));
+        CompoundTag missing = new CompoundTag();
+        assertFalse(NmsNbtReader.hasMatchingCoords(missing, 0, 0));
+
+        CompoundTag tag = new CompoundTag();
+        tag.putInt("xPos", 12);
+        tag.putInt("zPos", -7);
+        assertTrue(NmsNbtReader.hasMatchingCoords(tag, 12, -7));
+        assertFalse(NmsNbtReader.hasMatchingCoords(tag, 13, -7));
+        assertFalse(NmsNbtReader.hasMatchingCoords(tag, 12, -8));
+    }
+
+    @Test
+    void keptHeightmapsMatchesV1TwoMapSet() {
+        assertArrayEquals(
+            new Heightmap.Types[]{Heightmap.Types.WORLD_SURFACE, Heightmap.Types.MOTION_BLOCKING},
+            NmsNbtReader.KEPT_HEIGHTMAPS
+        );
+    }
+
+    @Test
+    void blockEntityFilterNormalizesSpawnerDelayWithoutTouchingLootTable() {
+        CompoundTag spawner = new CompoundTag();
+        spawner.putShort("Delay", (short) 20);
+        spawner.putString("LootTable", "minecraft:chests/simple_dungeon");
+        spawner.putLong("LootTableSeed", 42L);
+
+        CompoundTag normalized = BlockEntityFilter.normalizeVolatileNbt(spawner);
+        assertFalse(normalized.contains("Delay"), "Volatile spawner Delay counter must be stripped");
+        assertTrue(normalized.contains("LootTable"), "LootTable must not be stripped");
+        assertTrue(normalized.contains("LootTableSeed"), "LootTableSeed must not be stripped");
+        assertTrue(spawner.contains("Delay"), "Original input tag must not be mutated");
+
+        CompoundTag clean = new CompoundTag();
+        clean.putString("id", "minecraft:sign");
+        assertSame(clean, BlockEntityFilter.normalizeVolatileNbt(clean));
+    }
+
+    @Test
+    void antiXrayEngineHeightBoundsAndSectionCutoff() {
+        AntiXrayEngine engine = new AntiXrayEngine(new boolean[]{false, true}, 64, null, null);
+        assertTrue(engine.affectsSection(3));
+        assertEquals(16, engine.maxLocalY(3));
+        assertFalse(engine.affectsSection(4));
+        assertEquals(0, engine.maxLocalY(4));
+        assertEquals(0, engine.maxLocalY(10));
+
+        AntiXrayEngine partial = new AntiXrayEngine(new boolean[]{false, true}, 52, null, null);
+        assertTrue(partial.affectsSection(3));
+        assertEquals(4, partial.maxLocalY(3));
+        assertEquals(16, partial.maxLocalY(2));
+        assertFalse(partial.affectsSection(4));
     }
 }

@@ -324,7 +324,8 @@ public final class HorizonStreamer {
                 && channel.bytesBeforeUnwritable() < SYNTHETIC_LOW_HEADROOM_BYTES) continue;
 
             var tpl = frame.template();
-            int bytes = target == null ? frame.bytes()
+            var directTarget = (air && tpl == null) ? null : target;
+            int bytes = directTarget == null ? frame.bytes()
                 : tpl != null ? (preframed ? tpl.framedBytes() : tpl.bytes())
                 : (preframed ? frame.wire().length : frame.wireBodyLength());
             if (!personal.spend(bytes, now)) return -1;
@@ -336,16 +337,17 @@ public final class HorizonStreamer {
             }
             claimedGlobal -= bytes;
             if (air && prevFp != Long.MIN_VALUE) NmsTransport.DirectBinding.unloadSingle(ctx, target, forgetPrefix, pos);
-            if (target != null) {
+            if (directTarget != null) {
                 var buf = ctx.alloc().ioBuffer(bytes, bytes);
                 try {
-                    if (tpl != null) target.write(preframed ? tpl.writeFramed(buf, ChunkKeys.x(pos), ChunkKeys.z(pos))
+                    if (tpl != null) directTarget.write(preframed ? tpl.writeFramed(buf, ChunkKeys.x(pos), ChunkKeys.z(pos))
                         : tpl.write(buf, ChunkKeys.x(pos), ChunkKeys.z(pos)));
-                    else if (preframed) target.write(buf.writeBytes(frame.wire()));
-                    else target.write(buf.writeBytes(frame.wire(), frame.wireOffset(), bytes));
+                    else if (preframed) directTarget.write(buf.writeBytes(frame.wire()));
+                    else directTarget.write(buf.writeBytes(frame.wire(), frame.wireOffset(), bytes));
                 } catch (Throwable t) { buf.release(); throw t; }
                 deps.directSends().increment();
             } else {
+                if (registryAccess == null) registryAccess = encoder.registryAccess();
                 ctx.write(frame.resolvePacket(registryAccess, ChunkKeys.x(pos), ChunkKeys.z(pos)));
                 deps.fallbackSends().increment();
             }

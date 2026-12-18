@@ -23,7 +23,6 @@ import net.minecraft.world.entity.Relative;
 import net.minecraft.world.level.Level;
 
 import java.util.ArrayList;
-import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -145,13 +144,16 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
     @Override
     public void handlerRemoved(ChannelHandlerContext ctx) {
         cancelNettyTick();
-        if (flushConsolidation != null) {
-            ChannelPipeline p = ctx.pipeline();
-            if (p.context(flushConsolidation) != null) p.remove(flushConsolidation);
-            flushConsolidation = null;
-        }
+        removeFlushConsolidation(ctx.pipeline());
         streamer.reset(ctx, true);
         if (observer != null) observer.onReset(ctx, true, true);
+    }
+
+    private void removeFlushConsolidation(ChannelPipeline pipeline) {
+        if (flushConsolidation != null) {
+            if (pipeline.context(flushConsolidation) != null) pipeline.remove(flushConsolidation);
+            flushConsolidation = null;
+        }
     }
 
     private void cancelNettyTick() {
@@ -169,7 +171,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
         applyWorldState(level, source, x, y, z, permittedDist, vanillaDist, true);
         this.lastTickX = x;
         this.lastTickZ = z;
-        this.tickCounter = Math.floorMod(uuid.hashCode(), 4);
+        this.tickCounter = Math.floorMod(uuid.hashCode(), 5);
         if (nettyTickTask == null) {
             nettyTickTask = context.executor().scheduleAtFixedRate(this::nettyTick, 50L, 50L, TimeUnit.MILLISECONDS);
         }
@@ -233,7 +235,15 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
 
     public void detach() {
         var ctx = context;
-        if (ctx != null && !ctx.isRemoved() && ctx.pipeline().get(NAME) != null) ctx.pipeline().remove(NAME);
+        if (ctx == null || ctx.isRemoved()) return;
+        removeFlushConsolidation(ctx.pipeline());
+        if (observer != null) observer.onReset(ctx, false, true);
+        streamer.reset(ctx, false);
+        ctx.flush();
+        if (nativeRadius > 0 && nativeRadius != advertised) {
+            ctx.writeAndFlush(new ClientboundSetChunkCacheRadiusPacket(nativeRadius));
+        }
+        if (ctx.pipeline().get(NAME) != null) ctx.pipeline().remove(NAME);
     }
 
     public void teleport() {
@@ -243,7 +253,11 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
     }
 
     public void resetObserver() {
-        if (context != null && !context.isRemoved() && observer != null) observer.onReset(context, false, false);
+        if (context != null && !context.isRemoved() && observer != null) observer.onDespawnReplicas(context);
+    }
+
+    public void setFarPlayerHidden(UUID target, boolean hidden) {
+        if (context != null && !context.isRemoved() && observer != null) observer.setHidden(context, target, hidden);
     }
 
     private void nettyTick() {
@@ -473,11 +487,13 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
     }
 
     public MetricsSnapshot.PlayerSnapshot snapshot(String name) {
+        var ctx = context;
+        boolean writable = ctx != null && !ctx.isRemoved() && ctx.channel().isWritable();
         return new MetricsSnapshot.PlayerSnapshot(
             name, streamer.worldName(), target, nativeRadius, client,
             streamer.statSent(), streamer.statQueue(), streamer.statRefresh(),
             streamer.link.window(), streamer.link.outstanding(),
             streamer.link.minRttMillis(), streamer.link.inFallback(),
-            streamer.pathMode(), observer != null ? observer.activeCount() : 0);
+            streamer.pathMode(), observer != null ? observer.activeCount() : 0, writable);
     }
 }

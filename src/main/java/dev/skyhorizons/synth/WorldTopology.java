@@ -1,6 +1,7 @@
 package dev.skyhorizons.synth;
 
 import net.minecraft.core.Holder;
+import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.biome.Biome;
@@ -14,13 +15,12 @@ import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 
-import net.minecraft.core.Registry;
+import dev.skyhorizons.nms.ReflectionKit;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodType;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 
 /**
  * Zero-hardcode self-calibrating dimension topology model (renamed from {@code WorldModel}).
@@ -67,19 +67,25 @@ public final class WorldTopology {
         int minY = level.getMinY();
         int worldHeight = level.getHeight();
         int logicalHeight = dimType.logicalHeight();
-        int activeTopY = hasCeiling ? Math.min(minY + worldHeight, minY + logicalHeight) : (minY + worldHeight);
         int seaLevel = generator.getSeaLevel();
         BlockState defaultBlock = Blocks.STONE.defaultBlockState();
         BlockState defaultFluid = Blocks.WATER.defaultBlockState();
-        boolean hasSolidFloor = true;
+        boolean hasSolidFloor = hasCeiling || seaLevel > minY;
 
         if (generator instanceof NoiseBasedChunkGenerator nbcg) {
             NoiseGeneratorSettings settings = nbcg.generatorSettings().value();
             defaultBlock = settings.defaultBlock();
             defaultFluid = settings.defaultFluid();
             seaLevel = settings.seaLevel();
-            // Dimensions with air fluid & seaLevel <= minY (e.g. End / floating islands) have no solid floor.
-            hasSolidFloor = !defaultFluid.isAir() || seaLevel > minY || hasCeiling;
+            // Dimensions with air fluid or seaLevel <= minY (e.g. End / floating islands) have no solid floor.
+            hasSolidFloor = hasCeiling || (seaLevel > minY && !defaultFluid.isAir());
+        }
+
+        int activeTopY = minY + worldHeight;
+        if (hasCeiling) {
+            activeTopY = Math.min(minY + worldHeight, minY + logicalHeight);
+        } else if (!hasSolidFloor && worldHeight > 128) {
+            activeTopY = minY + 128;
         }
 
         Registry<Biome> biomeRegistry = level.registryAccess().lookupOrThrow(Registries.BIOME);
@@ -94,22 +100,27 @@ public final class WorldTopology {
         try {
             var possible = generator.getBiomeSource().possibleBiomes();
             if (!possible.isEmpty()) return possible.iterator().next();
-        } catch (Throwable ignored) {}
+        } catch (Error e) { throw e; } catch (Throwable ignored) {}
         return biomeRegistry.listElements().findFirst().orElseThrow();
     }
 
     private static boolean probeHighAltitudeTerrain(RandomState randomState, int seaLevel, int activeTopY) {
         if (randomState == null || activeTopY < seaLevel + 96) return false;
         try {
-            var lookup = MethodHandles.publicLookup();
-            Class<?> routerCls = Class.forName("net.minecraft.world.level.levelgen.NoiseRouter");
-            Class<?> dfCls = Class.forName("net.minecraft.world.level.levelgen.DensityFunction");
-            Class<?> ctxIface = Class.forName("net.minecraft.world.level.levelgen.DensityFunction$FunctionContext");
-            Class<?> singleCtx = Class.forName("net.minecraft.world.level.levelgen.DensityFunction$SinglePointContext");
-            Object router = lookup.findVirtual(RandomState.class, "router", MethodType.methodType(routerCls)).invoke(randomState);
-            Object finalDensity = lookup.findVirtual(routerCls, "finalDensity", MethodType.methodType(dfCls)).invoke(router);
-            MethodHandle ctxCtor = lookup.findConstructor(singleCtx, MethodType.methodType(void.class, int.class, int.class, int.class));
-            MethodHandle compute = lookup.findVirtual(dfCls, "compute", MethodType.methodType(double.class, ctxIface)).bindTo(finalDensity);
+            Class<?> routerCls = ReflectionKit.findClass("net.minecraft.world.level.levelgen.NoiseRouter");
+            Class<?> dfCls = ReflectionKit.findClass("net.minecraft.world.level.levelgen.DensityFunction");
+            Class<?> ctxIface = ReflectionKit.findClass("net.minecraft.world.level.levelgen.DensityFunction$FunctionContext");
+            Class<?> singleCtx = ReflectionKit.findClass("net.minecraft.world.level.levelgen.DensityFunction$SinglePointContext");
+            if (routerCls == null || dfCls == null || ctxIface == null || singleCtx == null) return false;
+            MethodHandle routerMh = ReflectionKit.findVirtual(RandomState.class, MethodType.methodType(routerCls), "router");
+            MethodHandle finalMh = ReflectionKit.findVirtual(routerCls, MethodType.methodType(dfCls), "finalDensity");
+            MethodHandle ctxCtor = ReflectionKit.findConstructor(singleCtx, MethodType.methodType(void.class, int.class, int.class, int.class));
+            MethodHandle computeBase = ReflectionKit.findVirtual(dfCls, MethodType.methodType(double.class, ctxIface), "compute");
+            if (routerMh == null || finalMh == null || ctxCtor == null || computeBase == null) return false;
+            Object router = routerMh.invoke(randomState);
+            Object finalDensity = router == null ? null : finalMh.invoke(router);
+            if (finalDensity == null) return false;
+            MethodHandle compute = computeBase.bindTo(finalDensity);
             int probeY = Math.min(activeTopY - 24, seaLevel + 112);
             int solidHits = 0;
             for (int gx = 0; gx < 4; gx++) {
@@ -121,6 +132,8 @@ public final class WorldTopology {
                 }
             }
             return solidHits >= 3;
+        } catch (Error e) {
+            throw e;
         } catch (Throwable ignored) {
             return false;
         }
@@ -170,11 +183,14 @@ public final class WorldTopology {
         }
         return set;
     }
+
     public boolean hasSolidFloor() { return hasSolidFloor; }
     public boolean hasHighAltitudeTerrain() { return hasHighAltitudeTerrain; }
-    public boolean supportsSurfaceBand() { return hasSky && !hasCeiling && !hasHighAltitudeTerrain; }
+    public boolean supportsSurfaceBand() { return hasSky && !hasCeiling && hasSolidFloor; }
     public boolean supportsUndergroundHints() { return hasSky && !hasCeiling && hasSolidFloor; }
-    public boolean allowDeepFluidTemplate() { return hasSky && !hasCeiling && hasSolidFloor && !defaultFluid.isAir(); }
+    public boolean allowDeepFluidTemplate() {
+        return hasSky && !hasCeiling && hasSolidFloor && defaultFluid.getBlock() == Blocks.WATER && !hasHighAltitudeTerrain;
+    }
     public boolean allowVoidFastPath() { return !hasSolidFloor && !hasCeiling; }
     public boolean primeDecorHeightmaps() { return !hasCeiling; }
 }

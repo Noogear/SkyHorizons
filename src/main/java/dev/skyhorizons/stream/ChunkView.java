@@ -50,9 +50,6 @@ public final class ChunkView implements WatcherRegistry.Watcher {
     volatile int x, z, radius = -1, retainRadius = -1;
     int inner;
 
-    public int centerX() { return x; }
-    public int centerZ() { return z; }
-
     boolean inLoadRadius(long pos) {
         int r = radius;
         return r >= 0 && ChunkSpiral.within(ChunkKeys.x(pos) - x, ChunkKeys.z(pos) - z, r);

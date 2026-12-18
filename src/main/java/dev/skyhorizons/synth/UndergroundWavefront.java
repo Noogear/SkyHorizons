@@ -2,14 +2,17 @@ package dev.skyhorizons.synth;
 
 import dev.skyhorizons.core.ChunkKeys;
 import dev.skyhorizons.core.ExpiringLongMap;
+import dev.skyhorizons.core.LongCooldownMap;
 import dev.skyhorizons.nms.NmsWorldAccess;
-import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.levelgen.Beardifier;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 
 import java.util.ArrayList;
@@ -24,6 +27,7 @@ import java.util.function.Predicate;
 public final class UndergroundWavefront {
     private static final long HINT_TTL_NS = 120_000_000_000L;
     private static final int MAX_HINTS = 1024;
+    private static final int MAX_PORTAL_DEDUP = 2048;
     private static final long PORTAL_SCAN_DEDUP_NS = 15_000_000_000L;
     private static final int MAX_WAVEFRONT_HOPS = 6;
     private static final int UNDERGROUND_DEPTH_MARGIN = 12;
@@ -50,8 +54,9 @@ public final class UndergroundWavefront {
                 }
             }
             int bestHop = Math.min(this.hop, other.hop);
-            int bestDx = this.hop <= other.hop ? this.dirX : other.dirX;
-            int bestDz = this.hop <= other.hop ? this.dirZ : other.dirZ;
+            boolean hasDir = this.dirX != 0 || this.dirZ != 0;
+            int bestDx = hasDir ? this.dirX : other.dirX;
+            int bestDz = hasDir ? this.dirZ : other.dirZ;
             return new Hint(nMin, nMax, mergedStarts, bestHop, bestDx, bestDz, Math.max(this.expiresAtNs, other.expiresAtNs));
         }
 
@@ -68,8 +73,7 @@ public final class UndergroundWavefront {
     }
 
     private final ExpiringLongMap<Hint> hints = new ExpiringLongMap<>(64, MAX_HINTS, 10_000_000_000L, Hint::expiresAtNs);
-    private final Long2LongOpenHashMap portalScanDedup = new Long2LongOpenHashMap(128);
-    private long lastDedupPruneNs;
+    private final LongCooldownMap portalScanDedup = new LongCooldownMap(128, MAX_PORTAL_DEDUP, PORTAL_SCAN_DEDUP_NS);
 
     public boolean isEmpty() { return hints.isEmpty(); }
 
@@ -78,25 +82,17 @@ public final class UndergroundWavefront {
     public boolean register(int tx, int tz, int minY, int maxY, List<StructureStart> starts, int hop, int dirX, int dirZ, long now) {
         Hint incoming = new Hint(minY, maxY, starts == null || starts.isEmpty() ? List.of() : List.copyOf(starts),
             hop, dirX, dirZ, now + HINT_TTL_NS);
-        return hints.upsert(ChunkKeys.pack(tx, tz), incoming, now, (existing, inc) -> {
-            if (existing.covers(inc)) return existing;
+        boolean[] expanded = {true};
+        boolean upserted = hints.upsert(ChunkKeys.pack(tx, tz), incoming, now, (existing, inc) -> {
+            expanded[0] = !existing.covers(inc);
             return existing.merge(inc);
         });
+        return upserted && expanded[0];
     }
 
     private synchronized boolean tryClaimPortalFaceScan(int bx, int bz, int dirIdx, long now) {
-        if (now - lastDedupPruneNs >= PORTAL_SCAN_DEDUP_NS) {
-            var it = portalScanDedup.long2LongEntrySet().fastIterator();
-            while (it.hasNext()) {
-                if (now >= it.next().getLongValue()) it.remove();
-            }
-            lastDedupPruneNs = now;
-        }
-        long key = (ChunkKeys.pack(bx, bz) ^ ((long) dirIdx * 0x9E3779B97F4A7C15L));
-        long exp = portalScanDedup.get(key);
-        if (exp != 0L && now < exp) return false;
-        portalScanDedup.put(key, now + PORTAL_SCAN_DEDUP_NS);
-        return true;
+        long key = ChunkKeys.pack(bx, bz) ^ ((long) dirIdx * 0x9E3779B97F4A7C15L);
+        return portalScanDedup.tryAcquire(key, now, PORTAL_SCAN_DEDUP_NS);
     }
 
     public void scanAroundPlayer(
@@ -116,10 +112,11 @@ public final class UndergroundWavefront {
         long now = System.nanoTime();
         int minY = level.getMinY();
         int minSectionY = level.getMinSectionY();
+        int scanR = Math.min(vanillaRadius, 10);
 
-        // L1A: Underground structure continuity from loaded chunks
+        // L1A: Underground structure continuity from loaded chunks (direct starts + references)
         List<StructureStart> seenStarts = null;
-        int structScanRad = Math.min(vanillaRadius, 6);
+        int structScanRad = Math.min(scanR, 6);
         for (int dx = -structScanRad; dx <= structScanRad; dx++) {
             for (int dz = -structScanRad; dz <= structScanRad; dz++) {
                 LevelChunk lc = NmsWorldAccess.getFullChunkIfLoaded(level, cx + dx, cz + dz);
@@ -130,20 +127,40 @@ public final class UndergroundWavefront {
                         seenStarts = registerUndergroundStart(start, seenStarts, cx, cz, vanillaRadius, horizonRadius, minY, selfSurfaceY, now, onUpgradedPos);
                     }
                 }
+                var refs = lc.getAllReferences();
+                if (!refs.isEmpty()) {
+                    for (var entry : refs.entrySet()) {
+                        Structure structure = entry.getKey();
+                        var refPositions = entry.getValue();
+                        if (refPositions == null || refPositions.isEmpty()) continue;
+                        var it = refPositions.iterator();
+                        while (it.hasNext()) {
+                            long refPos = it.nextLong();
+                            int rx = ChunkPos.getX(refPos);
+                            int rz = ChunkPos.getZ(refPos);
+                            if (Math.abs(rx - cx) <= structScanRad && Math.abs(rz - cz) <= structScanRad) continue;
+                            LevelChunk refChunk = NmsWorldAccess.getFullChunkIfLoaded(level, rx, rz);
+                            if (refChunk == null) continue;
+                            StructureStart start = refChunk.getStartForStructure(structure);
+                            seenStarts = registerUndergroundStart(start, seenStarts, cx, cz, vanillaRadius, horizonRadius, minY, selfSurfaceY, now, onUpgradedPos);
+                        }
+                    }
+                }
             }
         }
 
         // L1B: Vanilla border face portal scan
-        int r = vanillaRadius;
         int bandMinSec = Math.max(minSectionY, (playerBlockY - 32) >> 4);
         int bandMaxSec = Math.min(minSectionY + level.getSectionsCount() - 1, (Math.min(selfSurfaceY - 12, playerBlockY + 48)) >> 4);
         if (bandMinSec > bandMaxSec) return;
 
-        for (int d = -r; d <= r; d++) {
-            inspectBorderPortal(level, cx + d, cz - r, 0, -1, 0, cx, cz, vanillaRadius, horizonRadius, minY, minSectionY, bandMinSec, bandMaxSec, now, onUpgradedPos);
-            inspectBorderPortal(level, cx + d, cz + r, 0, 1, 1, cx, cz, vanillaRadius, horizonRadius, minY, minSectionY, bandMinSec, bandMaxSec, now, onUpgradedPos);
-            inspectBorderPortal(level, cx - r, cz + d, -1, 0, 2, cx, cz, vanillaRadius, horizonRadius, minY, minSectionY, bandMinSec, bandMaxSec, now, onUpgradedPos);
-            inspectBorderPortal(level, cx + r, cz + d, 1, 0, 3, cx, cz, vanillaRadius, horizonRadius, minY, minSectionY, bandMinSec, bandMaxSec, now, onUpgradedPos);
+        for (int d = -scanR; d <= scanR; d++) {
+            inspectBorderPortal(level, cx + d, cz - scanR, 0, -1, 0, cx, cz, vanillaRadius, horizonRadius, minY, minSectionY, bandMinSec, bandMaxSec, now, onUpgradedPos);
+            inspectBorderPortal(level, cx + d, cz + scanR, 0, 1, 1, cx, cz, vanillaRadius, horizonRadius, minY, minSectionY, bandMinSec, bandMaxSec, now, onUpgradedPos);
+            if (d > -scanR && d < scanR) {
+                inspectBorderPortal(level, cx - scanR, cz + d, -1, 0, 2, cx, cz, vanillaRadius, horizonRadius, minY, minSectionY, bandMinSec, bandMaxSec, now, onUpgradedPos);
+                inspectBorderPortal(level, cx + scanR, cz + d, 1, 0, 3, cx, cz, vanillaRadius, horizonRadius, minY, minSectionY, bandMinSec, bandMaxSec, now, onUpgradedPos);
+            }
         }
     }
 
@@ -155,39 +172,48 @@ public final class UndergroundWavefront {
         int dirX = hint.dirX(), dirZ = hint.dirZ();
         if (dirX == 0 && dirZ == 0) return;
 
+        int airCount = 0;
+        int pMinY = Integer.MAX_VALUE, pMaxY = Integer.MIN_VALUE;
+        int pMinH = 16, pMaxH = -1;
         boolean scanX = dirZ != 0;
         int fixed = (dirZ > 0 || dirX > 0) ? 15 : 0;
-        int openMinSec = Integer.MAX_VALUE, openMaxSec = Integer.MIN_VALUE;
 
-        for (int si = ugMinSec; si < ugMaxSecExclusive; si++) {
+        for (int si = Math.max(0, ugMinSec), end = Math.min(sections.length, ugMaxSecExclusive); si < end; si++) {
             LevelChunkSection sec = sections[si];
-            if (sec == null || sec == solidStoneSection || !sec.maybeHas(IS_AIR)) continue;
-            int airCount = 0;
-            int minU = 16, maxU = -1, minYLocal = 16, maxYLocal = -1;
+            if (sec == solidStoneSection) continue;
+            int secBaseY = (minSectionY + si) << 4;
+            if (sec == null || sec.hasOnlyAir()) {
+                airCount += 256;
+                if (secBaseY < pMinY) pMinY = secBaseY;
+                if (secBaseY + 15 > pMaxY) pMaxY = secBaseY + 15;
+                pMinH = 0;
+                pMaxH = 15;
+                continue;
+            }
+            if (!sec.getStates().maybeHas(IS_AIR)) continue;
             for (int ly = 0; ly < 16; ly++) {
+                int wy = secBaseY + ly;
                 for (int u = 0; u < 16; u++) {
                     BlockState st = scanX ? sec.getBlockState(u, ly, fixed) : sec.getBlockState(fixed, ly, u);
                     if (st.isAir()) {
                         airCount++;
-                        if (u < minU) minU = u;
-                        if (u > maxU) maxU = u;
-                        if (ly < minYLocal) minYLocal = ly;
-                        if (ly > maxYLocal) maxYLocal = ly;
+                        if (wy < pMinY) pMinY = wy;
+                        if (wy > pMaxY) pMaxY = wy;
+                        if (u < pMinH) pMinH = u;
+                        if (u > pMaxH) pMaxH = u;
                     }
                 }
             }
-            if (airCount >= PORTAL_AIR_MIN_CELLS
-                && (maxU - minU + 1) >= PORTAL_MIN_SPAN_H
-                && (maxYLocal - minYLocal + 1) >= PORTAL_MIN_SPAN_V) {
-                if (si < openMinSec) openMinSec = si;
-                if (si > openMaxSec) openMaxSec = si;
-            }
         }
-        if (openMinSec > openMaxSec) return;
+        if (airCount < PORTAL_AIR_MIN_CELLS
+            || (pMaxY - pMinY + 1) < PORTAL_MIN_SPAN_V
+            || (pMaxH - pMinH + 1) < PORTAL_MIN_SPAN_H) {
+            return;
+        }
 
         int nextX = cx + dirX, nextZ = cz + dirZ;
-        int propMinY = Math.max(minY, (minSectionY + openMinSec) << 4);
-        int propMaxY = (minSectionY + openMaxSec + 1) << 4;
+        int propMinY = Math.max(minY, pMinY - 16);
+        int propMaxY = pMaxY + 16;
         if (register(nextX, nextZ, propMinY, propMaxY, null, hint.hop() + 1, dirX, dirZ, System.nanoTime()) && onUpgradedPos != null) {
             onUpgradedPos.accept(ChunkKeys.pack(nextX, nextZ));
         }
@@ -205,10 +231,12 @@ public final class UndergroundWavefront {
         if (seenStarts == null) seenStarts = new ArrayList<>(4);
         seenStarts.add(start);
 
-        int minCx = bb.minX() >> 4, maxCx = bb.maxX() >> 4;
-        int minCz = bb.minZ() >> 4, maxCz = bb.maxZ() >> 4;
+        int pad = Beardifier.BEARD_KERNEL_RADIUS;
+        int minCx = (bb.minX() - pad) >> 4, maxCx = (bb.maxX() + pad) >> 4;
+        int minCz = (bb.minZ() - pad) >> 4, maxCz = (bb.maxZ() + pad) >> 4;
         int hMinY = Math.max(minY, bb.minY() - 8);
-        int hMaxY = bb.maxY() + 8;
+        int hMaxY = Math.min(selfSurfaceY - 12, bb.maxY() + 8);
+        if (hMaxY <= hMinY) return seenStarts;
         List<StructureStart> single = List.of(start);
         for (int tx = minCx; tx <= maxCx; tx++) {
             for (int tz = minCz; tz <= maxCz; tz++) {
@@ -238,39 +266,46 @@ public final class UndergroundWavefront {
         boolean scanX = dirZ != 0;
         int fixed = (dirZ > 0 || dirX > 0) ? 15 : 0;
 
-        int openMinSec = Integer.MAX_VALUE, openMaxSec = Integer.MIN_VALUE;
+        int airCount = 0;
+        int pMinY = Integer.MAX_VALUE, pMaxY = Integer.MIN_VALUE;
+        int pMinH = 16, pMaxH = -1;
         for (int secY = bandMinSec; secY <= bandMaxSec; secY++) {
             int si = secY - minSectionY;
             if (si < 0 || si >= secs.length) continue;
             LevelChunkSection sec = secs[si];
-            if (sec == null || !sec.maybeHas(IS_AIR)) continue;
-            int airCount = 0;
-            int minU = 16, maxU = -1, minLy = 16, maxLy = -1;
+            int secBaseY = secY << 4;
+            if (sec == null || sec.hasOnlyAir()) {
+                airCount += 256;
+                if (secBaseY < pMinY) pMinY = secBaseY;
+                if (secBaseY + 15 > pMaxY) pMaxY = secBaseY + 15;
+                pMinH = 0;
+                pMaxH = 15;
+                continue;
+            }
+            if (!sec.getStates().maybeHas(IS_AIR)) continue;
             for (int ly = 0; ly < 16; ly++) {
+                int wy = secBaseY + ly;
                 for (int u = 0; u < 16; u++) {
                     BlockState st = scanX ? sec.getBlockState(u, ly, fixed) : sec.getBlockState(fixed, ly, u);
                     if (st.isAir()) {
                         airCount++;
-                        if (u < minU) minU = u;
-                        if (u > maxU) maxU = u;
-                        if (ly < minLy) minLy = ly;
-                        if (ly > maxLy) maxLy = ly;
+                        if (wy < pMinY) pMinY = wy;
+                        if (wy > pMaxY) pMaxY = wy;
+                        if (u < pMinH) pMinH = u;
+                        if (u > pMaxH) pMaxH = u;
                     }
                 }
             }
-            if (airCount >= PORTAL_AIR_MIN_CELLS
-                && (maxU - minU + 1) >= PORTAL_MIN_SPAN_H
-                && (maxLy - minLy + 1) >= PORTAL_MIN_SPAN_V) {
-                if (secY < openMinSec) openMinSec = secY;
-                if (secY > openMaxSec) openMaxSec = secY;
-            }
         }
-        if (openMinSec <= openMaxSec) {
-            int pMinY = Math.max(minY, openMinSec << 4);
-            int pMaxY = (openMaxSec + 1) << 4;
-            if (register(tx, tz, pMinY, pMaxY, null, 1, dirX, dirZ, now) && onUpgradedPos != null) {
-                onUpgradedPos.accept(ChunkKeys.pack(tx, tz));
-            }
+        if (airCount < PORTAL_AIR_MIN_CELLS
+            || (pMaxY - pMinY + 1) < PORTAL_MIN_SPAN_V
+            || (pMaxH - pMinH + 1) < PORTAL_MIN_SPAN_H) {
+            return;
+        }
+        int hMinY = Math.max(minY, pMinY - 16);
+        int hMaxY = pMaxY + 16;
+        if (register(tx, tz, hMinY, hMaxY, null, 1, dirX, dirZ, now) && onUpgradedPos != null) {
+            onUpgradedPos.accept(ChunkKeys.pack(tx, tz));
         }
     }
 }

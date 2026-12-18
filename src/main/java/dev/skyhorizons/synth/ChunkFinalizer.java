@@ -94,8 +94,8 @@ final class ChunkFinalizer {
         for (int z = 0; z < 16; z++) {
             int row = z << 4;
             for (int x = 0; x < 16; x++) {
-                int foundY = hasExtraTop ? scanExtraTop(extraTop, extraTopStartSec, highestExtra, x, z) : -1;
-                if (foundY >= 0) {
+                int foundY = hasExtraTop ? scanExtraTop(extraTop, extraTopStartSec, highestExtra, x, z) : Integer.MIN_VALUE;
+                if (foundY != Integer.MIN_VALUE) {
                     anyNonAir = true;
                 } else if (primedHeightmaps) {
                     int h = proto.getHeight(Heightmap.Types.WORLD_SURFACE, x, z);
@@ -109,10 +109,10 @@ final class ChunkFinalizer {
                         for (int ly = 15; ly >= 0; ly--) {
                             if (!sec.getBlockState(x, ly, z).isAir()) { foundY = secBaseY + ly + 1; anyNonAir = true; break; }
                         }
-                        if (foundY >= 0) break;
+                        if (foundY != Integer.MIN_VALUE) break;
                     }
                 }
-                int sy = foundY >= 0 ? foundY : bandMinY;
+                int sy = foundY != Integer.MIN_VALUE ? foundY : bandMinY;
                 surface[row | x] = sy;
                 if (sy < minSurfaceY) minSurfaceY = sy;
                 if (sy > maxSurfaceY) maxSurfaceY = sy;
@@ -217,6 +217,6 @@ final class ChunkFinalizer {
                 if (!sec.getBlockState(x, ly, z).isAir()) return secBaseY + ly + 1;
             }
         }
-        return -1;
+        return Integer.MIN_VALUE;
     }
 }

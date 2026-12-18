@@ -20,25 +20,21 @@ public final class WatcherRegistry {
 
     private static final Watcher[] EMPTY = new Watcher[0];
 
-    private final Object lock = new Object();
     private final ObjectOpenHashSet<Watcher> watchers = new ObjectOpenHashSet<>();
     private volatile Watcher[] snapshot = EMPTY;
+    private boolean closed;
 
-    public void add(Watcher watcher) {
-        if (watcher == null) return;
-        synchronized (lock) {
-            if (watchers.add(watcher)) {
-                snapshot = watchers.toArray(EMPTY);
-            }
+    public synchronized void add(Watcher watcher) {
+        if (closed || watcher == null) return;
+        if (watchers.add(watcher)) {
+            snapshot = watchers.toArray(EMPTY);
         }
     }
 
-    public void remove(Watcher watcher) {
+    public synchronized void remove(Watcher watcher) {
         if (watcher == null) return;
-        synchronized (lock) {
-            if (watchers.remove(watcher)) {
-                snapshot = watchers.isEmpty() ? EMPTY : watchers.toArray(EMPTY);
-            }
+        if (watchers.remove(watcher)) {
+            snapshot = watchers.isEmpty() ? EMPTY : watchers.toArray(EMPTY);
         }
     }
 
@@ -61,10 +57,14 @@ public final class WatcherRegistry {
         for (Watcher w : snapshot) w.calibrate(pos, present);
     }
 
-    public void clear() {
-        synchronized (lock) {
-            watchers.clear();
-            snapshot = EMPTY;
-        }
+    public synchronized void clear() {
+        watchers.clear();
+        snapshot = EMPTY;
+    }
+
+    public synchronized void close() {
+        closed = true;
+        watchers.clear();
+        snapshot = EMPTY;
     }
 }

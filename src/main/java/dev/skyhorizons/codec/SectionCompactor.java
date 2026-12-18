@@ -19,7 +19,6 @@ import java.util.Arrays;
  */
 public final class SectionCompactor {
     private static final int SECTION_VOLUME = 4096, WORDS_4BIT = 256, SLOTS_4BIT = 16;
-    private static final int FLAG_COMPACTED = 1, FLAG_OBFUSCATED = 2;
     private static final ScratchPool<Buffers> BUFFERS = ScratchPool.of(Buffers::new);
 
     private static final class Buffers {
@@ -34,14 +33,8 @@ public final class SectionCompactor {
         }
     }
 
-    public static boolean compact(LevelChunkSection section) { return compactInternal(section, 0, null) != 0; }
-
     public static boolean compactAndObfuscate(LevelChunkSection section, int sectionY, AntiXrayEngine antiXray) {
-        return (compactInternal(section, sectionY, antiXray) & FLAG_OBFUSCATED) != 0;
-    }
-
-    private static int compactInternal(LevelChunkSection section, int sectionY, AntiXrayEngine antiXray) {
-        if (section == null || section.hasOnlyAir()) return 0;
+        if (section == null || section.hasOnlyAir()) return false;
         PalettedContainer<BlockState> states = section.getStates();
         var data = states.data;
         BitStorage storage = data.storage();
@@ -49,11 +42,11 @@ public final class SectionCompactor {
         Palette<BlockState> origPal = data.palette();
         boolean checkXray = antiXray != null && antiXray.affectsSection(sectionY);
 
-        if (currentBits == 0) return checkXray ? obfuscateSingleValue(states, origPal.valueFor(0), sectionY, antiXray) : 0;
-        if (origPal instanceof GlobalPalette<?>) return checkXray && obfuscateGlobal(storage, sectionY, antiXray) ? FLAG_OBFUSCATED : 0;
+        if (currentBits == 0) return checkXray && obfuscateSingleValue(states, origPal.valueFor(0), sectionY, antiXray);
+        if (origPal instanceof GlobalPalette<?>) return checkXray && obfuscateGlobal(storage, sectionY, antiXray);
 
         int origSize = origPal.getSize();
-        if (origSize <= 1) return 0;
+        if (origSize <= 1) return false;
 
         Buffers buf = BUFFERS.get();
         buf.ensure(Math.max(SLOTS_4BIT, origSize + 1));
@@ -93,14 +86,14 @@ public final class SectionCompactor {
 
         int targetBits = active <= 1 ? 0 : Math.max(4, 32 - Integer.numberOfLeadingZeros(active - 1));
         if (!obfuscated && targetBits >= currentBits && active == origSize && !(maxCount >= 2048 && counts[0] < maxCount)) {
-            return 0;
+            return false;
         }
 
         var strategy = NmsWorldAccess.blockStateStrategy(states);
         if (active <= 1) {
             BlockState sole = slotState(active == 0 ? 0 : order[0], origSize, origPal, replacement);
             states.data = new PalettedContainer<>(sole, strategy).data;
-            return obfuscated ? (FLAG_COMPACTED | FLAG_OBFUSCATED) : FLAG_COMPACTED;
+            return obfuscated;
         }
 
         for (int i = 1; i < active; i++) {
@@ -129,23 +122,23 @@ public final class SectionCompactor {
             BitWords.packRemapped(dst, targetBits, buf.unpacked, remap);
         }
         states.data = fresh.data;
-        return obfuscated ? (FLAG_COMPACTED | FLAG_OBFUSCATED) : FLAG_COMPACTED;
+        return obfuscated;
     }
 
     private static BlockState slotState(int slot, int origSize, Palette<BlockState> origPal, BlockState replacement) {
         return slot == origSize ? replacement : origPal.valueFor(slot);
     }
 
-    private static int obfuscateSingleValue(PalettedContainer<BlockState> states, BlockState sole,
-                                            int sectionY, AntiXrayEngine antiXray) {
-        if (!antiXray.isHidden(sole)) return 0;
+    private static boolean obfuscateSingleValue(PalettedContainer<BlockState> states, BlockState sole,
+                                                int sectionY, AntiXrayEngine antiXray) {
+        if (!antiXray.isHidden(sole)) return false;
         BlockState rep = antiXray.replacement(sectionY);
-        if (rep == sole) return 0;
+        if (rep == sole) return false;
         int maxLocalY = antiXray.maxLocalY(sectionY);
         var strategy = NmsWorldAccess.blockStateStrategy(states);
         if (maxLocalY >= 16) {
             states.data = new PalettedContainer<>(rep, strategy).data;
-            return FLAG_COMPACTED | FLAG_OBFUSCATED;
+            return true;
         }
         var fresh = new PalettedContainer<>(sole, strategy);
         int repId = fresh.onResize(4, rep), soleId = fresh.data.palette().idFor(sole, fresh);
@@ -154,7 +147,7 @@ public final class SectionCompactor {
         for (int i = 0; i < cutoff; i++) fs.set(i, repId);
         if (soleId != 0) for (int i = cutoff; i < SECTION_VOLUME; i++) fs.set(i, soleId);
         states.data = fresh.data;
-        return FLAG_COMPACTED | FLAG_OBFUSCATED;
+        return true;
     }
 
     private static boolean unpackAndCount(BitStorage storage, int[] unpacked, int[] counts, int origSize, int totalSlots,

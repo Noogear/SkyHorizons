@@ -18,6 +18,7 @@ import org.bukkit.World;
 import org.bukkit.entity.Player;
 
 import java.util.Arrays;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
@@ -107,6 +108,7 @@ public final class FarPlayerIndex {
 
     private final ConcurrentHashMap<UUID, TargetState> targets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, WorldGrid> worldGrids = new ConcurrentHashMap<>();
+    private final Set<UUID> vanishedCache = ConcurrentHashMap.newKeySet();
     private final ToIntFunction<ServerLevel> entityIdAllocator;
 
     public FarPlayerIndex() { this.entityIdAllocator = NmsEntityPackets::nextEntityId; }
@@ -131,10 +133,17 @@ public final class FarPlayerIndex {
             return;
         }
         Snapshot prev = state != null ? state.snapshot : null;
-        boolean doSlow = sampleSlow || prev == null;
-        if (doSlow && isVanished(handle.getBukkitEntity())) {
-            if (state != null) remove(uuid);
+        if (!sampleSlow && prev == null && vanishedCache.contains(uuid)) {
             return;
+        }
+        boolean doSlow = sampleSlow || prev == null;
+        if (doSlow) {
+            if (isVanished(handle.getBukkitEntity())) {
+                vanishedCache.add(uuid);
+                if (state != null) removeTargetOnly(uuid);
+                return;
+            }
+            vanishedCache.remove(uuid);
         }
         ServerLevel level = handle.level();
         UUID worldUid = level.uuid;
@@ -230,7 +239,7 @@ public final class FarPlayerIndex {
             yaw, pitch, yawByte, pitchByte, headYawByte, onGround,
             flags, livingFlags, pose, skinParts, mainHand, scale, metaHash, equipHash, hasEquip,
             metaPacket, scalePacket, equipment, headPacket, state);
-        updateCell(state, worldUid, ChunkKeys.pack(chunkX >> 3, chunkZ >> 3));
+        updateCell(state, worldUid, ChunkKeys.cellKeyFromChunk(chunkX, chunkZ));
     }
 
     public void recordSwing(UUID uuid, boolean offHand) { recordSwing(uuid, offHand, System.nanoTime()); }
@@ -283,11 +292,16 @@ public final class FarPlayerIndex {
             flags, livingFlags, pose, skinParts, mainHand, scale, metaHash, equipHash, hasEquipment,
             metaPacket, scalePacket, equipment != null ? equipment : EMPTY_EQUIPMENT, headPacket, state);
         state.snapshot = next;
-        updateCell(state, worldUid, ChunkKeys.pack(chunkX >> 3, chunkZ >> 3));
+        updateCell(state, worldUid, ChunkKeys.cellKeyFromChunk(chunkX, chunkZ));
         return next;
     }
 
     public void remove(UUID uuid) {
+        vanishedCache.remove(uuid);
+        removeTargetOnly(uuid);
+    }
+
+    private void removeTargetOnly(UUID uuid) {
         TargetState state = targets.remove(uuid);
         if (state == null) return;
         synchronized (state) {
@@ -304,7 +318,7 @@ public final class FarPlayerIndex {
         targets.values().removeIf(s -> s.snapshot != null && worldUid.equals(s.snapshot.worldUid));
     }
 
-    public void clear() { targets.clear(); worldGrids.clear(); }
+    public void clear() { targets.clear(); worldGrids.clear(); vanishedCache.clear(); }
     public int size() { return targets.size(); }
 
     int nearestInto(

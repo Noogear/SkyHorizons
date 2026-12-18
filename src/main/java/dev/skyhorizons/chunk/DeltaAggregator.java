@@ -1,7 +1,7 @@
 package dev.skyhorizons.chunk;
 
+import dev.skyhorizons.core.BoundedLong2LongLruMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
-import it.unimi.dsi.fastutil.longs.Long2LongLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.shorts.Short2ObjectOpenHashMap;
@@ -15,7 +15,7 @@ import java.util.List;
  * for off-main-thread delta packet synthesis with streak circuit-breaking.
  */
 public final class DeltaAggregator {
-    public static final int DEFAULT_MAX_WINDOWS = 3;
+    public static final int DEFAULT_MAX_WINDOWS = 4;
     static final int MAX_TRACKED_CHUNKS = 4096;
     static final int MAX_STREAK_CHUNKS = 8192;
 
@@ -40,12 +40,8 @@ public final class DeltaAggregator {
     private final int maxBlocksPerChunk;
     private final int maxConsecutiveWindows;
     private final Long2ObjectOpenHashMap<Entry> pending = new Long2ObjectOpenHashMap<>();
-    private final Long2LongLinkedOpenHashMap streakInfo = new Long2LongLinkedOpenHashMap();
+    private final BoundedLong2LongLruMap streakInfo = new BoundedLong2LongLruMap(MAX_STREAK_CHUNKS, 0L);
     private long windowSeq;
-
-    {
-        streakInfo.defaultReturnValue(0L);
-    }
 
     public DeltaAggregator(int maxBlocksPerChunk, int maxConsecutiveWindows) {
         this.maxBlocksPerChunk = maxBlocksPerChunk;
@@ -132,11 +128,10 @@ public final class DeltaAggregator {
     }
 
     private int bumpStreak(long pos) {
-        long packed = streakInfo.getAndMoveToLast(pos);
+        long packed = streakInfo.touch(pos);
         long prevWindow = packed >>> 32;
         int nextStreak = (prevWindow + 1 == windowSeq) ? ((int) packed) + 1 : 1;
         streakInfo.put(pos, (windowSeq << 32) | (nextStreak & 0xffffffffL));
-        if (streakInfo.size() > MAX_STREAK_CHUNKS) streakInfo.removeFirstLong();
         return nextStreak;
     }
 }

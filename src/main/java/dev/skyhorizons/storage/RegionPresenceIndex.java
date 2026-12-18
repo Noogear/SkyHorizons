@@ -1,8 +1,8 @@
 package dev.skyhorizons.storage;
 
+import dev.skyhorizons.core.BoundedLongLruMap;
 import dev.skyhorizons.core.ChunkKeys;
 import dev.skyhorizons.core.ScratchPool;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -16,17 +16,32 @@ import java.util.concurrent.Executor;
 import java.util.function.LongConsumer;
 
 /**
- * Asynchronous 4 KiB Anvil (.mca) region header bitmap index.
- * Uses {@link ChunkKeys} and {@link ScratchPool} with zero NMS dependencies.
+ * Bounded, concurrency-capped asynchronous region presence index with zero NMS dependencies.
+ * <ul>
+ *   <li>Anvil ({@code .mca}): reads the 4 KiB sector table into a 1024-chunk bitmap; corrupt/truncated
+ *       headers fall back safely to {@link #OPAQUE_REGION}.</li>
+ *   <li>Leaf ({@code .linear} / {@code .b_linear}): returns {@link #OPAQUE_REGION} ({@code UNKNOWN})
+ *       so reads delegate to the server's in-memory/swap {@code RegionFileStorage} via {@code Priority.LOW}.</li>
+ *   <li>Absent region in a confirmed Anvil directory: returns {@link #MISSING}
+ *       for O(1) 1024-chunk pruning.</li>
+ * </ul>
  */
 public final class RegionPresenceIndex {
-    private static final long TTL_NS = 10_000_000_000L;
-    private static final long OBSERVE_TTL_NS = 30_000_000_000L;
+    static final int MAX_ENTRIES = 4096;
+    private static final int MAX_PENDING_PROBES = 32;
+    private static final long TTL_NS = 30_000_000_000L;
+    static final long FAILURE_BACKOFF_NS = 2_000_000_000L;
+    static final long OBSERVE_HALF_TTL_NS = 15_000_000_000L;
     private static final int HEADER_BYTES = 4096;
 
     static final class Mask {
         final long[] known = new long[16];
         final long[] present = new long[16];
+
+        void clear() {
+            Arrays.fill(known, 0L);
+            Arrays.fill(present, 0L);
+        }
 
         void set(int x, int z, boolean exists) {
             int i = ((z & 31) << 5) | (x & 31);
@@ -46,16 +61,18 @@ public final class RegionPresenceIndex {
         }
 
         static Mask fromHeader(ByteBuffer table, long fileBytes) {
+            if (fileBytes < HEADER_BYTES * 2L) return OPAQUE_REGION;
             Mask mask = new Mask();
             Arrays.fill(mask.known, -1L);
-            if (fileBytes < HEADER_BYTES * 2L) return mask;
             for (int i = 0; i < 1024; i++) {
                 int entry = table.getInt(i << 2);
+                if (entry == 0) continue;
                 int sector = entry >>> 8;
                 int count = entry & 0xFF;
-                if (sector >= 2 && count > 0 && ((long) (sector + count) << 12) <= fileBytes) {
-                    mask.present[i >>> 6] |= 1L << (i & 63);
+                if (sector < 2 || count == 0 || ((long) (sector + count - 1) << 12) >= fileBytes) {
+                    return OPAQUE_REGION;
                 }
+                mask.present[i >>> 6] |= 1L << (i & 63);
             }
             return mask;
         }
@@ -63,10 +80,10 @@ public final class RegionPresenceIndex {
         void diff(Mask next, int rx, int rz, LongConsumer onChange) {
             if (onChange == null) return;
             for (int w = 0; w < 16; w++) {
-                long becamePresent = (~present[w]) & next.present[w];
-                while (becamePresent != 0L) {
-                    int bit = Long.numberOfTrailingZeros(becamePresent);
-                    becamePresent &= becamePresent - 1L;
+                long changed = (known[w] & next.known[w]) & (present[w] ^ next.present[w]);
+                while (changed != 0L) {
+                    int bit = Long.numberOfTrailingZeros(changed);
+                    changed &= changed - 1L;
                     int idx = (w << 6) | bit;
                     int cx = (rx << 5) | (idx & 31);
                     int cz = (rz << 5) | (idx >>> 5);
@@ -77,6 +94,7 @@ public final class RegionPresenceIndex {
     }
 
     private static final Mask MISSING = new Mask();
+    private static final Mask OPAQUE_REGION = new Mask();
     static { Arrays.fill(MISSING.known, -1L); }
 
     private static final ScratchPool<ByteBuffer> HEADER_BUF = ScratchPool.of(() -> ByteBuffer.allocate(HEADER_BYTES));
@@ -85,19 +103,49 @@ public final class RegionPresenceIndex {
         Mask mask;
         long expiresAt;
         boolean probing;
-        final Mask observed = new Mask();
-        long observedUntil;
+        boolean probed;
+        // Zero-allocation two-half rotating observation window (15s + 15s = 30s smooth TTL)
+        Mask currentObs = new Mask();
+        Mask previousObs = new Mask();
+        long rotateAt;
+        long previousUntil;
 
         ChunkStore.Presence observed(int x, int z, long now) {
-            if (now >= observedUntil) return ChunkStore.Presence.UNKNOWN;
-            return observed.get(x, z);
+            if (rotateAt != 0L && now - rotateAt < 0L) {
+                ChunkStore.Presence p = currentObs.get(x, z);
+                if (p != ChunkStore.Presence.UNKNOWN) return p;
+            }
+            if (previousUntil != 0L && now - previousUntil < 0L) {
+                return previousObs.get(x, z);
+            }
+            return ChunkStore.Presence.UNKNOWN;
+        }
+
+        void recordObserved(int x, int z, boolean exists, long now) {
+            if (rotateAt == 0L || now - rotateAt >= 0L) {
+                if (rotateAt != 0L && now - (rotateAt + OBSERVE_HALF_TTL_NS) < 0L) {
+                    Mask tmp = previousObs;
+                    previousObs = currentObs;
+                    currentObs = tmp;
+                    currentObs.clear();
+                    previousUntil = rotateAt + OBSERVE_HALF_TTL_NS;
+                } else {
+                    currentObs.clear();
+                    previousObs.clear();
+                    previousUntil = 0L;
+                }
+                rotateAt = now + OBSERVE_HALF_TTL_NS;
+            }
+            currentObs.set(x, z, exists);
         }
     }
 
     private final Path directory;
     private final Executor io;
     private final LongConsumer onChange;
-    private final Long2ObjectOpenHashMap<Entry> entries = new Long2ObjectOpenHashMap<>();
+    private final BoundedLongLruMap<Entry> entries = new BoundedLongLruMap<>(64, MAX_ENTRIES);
+    private int pendingProbes;
+    private volatile boolean confirmedAnvilDir;
 
     public RegionPresenceIndex(Path directory, Executor io, LongConsumer onChange) {
         this.directory = directory;
@@ -106,27 +154,26 @@ public final class RegionPresenceIndex {
     }
 
     private Entry entry(int cx, int cz) {
-        long key = ChunkKeys.regionKey(cx, cz);
-        Entry e = entries.get(key);
-        if (e == null) {
-            e = new Entry();
-            entries.put(key, e);
+        return entries.getOrCreate(ChunkKeys.regionKey(cx, cz), Entry::new);
+    }
+
+    int cachedRegionCount() {
+        synchronized (this) {
+            return entries.size();
         }
-        return e;
     }
 
     public synchronized void observe(int cx, int cz, boolean exists, long now) {
         Entry e = entry(cx, cz);
-        if (now >= e.observedUntil) {
-            Arrays.fill(e.observed.known, 0L);
-            Arrays.fill(e.observed.present, 0L);
+        if (exists && e.mask != null && e.mask.get(cx, cz) == ChunkStore.Presence.ABSENT
+            && e.observed(cx, cz, now) != ChunkStore.Presence.PRESENT) {
+            e.expiresAt = now;
         }
-        e.observed.set(cx, cz, exists);
-        e.observedUntil = now + OBSERVE_TTL_NS;
+        e.recordObserved(cx, cz, exists, now);
     }
 
     public synchronized boolean probing(int cx, int cz) {
-        Entry e = entries.get(ChunkKeys.regionKey(cx, cz));
+        Entry e = entries.peek(ChunkKeys.regionKey(cx, cz));
         return e != null && e.probing;
     }
 
@@ -134,43 +181,66 @@ public final class RegionPresenceIndex {
         Entry e = entry(cx, cz);
         ChunkStore.Presence obs = e.observed(cx, cz, now);
         if (obs != ChunkStore.Presence.UNKNOWN) return obs;
-        if (e.mask != null && now < e.expiresAt) return e.mask.get(cx, cz);
-        if (!e.probing && io != null) {
+        if (e.probed && now - e.expiresAt < 0L) {
+            return e.mask != null ? e.mask.get(cx, cz) : ChunkStore.Presence.UNKNOWN;
+        }
+        if (!e.probing && io != null && pendingProbes < MAX_PENDING_PROBES) {
             e.probing = true;
+            pendingProbes++;
             int rx = cx >> 5, rz = cz >> 5;
-            io.execute(() -> {
-                Mask next;
-                try {
-                    next = read(directory, rx, rz);
-                } catch (IOException ex) {
-                    next = null;
-                }
-                long doneAt = System.nanoTime();
-                Mask prev;
-                synchronized (this) {
-                    prev = e.mask;
-                    if (next != null) {
-                        e.mask = next;
-                        e.expiresAt = doneAt + TTL_NS;
-                    } else {
-                        e.expiresAt = doneAt + 2_000_000_000L;
+            try {
+                io.execute(() -> {
+                    Mask next = null;
+                    boolean completed = false;
+                    try {
+                        next = readRegion(rx, rz);
+                        completed = true;
+                    } catch (IOException | RuntimeException ex) {
+                        next = null;
+                        completed = true;
+                    } finally {
+                        long doneAt = System.nanoTime();
+                        Mask prev;
+                        synchronized (this) {
+                            prev = e.mask;
+                            if (completed) {
+                                if (next != null) {
+                                    e.mask = next;
+                                    e.expiresAt = doneAt + TTL_NS;
+                                } else {
+                                    e.expiresAt = doneAt + FAILURE_BACKOFF_NS;
+                                }
+                                e.probed = true;
+                            }
+                            e.probing = false;
+                            pendingProbes--;
+                        }
+                        if (completed && prev != null && next != null && prev != next && onChange != null) {
+                            prev.diff(next, rx, rz, onChange);
+                        }
                     }
-                    e.probing = false;
-                }
-                if (prev != null && next != null && onChange != null) {
-                    prev.diff(next, rx, rz, onChange);
-                }
-            });
+                });
+            } catch (RuntimeException rejected) {
+                e.probing = false;
+                pendingProbes--;
+                e.probed = true;
+                e.expiresAt = System.nanoTime() + FAILURE_BACKOFF_NS;
+            }
         }
         return e.mask != null ? e.mask.get(cx, cz) : ChunkStore.Presence.UNKNOWN;
     }
 
-    static Mask read(Path dir, int rx, int rz) throws IOException {
-        Path file = dir.resolve("r." + rx + "." + rz + ".mca");
-        if (!Files.exists(file)) return MISSING;
+    private Mask readRegion(int rx, int rz) throws IOException {
+        if (directory == null || !Files.isDirectory(directory)) return OPAQUE_REGION;
+        String stem = "r." + rx + "." + rz;
+        if (Files.exists(directory.resolve(stem + ".linear")) || Files.exists(directory.resolve(stem + ".b_linear"))) {
+            return OPAQUE_REGION;
+        }
+        Path file = directory.resolve(stem + ".mca");
         try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
+            confirmedAnvilDir = true;
             long bytes = ch.size();
-            if (bytes < HEADER_BYTES) return MISSING;
+            if (bytes < HEADER_BYTES * 2L) return OPAQUE_REGION;
             ByteBuffer buf = HEADER_BUF.get();
             buf.clear();
             int total = 0;
@@ -179,11 +249,22 @@ public final class RegionPresenceIndex {
                 if (n < 0) break;
                 total += n;
             }
-            if (total < HEADER_BYTES) return MISSING;
+            if (total < HEADER_BYTES) return OPAQUE_REGION;
             buf.flip();
             return Mask.fromHeader(buf, bytes);
         } catch (NoSuchFileException missing) {
-            return MISSING;
+            if (confirmedAnvilDir) return MISSING;
+            try (var files = Files.newDirectoryStream(directory, "r.*.*.mca")) {
+                if (files.iterator().hasNext()) {
+                    confirmedAnvilDir = true;
+                    return MISSING;
+                }
+                return OPAQUE_REGION;
+            }
         }
+    }
+
+    static Mask read(Path dir, int rx, int rz) throws IOException {
+        return new RegionPresenceIndex(dir, null, null).readRegion(rx, rz);
     }
 }

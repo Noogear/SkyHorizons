@@ -26,6 +26,7 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import net.minecraft.world.level.levelgen.Heightmap;
 
@@ -44,22 +45,32 @@ public final class NmsNbtReader {
 
     public static final Heightmap.Types[] KEPT_HEIGHTMAPS = {
         Heightmap.Types.WORLD_SURFACE,
-        Heightmap.Types.MOTION_BLOCKING,
-        Heightmap.Types.MOTION_BLOCKING_NO_LEAVES
+        Heightmap.Types.MOTION_BLOCKING
     };
 
+    private static final int MAX_SIMPLE_BLOCK_STATES = 4096;
     private static final ConcurrentHashMap<String, BlockState> SIMPLE_BLOCK_STATES = new ConcurrentHashMap<>(512);
+
+    public static void clearCaches() { SIMPLE_BLOCK_STATES.clear(); }
 
     private NmsNbtReader() {}
 
+    public static boolean hasMatchingCoords(CompoundTag tag, int x, int z) {
+        return tag != null
+            && tag.getIntOr(SerializableChunkData.X_POS_TAG, Integer.MIN_VALUE) == x
+            && tag.getIntOr(SerializableChunkData.Z_POS_TAG, Integer.MIN_VALUE) == z;
+    }
+
     public static DiskLightStatus classifyDiskLight(CompoundTag tag, int runtimeVersion) {
-        String status = tag.getStringOr("status", tag.getStringOr("Status", ""));
-        boolean full = status.equals("minecraft:full") || status.equals("full");
-        boolean biomeRetrogen = !full && isBiomeOnlyRetrogen(tag);
-        if (!full && !biomeRetrogen) return DiskLightStatus.UNUSABLE;
-        return hasValidDiskLight(tag, runtimeVersion, full || biomeRetrogen)
-            ? DiskLightStatus.OK
-            : DiskLightStatus.NEEDS_RELIGHT;
+        if (tag == null) return DiskLightStatus.UNUSABLE;
+        boolean biomeRetrogen = isBiomeOnlyRetrogen(tag);
+        ChunkStatus status = SerializableChunkData.getChunkStatusFromTag(tag);
+        if (status == null || (!biomeRetrogen && !status.isOrAfter(ChunkStatus.LIGHT))) {
+            return DiskLightStatus.UNUSABLE;
+        }
+        boolean fullChunk = biomeRetrogen || status == ChunkStatus.FULL;
+        if (hasValidDiskLight(tag, runtimeVersion, fullChunk)) return DiskLightStatus.OK;
+        return fullChunk ? DiskLightStatus.NEEDS_RELIGHT : DiskLightStatus.UNUSABLE;
     }
 
     /** Accepts matching Starlight version or Paper v10 full chunks on Leaf v11, requiring a valid ByteTag isLightOn. */
@@ -212,7 +223,7 @@ public final class NmsNbtReader {
         var opt = BuiltInRegistries.BLOCK.getOptional(id);
         if (opt.isEmpty()) return null;
         BlockState state = opt.get().defaultBlockState();
-        SIMPLE_BLOCK_STATES.put(name, state);
+        if (SIMPLE_BLOCK_STATES.size() < MAX_SIMPLE_BLOCK_STATES) SIMPLE_BLOCK_STATES.put(name, state);
         return state;
     }
 

@@ -21,9 +21,15 @@ final class SyntheticLighting {
     private static final Predicate<BlockState> IS_WATER = s -> s.getBlock() == Blocks.WATER;
     private static final Predicate<BlockState> NOT_WATER = s -> s.getBlock() != Blocks.WATER;
 
-    private static final int DIR_NONE = 0, DIR_NEG_X = 1, DIR_POS_X = 2, DIR_NEG_Z = 3, DIR_POS_Z = 4, DIR_NEG_Y = 5, DIR_POS_Y = 6;
+    static final int DIR_NONE = 0, DIR_NEG_X = 1, DIR_POS_X = 2, DIR_NEG_Z = 3, DIR_POS_Z = 4, DIR_NEG_Y = 5, DIR_POS_Y = 6;
+
+    /** Single source of truth for block-light BFS queue entry bit-packing (shared with {@link ChunkBorderIndex}). */
+    static int packBfsEntry(int skipDir, int level, int si, int ly, int z, int x) {
+        return (skipDir << 22) | (level << 18) | (si << 12) | (ly << 8) | (z << 4) | x;
+    }
 
     private final ServerLevel level;
+    private final WorldTopology topology;
     private final ChunkBorderIndex borderIndex;
     private final LevelChunkSection solidStoneSection;
     private final int minY, minSectionY, sectionCount;
@@ -31,6 +37,7 @@ final class SyntheticLighting {
     SyntheticLighting(ServerLevel level, WorldTopology topology, ChunkBorderIndex borderIndex,
                       LevelChunkSection solidStoneSection, int minY, int minSectionY, int sectionCount) {
         this.level = level;
+        this.topology = topology;
         this.borderIndex = borderIndex;
         this.solidStoneSection = solidStoneSection;
         this.minY = minY;
@@ -147,13 +154,13 @@ final class SyntheticLighting {
                     for (int z = 0; z < 16 && tail < maxQ; z++)
                         for (int x = 0; x < 16 && tail < maxQ; x++)
                             if (canReceiveLightFrom(sections, si + 1, x, 0, z, 14))
-                                queue[tail++] = (DIR_NEG_Y << 22) | (15 << 18) | (si << 12) | (15 << 8) | (z << 4) | x;
+                                queue[tail++] = packBfsEntry(DIR_NEG_Y, 15, si, 15, z, x);
                 }
                 if (si > 0) {
                     for (int z = 0; z < 16 && tail < maxQ; z++)
                         for (int x = 0; x < 16 && tail < maxQ; x++)
                             if (canReceiveLightFrom(sections, si - 1, x, 15, z, 14))
-                                queue[tail++] = (DIR_POS_Y << 22) | (15 << 18) | (si << 12) | (z << 4) | x;
+                                queue[tail++] = packBfsEntry(DIR_POS_Y, 15, si, 0, z, x);
                 }
                 continue;
             }
@@ -168,7 +175,7 @@ final class SyntheticLighting {
                         if (emit > layer.get(x, ly, z)) {
                             layer.set(x, ly, z, emit);
                             if (emit > 1 && tail < maxQ && hasDarkerTransparentNeighbor(sections, si, x, ly, z, emit - 1)) {
-                                queue[tail++] = (DIR_NONE << 22) | (emit << 18) | (si << 12) | (ly << 8) | (z << 4) | x;
+                                queue[tail++] = packBfsEntry(DIR_NONE, emit, si, ly, z, x);
                             }
                         }
                     }
@@ -176,7 +183,7 @@ final class SyntheticLighting {
             }
         }
 
-        tail = borderIndex.seedBlockLightFromNeighbors(level, cx, cz, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
+        tail = borderIndex.seedBlockLightFromNeighbors(level, topology, cx, cz, snap, solidStoneSection, sectionCount, queue, tail, maxQ, pool);
         if (tail > 0) runBlockLightBfs(snap, sections, queue, tail, maxQ, pool);
     }
 
@@ -232,7 +239,7 @@ final class SyntheticLighting {
         if (layer == null) layer = ensureBlockLayer(snap, si, pool);
         else if (layer.get(x, ly, z) >= nextLevel) return tail;
         layer.set(x, ly, z, nextLevel);
-        if (nextLevel > 1 && tail < maxQ) queue[tail++] = (skipDir << 22) | (nextLevel << 18) | (si << 12) | (ly << 8) | (z << 4) | x;
+        if (nextLevel > 1 && tail < maxQ) queue[tail++] = packBfsEntry(skipDir, nextLevel, si, ly, z, x);
         return tail;
     }
 

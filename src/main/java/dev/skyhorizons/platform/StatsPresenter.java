@@ -7,6 +7,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextColor;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
@@ -16,6 +17,8 @@ import java.util.Locale;
  * for binary compatibility across Adventure 4 and Adventure 5 runtimes.
  */
 public final class StatsPresenter {
+    static final int MAX_PLAYERS_SHOWN = 10;
+
     private static final TextColor ACCENT = TextColor.color(0x55CCFF);
     private static final TextColor MUTED = NamedTextColor.GRAY;
     private static final TextColor VALUE = NamedTextColor.WHITE;
@@ -64,6 +67,12 @@ public final class StatsPresenter {
     }
 
     public static Component formatPlayer(MetricsSnapshot.PlayerSnapshot p) {
+        Component thirdLine = kv("path", p.pathMode())
+            .append(sep())
+            .append(kv("farReplicas", String.valueOf(p.farReplicas())));
+        if (!p.writable()) {
+            thirdLine = thirdLine.append(sep()).append(Component.text("writable=false", WARN));
+        }
         List<Component> lines = List.of(
             Component.text("Horizon [", ACCENT)
                 .append(Component.text(p.name(), VALUE))
@@ -77,9 +86,7 @@ public final class StatsPresenter {
                     + " out=" + formatBytes(p.outstandingBytes())
                     + " rtt=" + (p.minRttMillis() < 0 ? "n/a" : p.minRttMillis() + "ms")
                     + (p.fallback() ? " FALLBACK" : ""))),
-            kv("path", p.pathMode())
-                .append(sep())
-                .append(kv("farReplicas", String.valueOf(p.farReplicas())))
+            thirdLine
         );
         return Component.join(JoinConfiguration.newlines(), lines);
     }
@@ -88,14 +95,28 @@ public final class StatsPresenter {
         if (list.isEmpty()) {
             return Component.text("No active horizon sessions.", MUTED);
         }
-        List<Component> lines = new ArrayList<>(list.size() + 1);
-        lines.add(Component.text("Active Horizon Sessions (" + list.size() + "):", ACCENT));
-        for (var p : list) {
+        List<MetricsSnapshot.PlayerSnapshot> sorted = new ArrayList<>(list);
+        sorted.sort(Comparator.comparing(MetricsSnapshot.PlayerSnapshot::fallback, Comparator.reverseOrder())
+            .thenComparing(Comparator.comparingInt(MetricsSnapshot.PlayerSnapshot::queue).reversed())
+            .thenComparing(Comparator.comparingInt(MetricsSnapshot.PlayerSnapshot::sent).reversed())
+            .thenComparing(MetricsSnapshot.PlayerSnapshot::name));
+
+        int shown = Math.min(MAX_PLAYERS_SHOWN, sorted.size());
+        List<Component> lines = new ArrayList<>(shown + 2);
+        lines.add(Component.text("Active Horizon Sessions (" + shown + "/" + sorted.size() + "):", ACCENT));
+        for (int i = 0; i < shown; i++) {
+            var p = sorted.get(i);
             lines.add(Component.text(" - " + p.name(), VALUE)
                 .append(Component.text(" [" + p.world() + "] r=" + p.horizon() + "/" + p.nativeRadius()
                     + " sent=" + p.sent() + " q=" + p.queue()
                     + " path=" + p.pathMode()
-                    + (p.fallback() ? " (fallback)" : ""), p.fallback() ? WARN : GOOD)));
+                    + (p.fallback() ? " (fallback)" : "")
+                    + (!p.writable() ? " [writable=false]" : ""),
+                    (p.fallback() || !p.writable()) ? WARN : GOOD)));
+        }
+        if (sorted.size() > shown) {
+            lines.add(Component.text("... and " + (sorted.size() - shown)
+                + " more (use /sh stats <player> for details)", MUTED));
         }
         return Component.join(JoinConfiguration.newlines(), lines);
     }
@@ -110,8 +131,9 @@ public final class StatsPresenter {
 
     public static String formatBytes(long bytes) {
         if (bytes < 1024) return bytes + "B";
-        if (bytes < 1024 * 1024) return String.format(Locale.ROOT, "%.1fKiB", bytes / 1024.0);
-        return String.format(Locale.ROOT, "%.2fMiB", bytes / (1024.0 * 1024.0));
+        if (bytes < 1024L * 1024L) return String.format(Locale.ROOT, "%.1fKiB", bytes / 1024.0);
+        if (bytes < 1024L * 1024L * 1024L) return String.format(Locale.ROOT, "%.2fMiB", bytes / (1024.0 * 1024.0));
+        return String.format(Locale.ROOT, "%.2fGiB", bytes / (1024.0 * 1024.0 * 1024.0));
     }
 
     public static String formatRate(long bytesPerSec) {
@@ -119,7 +141,12 @@ public final class StatsPresenter {
     }
 
     public static String formatDuration(long sec) {
-        long h = sec / 3600, m = (sec % 3600) / 60, s = sec % 60;
+        if (sec < 0) sec = 0;
+        long d = sec / 86400;
+        long h = (sec % 86400) / 3600;
+        long m = (sec % 3600) / 60;
+        long s = sec % 60;
+        if (d > 0) return d + "d" + h + "h" + m + "m";
         if (h > 0) return h + "h" + m + "m" + s + "s";
         if (m > 0) return m + "m" + s + "s";
         return s + "s";

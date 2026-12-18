@@ -3,6 +3,10 @@ version: '${version}'
 main: dev.skyhorizons.platform.SkyHorizonsPlugin
 api-version: '26.1'
 folia-supported: true
+permissions:
+  skyhorizons.admin:
+    description: Access /skyhorizons stats, reload, and refresh
+    default: op
 dependencies:
   server:
     floodgate:

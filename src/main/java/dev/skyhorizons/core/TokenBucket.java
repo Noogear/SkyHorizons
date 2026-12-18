@@ -54,18 +54,29 @@ public interface TokenBucket {
                 lastRefillNs.compareAndSet(Long.MIN_VALUE, nowNs);
             } else {
                 long dt = nowNs - prev;
-                if (dt > 0L && lastRefillNs.compareAndSet(prev, nowNs)) {
-                    long add = (long) ((double) dt * (double) rate / 1_000_000_000.0);
+                if (dt > 0L) {
+                    long r = rate;
+                    long add = (long) ((double) dt * (double) r / 1_000_000_000.0);
                     if (add > 0L) {
-                        long cap = burst;
-                        tokens.getAndUpdate(cur -> Math.min(cap, cur + add));
+                        long consumedNs = Math.min(dt, (long) Math.ceil((double) add * 1_000_000_000.0 / (double) r));
+                        if (lastRefillNs.compareAndSet(prev, prev + consumedNs)) {
+                            long cap = burst;
+                            long safeAdd = Math.min(add, cap);
+                            tokens.getAndUpdate(cur -> Math.min(cap, cur + safeAdd));
+                        }
                     }
                 }
             }
             while (true) {
                 long cur = tokens.get();
-                if (cur < bytes) return false;
-                if (tokens.compareAndSet(cur, cur - bytes)) return true;
+                long cap = burst;
+                if (bytes > cap) {
+                    if (cur < cap) return false;
+                    if (tokens.compareAndSet(cur, 0L)) return true;
+                } else {
+                    if (cur < bytes) return false;
+                    if (tokens.compareAndSet(cur, cur - bytes)) return true;
+                }
             }
         }
 
@@ -106,10 +117,16 @@ public interface TokenBucket {
                 if (dt > 0L) {
                     long add = (long) ((double) dt * (double) rate / 1_000_000_000.0);
                     if (add > 0L) {
-                        tokens = Math.min(burst, tokens + add);
-                        lastRefillNs = nowNs;
+                        long consumedNs = Math.min(dt, (long) Math.ceil((double) add * 1_000_000_000.0 / (double) rate));
+                        tokens = Math.min(burst, tokens + Math.min(add, burst));
+                        lastRefillNs += consumedNs;
                     }
                 }
+            }
+            if (bytes > burst) {
+                if (tokens < burst) return false;
+                tokens = 0L;
+                return true;
             }
             if (tokens < bytes) return false;
             tokens -= bytes;

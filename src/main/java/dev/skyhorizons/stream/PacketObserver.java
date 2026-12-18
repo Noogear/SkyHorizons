@@ -27,6 +27,12 @@ public interface PacketObserver {
     /** Called on dimension change, respawn, configuration phase, or handler removal. */
     default void onReset(ChannelHandlerContext ctx, boolean dimensionChanged, boolean clearTabInfo) {}
 
+    /** Despawns active replicas while preserving native player tracking state (e.g., on config reload). */
+    default void onDespawnReplicas(ChannelHandlerContext ctx) {}
+
+    /** Marks a target player as hidden or visible to this viewer (e.g., Vanish / hideEntity). */
+    default void setHidden(ChannelHandlerContext ctx, UUID targetUuid, boolean hidden) {}
+
     /** Count of active secondary replicas/entities for stats display. */
     default int activeCount() { return 0; }
 }

@@ -1,5 +1,6 @@
 package dev.skyhorizons.codec;
 
+import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import com.mojang.serialization.Codec;
 import dev.skyhorizons.core.PluginConfig;
 import dev.skyhorizons.core.ScratchPool;
@@ -9,6 +10,7 @@ import dev.skyhorizons.nms.NmsPlatformInfo;
 import dev.skyhorizons.nms.NmsTransport;
 import dev.skyhorizons.nms.NmsWorldAccess;
 import io.netty.buffer.Unpooled;
+import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
@@ -25,7 +27,9 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.GamePacketTypes;
 import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Mth;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
@@ -35,6 +39,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.ArrayList;
@@ -100,6 +105,7 @@ public final class ChunkFrameEncoder {
 
     private final ServerLevel level;
     private final int minSectionY, sectionCount, threshold, chunkCompressionLevel, templateCompressionLevel;
+    private final int dataVersion = SharedConstants.getCurrentVersion().dataVersion().version();
     private final boolean hasSky;
     private final PalettedContainerFactory containerFactory;
     private final Codec<PalettedContainer<BlockState>> blockStatesCodec;
@@ -127,7 +133,16 @@ public final class ChunkFrameEncoder {
         this.biomeRegistry = level.registryAccess().lookupOrThrow(Registries.BIOME);
         this.beFilter = new BlockEntityFilter(level.registryAccess(), config.strip());
         this.antiXray = AntiXrayEngine.fromLevel(level);
-        this.airSection = new LevelChunkSection(containerFactory.createForBlockStates(), containerFactory.createForBiomes());
+        var biome = switch (level.getWorld().getEnvironment()) {
+            case NETHER -> Biomes.NETHER_WASTES;
+            case THE_END -> Biomes.THE_END;
+            default -> Biomes.PLAINS;
+        };
+        var holder = biomeRegistry.getOrThrow(biome);
+        this.airSection = new LevelChunkSection(
+            containerFactory.createForBlockStates(),
+            new PalettedContainer<>(holder, containerFactory.biomeStrategy())
+        );
         this.airSectionBytes = preEncodeSection(airSection);
         if (FORGET_PACKET_ID >= 0 && (threshold < 0 || threshold > 16)) {
             var tmp = Unpooled.buffer(6);
@@ -159,33 +174,45 @@ public final class ChunkFrameEncoder {
         return ids;
     }
 
-    public int minSectionY() { return minSectionY; }
-    public int sectionCount() { return sectionCount; }
     public int threshold() { return threshold; }
     public boolean hasAntiXray() { return antiXray != null; }
     public RegistryAccess registryAccess() { return level.registryAccess(); }
 
     private ChunkFrame buildEmptyTemplate() {
         Snapshot snap = new Snapshot(sectionCount);
-        Arrays.fill(snap.sections, airSection);
-        int bits = Math.max(1, 32 - Integer.numberOfLeadingZeros(level.getHeight()));
-        int perLong = 64 / bits;
-        long[] emptyH = new long[(256 + perLong - 1) / perLong];
-        for (Heightmap.Types t : NmsNbtReader.KEPT_HEIGHTMAPS) snap.heights.put(t, emptyH);
-        if (hasSky) {
-            byte[] full = new byte[2048];
-            Arrays.fill(full, (byte) 0xFF);
-            Arrays.fill(snap.sky, new DataLayer(full));
+        if (threshold < 0) {
+            snap.heights.put(Heightmap.Types.WORLD_SURFACE, emptyHeightmapArray());
+            return compileTemplate(snap, ChunkFrame.AIR, true, true);
         }
+        ChunkFrame candidate = compileTemplate(snap, ChunkFrame.AIR, true, true);
+        if (candidate.bytes() >= threshold) return candidate;
+
+        long[] heightmap = emptyHeightmapArray();
+        for (Heightmap.Types type : Heightmap.Types.values()) {
+            if (!type.sendToClient()) continue;
+            snap.heights.put(type, heightmap);
+            candidate = compileTemplate(snap, ChunkFrame.AIR, true, true);
+            if (candidate.bytes() >= threshold) return candidate;
+        }
+        snap.heights.clear();
         return compileTemplate(snap, ChunkFrame.AIR, true, true);
+    }
+
+    private long[] emptyHeightmapArray() {
+        int heightBits = Mth.ceillog2(level.getHeight() + 1);
+        int valuesPerLong = 64 / heightBits;
+        return new long[(256 + valuesPerLong - 1) / valuesPerLong];
     }
 
     public static boolean allAir(ChunkAccess chunk) {
         for (LevelChunkSection s : chunk.getSections()) if (s != null && !s.hasOnlyAir()) return false;
-        return true;
+        if (chunk instanceof LevelChunk lc) return lc.getBlockEntities().isEmpty();
+        if (chunk instanceof ProtoChunk pc) return pc.getBlockEntities().isEmpty() && pc.getBlockEntityNbts().isEmpty();
+        return chunk.getBlockEntitiesPos().isEmpty();
     }
 
     public Snapshot captureLive(ChunkAccess chunk, int x, int z) {
+        if (!chunk.isLightCorrect()) throw new IllegalStateException("Lighting pending");
         Snapshot snap = new Snapshot(sectionCount);
         LevelChunkSection[] sections = chunk.getSections();
         for (int i = 0; i < sectionCount && i < sections.length; i++) {
@@ -194,13 +221,28 @@ public final class ChunkFrameEncoder {
         }
         for (var entry : chunk.getHeightmaps()) {
             Heightmap.Types type = entry.getKey();
-            if (type == Heightmap.Types.WORLD_SURFACE || type == Heightmap.Types.MOTION_BLOCKING
-                || type == Heightmap.Types.MOTION_BLOCKING_NO_LEAVES) {
+            if (type == Heightmap.Types.WORLD_SURFACE || type == Heightmap.Types.MOTION_BLOCKING) {
                 snap.heights.put(type, entry.getValue().getRawData().clone());
             }
         }
         if (chunk instanceof LevelChunk lc) {
-            for (BlockEntity be : lc.getBlockEntities().values()) beFilter.addLive(snap.entities, be);
+            for (BlockEntity be : lc.getBlockEntities().values()) {
+                if (beFilter.addLive(snap.entities, be)) snap.stripped = true;
+            }
+        } else if (chunk instanceof ProtoChunk pc) {
+            for (BlockEntity be : pc.getBlockEntities().values()) {
+                if (beFilter.addLive(snap.entities, be)) snap.stripped = true;
+            }
+            if (!pc.getBlockEntityNbts().isEmpty()) {
+                for (var entry : pc.getBlockEntityNbts().entrySet()) {
+                    BlockPos pos = entry.getKey().immutable();
+                    int si = (pos.getY() >> 4) - minSectionY;
+                    if ((pos.getX() >> 4) != x || (pos.getZ() >> 4) != z
+                        || si < 0 || si >= sectionCount || snap.sections[si] == null) continue;
+                    BlockState state = snap.sections[si].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+                    if (beFilter.addFromNbt(snap.entities, pos, state, entry.getValue())) snap.stripped = true;
+                }
+            }
         }
         var skyNibbles = NmsWorldAccess.skyNibbles(chunk);
         var blockNibbles = NmsWorldAccess.blockNibbles(chunk);
@@ -215,30 +257,37 @@ public final class ChunkFrameEncoder {
 
     public DiskResult encodeDisk(int x, int z, CompoundTag tag) {
         if (tag == null) return DiskResult.UNUSABLE;
+        int v = tag.getIntOr("DataVersion", -1);
+        if (v < 0 || v > dataVersion) return DiskResult.UNUSABLE;
+        if (v != dataVersion) tag = level.getChunkSource().chunkMap.upgradeChunkTag(tag.copy());
+        if (!NmsNbtReader.hasMatchingCoords(tag, x, z)) return DiskResult.UNUSABLE;
         var status = NmsNbtReader.classifyDiskLight(tag, NmsWorldAccess.STARLIGHT_LIGHT_VERSION);
         if (status != NmsNbtReader.DiskLightStatus.OK) {
             return status == NmsNbtReader.DiskLightStatus.NEEDS_RELIGHT ? DiskResult.NEEDS_RELIGHT : DiskResult.UNUSABLE;
         }
         Snapshot snap = new Snapshot(sectionCount);
-        boolean starlight = tag.getIntOr(ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil.STARLIGHT_VERSION_TAG, -1)
-            == NmsWorldAccess.STARLIGHT_LIGHT_VERSION;
+        boolean starlight = tag.contains(SaveUtil.STARLIGHT_VERSION_TAG);
         boolean nonEmpty = NmsNbtReader.extractSections(
             tag, snap.sections, snap.sky, snap.block, starlight,
             minSectionY, sectionCount, hasSky,
             containerFactory, blockStatesCodec, biomesCodec, biomeRegistry, biomeCache);
-        if (!nonEmpty) return DiskResult.ok(emptyFrame);
-        NmsNbtReader.extractHeightmaps(tag, snap.heights);
         ListTag bes = tag.getListOrEmpty("block_entities");
+        if (!nonEmpty && bes.isEmpty()) return DiskResult.ok(emptyFrame);
+        NmsNbtReader.extractHeightmaps(tag, snap.heights);
         for (int i = 0, n = bes.size(); i < n; i++) {
             var opt = bes.getCompound(i);
             if (opt.isEmpty()) continue;
             CompoundTag be = opt.get();
-            int bx = be.getIntOr("x", 0), by = be.getIntOr("y", 0), bz = be.getIntOr("z", 0);
+            int bx = be.getIntOr("x", Integer.MIN_VALUE);
+            int by = be.getIntOr("y", Integer.MIN_VALUE);
+            int bz = be.getIntOr("z", Integer.MIN_VALUE);
             if ((bx >> 4) != x || (bz >> 4) != z) continue;
             int si = (by >> 4) - minSectionY;
             if (si < 0 || si >= sectionCount || snap.sections[si] == null) continue;
-            beFilter.addFromNbt(snap.entities, new BlockPos(bx, by, bz),
-                snap.sections[si].getBlockState(bx & 15, by & 15, bz & 15), be);
+            if (beFilter.addFromNbt(snap.entities, new BlockPos(bx, by, bz),
+                snap.sections[si].getBlockState(bx & 15, by & 15, bz & 15), be)) {
+                snap.stripped = true;
+            }
         }
         return DiskResult.ok(pack(x, z, snap));
     }
@@ -330,7 +379,7 @@ public final class ChunkFrameEncoder {
             buf.writeByte((e.pos().getX() & 15) << 4 | (e.pos().getZ() & 15));
             buf.writeShort(e.pos().getY());
             ENTITY_CODEC.encode(buf, e.type());
-            CompoundTag nbt = e.tag() != null ? BlockEntityFilter.normalizeVolatileNbt(e.tag()) : null;
+            CompoundTag nbt = e.tag();
             ByteBufCodecs.OPTIONAL_COMPOUND_TAG.encode(buf, Optional.ofNullable(nbt == null || nbt.isEmpty() ? null : nbt));
         }
         LightScratch ls = LIGHT_SCRATCH.get();
@@ -344,23 +393,25 @@ public final class ChunkFrameEncoder {
     private static List<byte[]> packLightLayers(DataLayer[] layers, BitSet mask, BitSet dark, ArrayList<byte[]> out, boolean skipZero) {
         out.clear();
         for (int i = 0; i < layers.length; i++) {
-            if (layers[i] == null) continue;
-            byte[] data = layers[i].getData();
-            if (!skipZero && Arrays.equals(data, ZERO_LIGHT)) dark.set(i);
+            DataLayer layer = layers[i];
+            if (layer == null) continue;
+            byte[] data = layer.isEmpty() ? null : layer.getData();
+            if (data == null || (!skipZero && Arrays.equals(data, ZERO_LIGHT))) dark.set(i);
             else { mask.set(i); out.add(data); }
         }
         return out;
     }
 
     private ChunkFrame pack(int x, int z, Snapshot snap) {
+        int compLevel = snap.synthetic ? Deflater.BEST_SPEED : chunkCompressionLevel;
         var buf = new RegistryFriendlyByteBuf(
-            WireCompressor.allocateEncodeBuffer(65536, 2_000_000, threshold, chunkCompressionLevel),
+            WireCompressor.allocateEncodeBuffer(65536, 2_000_000, threshold, compLevel),
             level.registryAccess());
         try {
             int start = writeSnapshotBody(buf, x, z, snap, false);
             int bytes = buf.writerIndex();
             long fingerprint = snap.synthetic ? ChunkFrame.SYNTHETIC : WireCompressor.fingerprint(buf);
-            byte[] wire = WireCompressor.encodeWire(buf, threshold, chunkCompressionLevel);
+            byte[] wire = WireCompressor.encodeWire(buf, threshold, compLevel);
             return new ChunkFrame(null, bytes, threshold, start, wire, fingerprint, !snap.stripped);
         } finally {
             buf.release();

@@ -3,12 +3,10 @@ package dev.skyhorizons.nms;
 import dev.skyhorizons.core.ChunkKeys;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import io.netty.channel.Channel;
-import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.socket.SocketChannel;
-import io.netty.handler.codec.MessageToByteEncoder;
 import net.minecraft.network.CompressionEncoder;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketBundleUnpacker;
@@ -33,7 +31,7 @@ import java.util.List;
 
 /**
  * Unified NMS packet reflection & Netty direct-pipeline binding layer.
- * Consolidates legacy {@code PacketAccess} and {@code DirectPath} reflection into L1 {@code nms}.
+ * Centralizes packet access and zero-allocation Netty direct-path reflection in L1 {@code nms}.
  */
 public final class NmsTransport {
     private static final boolean MODERN_LIGHT = ClientboundLightUpdatePacketData.class.isRecord();
@@ -193,7 +191,6 @@ public final class NmsTransport {
             this.preframed = preframed;
         }
 
-        public boolean isCompressed() { return compressed; }
         public boolean isPreframed() { return preframed; }
 
         public ChannelHandlerContext target(int threshold) {
