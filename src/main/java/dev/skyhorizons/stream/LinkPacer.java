@@ -4,8 +4,7 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Adaptive RTT-based congestion window for outbound horizon chunks.
- * Uses synthetic ClientboundPingPacket / ServerboundPongPacket probes to measure
- * queuing delay and bound bytes queued ahead of gameplay packets.
+ * Uses synthetic ping/pong probes to measure queuing delay and bound bytes queued ahead of gameplay packets.
  */
 public final class LinkPacer {
     static final int MIN_WINDOW = 16 * 1024;
@@ -28,7 +27,7 @@ public final class LinkPacer {
     private volatile boolean fallback;
     private long nextFallbackSend;
 
-    void reset() {
+    public void reset() {
         window = 32 * 1024;
         lastPacketBytes = 0;
         outstanding = 0;
@@ -40,12 +39,12 @@ public final class LinkPacer {
         nextFallbackSend = 0;
     }
 
-    int window() { return window; }
-    int outstanding() { return outstanding; }
-    boolean inFallback() { return fallback; }
-    long minRttMillis() { long r = minimumRtt; return r == Long.MAX_VALUE ? -1L : r / 1_000_000L; }
+    public int window() { return window; }
+    public int outstanding() { return outstanding; }
+    public boolean inFallback() { return fallback; }
+    public long minRttMillis() { long r = minimumRtt; return r == Long.MAX_VALUE ? -1L : r / 1_000_000L; }
 
-    void tick(long now) {
+    public void tick(long now) {
         if (probeBytes != 0 && now - probeSentAt >= PROBE_TIMEOUT) {
             outstanding = 0;
             probeBytes = 0;
@@ -58,12 +57,12 @@ public final class LinkPacer {
         }
     }
 
-    boolean allows(long now) {
+    public boolean allows(long now) {
         if (fallback) return now - nextFallbackSend >= 0;
         return outstanding == 0 || Math.max(1, lastPacketBytes) <= window - outstanding;
     }
 
-    void sent(int bytes, long now) {
+    public void sent(int bytes, long now) {
         if (bytes <= 0) return;
         lastPacketBytes = bytes;
         if (fallback) {
@@ -72,12 +71,12 @@ public final class LinkPacer {
         outstanding += bytes;
     }
 
-    boolean shouldProbe(long now) {
+    public boolean shouldProbe(long now) {
         return outstanding > 0 && probeBytes == 0
             && (nextProbe == 0 || now - nextProbe >= 0 || (!fallback && !allows(now)));
     }
 
-    int startProbe(long now) {
+    public int startProbe(long now) {
         probeBytes = outstanding;
         probeSentAt = now;
         nextProbe = now + PROBE_INTERVAL;
@@ -85,11 +84,11 @@ public final class LinkPacer {
         return probeId;
     }
 
-    boolean acknowledge(int id) {
+    public boolean acknowledge(int id) {
         return probeBytes != 0 && probeId == id && acknowledge(id, System.nanoTime());
     }
 
-    boolean acknowledge(int id, long now) {
+    public boolean acknowledge(int id, long now) {
         if (probeBytes == 0 || probeId != id) return false;
         long rtt = Math.max(0L, now - probeSentAt);
         if (fallback) {

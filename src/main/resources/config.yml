@@ -11,7 +11,7 @@ strip:
 
 compression:
   chunk-level: default           # 区块压缩等级：default（跟随 Paper）或 -1~9
-  air-level: 9                   # 空区块压缩等级：default 或 -1~9
+  template-level: 9              # 模板区块压缩等级：default 或 -1~9
 
 cache:
   max-mib: 128                   # 远景缓存内存上限（MiB）
@@ -28,6 +28,7 @@ far-players:
   max-per-viewer: 16             # 每人最多看到的远景玩家数（1~64）
   max-distance: 512              # 远景玩家最远可见距离（格）
   slow-sample-ticks: 40          # 装备/皮肤等外观同步间隔（tick，默认 2 秒）
+  disabled-worlds: []            # 禁用远景玩家的世界
 
 pacing:
   real-chunks-per-tick: 6        # 单玩家每 tick 最多发送的普通区块数
@@ -40,8 +41,9 @@ pacing:
 
 bedrock-skip: true               # 跳过 Geyser/Floodgate 基岩版玩家
 
-unloaded-chunks:
-  mode: empty                    # 未生成区块处理：empty（空模板，空岛推荐）/ synthesize（纯内存地表模拟，不写盘，走近由真实视距加载）
-  synthesizer-workers: 1         # 模拟地形后台线程数（1~8，默认 1 保持极低 CPU 占用）
-  structures: true               # 模拟地表大型结构（村庄/前哨站/神殿/府邸等，含 Beardifier 地形贴合）
-  trees: true                    # 模拟远景群系树木点缀（零邻居轻量树冠）
+terrain-synthesis:
+  enabled: true                  # 启用未生成区块纯内存地表模拟
+  workers: 1                     # 模拟地形后台线程数
+  structures: true               # 模拟地表大型结构
+  trees: true                    # 模拟远景群系树木点缀
+  disabled-worlds: []            # 禁用模拟地形的世界

@@ -1,6 +1,6 @@
 name: SkyHorizons
 version: '${version}'
-main: dev.skyhorizons.SkyHorizons
+main: dev.skyhorizons.platform.SkyHorizonsPlugin
 api-version: '26.1'
 folia-supported: true
 dependencies:
