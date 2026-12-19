@@ -12,6 +12,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.world.level.levelgen.Heightmap;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,6 +40,81 @@ final class CodecAndCacheTest {
             assertTrue(framed.length > compressed.length);
         } finally {
             buf.release();
+        }
+    }
+
+    @Test
+    void wireCompressorDirectMatchesHeapAndZeroCopyWrap() {
+        byte[] payload = "SkyHorizons off-heap direct zero-copy wire frame verification payload!".repeat(24)
+            .getBytes(StandardCharsets.UTF_8);
+        int[] thresholds = {-1, 4096, 64};
+        int[] levels = {1, Deflater.DEFAULT_COMPRESSION};
+        for (int threshold : thresholds) {
+            for (int level : levels) {
+                ByteBuf buf1 = Unpooled.wrappedBuffer(payload);
+                ByteBuf buf2 = Unpooled.wrappedBuffer(payload);
+                try {
+                    byte[] heapWire = WireCompressor.encodeWire(buf1, threshold, level);
+                    ByteBuffer directWire = WireCompressor.encodeWireDirect(buf2, threshold, level);
+                    assertTrue(directWire.isDirect(), "encodeWireDirect must return direct off-heap buffer");
+                    assertTrue(directWire.isReadOnly(), "encodeWireDirect must return read-only buffer");
+                    assertEquals(heapWire.length, directWire.remaining(),
+                        "Direct wire length must match heap wire length for threshold=" + threshold + " level=" + level);
+
+                    byte[] extracted = new byte[directWire.remaining()];
+                    directWire.duplicate().get(extracted);
+                    assertArrayEquals(heapWire, extracted,
+                        "Direct wire bytes must be bit-identical to heap wire bytes");
+
+                    ChunkFrame frame = ChunkFrame.ofDirect(payload.length, threshold, 1, directWire, ChunkFrame.SYNTHETIC, false);
+                    assertTrue(frame.hasDirectWire());
+                    assertEquals(heapWire.length, frame.framedLength());
+
+                    // Preframed zero-copy wrap must match heapWire exactly and leave directWire position untouched
+                    ByteBuf preframed = frame.wrapZeroCopy(true);
+                    try {
+                        byte[] preBytes = new byte[preframed.readableBytes()];
+                        preframed.getBytes(preframed.readerIndex(), preBytes);
+                        assertArrayEquals(heapWire, preBytes);
+                    } finally {
+                        preframed.release();
+                    }
+                    assertEquals(0, directWire.position());
+
+                    // Unframed zero-copy wrap must strip only the leading VarInt length prefix
+                    int prefix = WireCompressor.varIntPrefixLength(directWire);
+                    ByteBuf unframed = frame.wrapZeroCopy(false);
+                    try {
+                        byte[] unframedBytes = new byte[unframed.readableBytes()];
+                        unframed.getBytes(unframed.readerIndex(), unframedBytes);
+                        assertEquals(heapWire.length - prefix, unframedBytes.length);
+                        for (int i = 0; i < unframedBytes.length; i++) {
+                            assertEquals(heapWire[prefix + i], unframedBytes[i]);
+                        }
+                    } finally {
+                        unframed.release();
+                    }
+
+                    // Coalesced writeTo(ByteBuf, true) must append identical bytes
+                    ByteBuf batch = Unpooled.buffer(heapWire.length * 2);
+                    try {
+                        frame.writeTo(batch, true);
+                        frame.writeTo(batch, true);
+                        assertEquals(heapWire.length * 2, batch.readableBytes());
+                        byte[] first = new byte[heapWire.length];
+                        byte[] second = new byte[heapWire.length];
+                        batch.readBytes(first);
+                        batch.readBytes(second);
+                        assertArrayEquals(heapWire, first);
+                        assertArrayEquals(heapWire, second);
+                    } finally {
+                        batch.release();
+                    }
+                } finally {
+                    buf1.release();
+                    buf2.release();
+                }
+            }
         }
     }
 

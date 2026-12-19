@@ -1,7 +1,13 @@
 package dev.skyhorizons.stream;
 
 import dev.skyhorizons.core.ChunkKeys;
+import dev.skyhorizons.core.DirtyThrottle;
+import dev.skyhorizons.core.PluginConfig;
+import dev.skyhorizons.core.TokenBucket;
 import org.junit.jupiter.api.Test;
+
+import java.util.Set;
+import java.util.concurrent.atomic.LongAdder;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -56,5 +62,38 @@ final class StreamAndViewTest {
         PacketObserver observer = new PacketObserver() {};
         assertDoesNotThrow(() -> observer.onDespawnReplicas(null));
         assertEquals(0, observer.activeCount());
+    }
+
+    @Test
+    void horizonStreamerAdaptsRealBudgetToClientBatchRate() {
+        int base = 8;
+        PluginConfig cfg = new PluginConfig(
+            32, 4, Set.of(), PluginConfig.Strip.DEFAULT, 1, 6, 128L << 20, 60_000_000_000L,
+            DirtyThrottle.Config.DEFAULT, 20, 64, PluginConfig.FarPlayers.DEFAULT,
+            base, 64, 4, 8L << 20, 64L << 20, 64L << 20, 256L << 20, false,
+            PluginConfig.TerrainSynthesis.DEFAULT
+        );
+        var deps = new HorizonStreamer.SharedDeps(
+            () -> cfg, TokenBucket.shared(10_000_000L), false,
+            new LongAdder(), new LongAdder(), new LongAdder(), new LongAdder(), new LongAdder()
+        );
+        HorizonStreamer streamer = new HorizonStreamer(deps);
+
+        // Before receiving any client batch telemetry, uses configured real budget
+        assertEquals(base, streamer.effectiveRealBudget(cfg));
+
+        // Client struggling (desired < configured): throttles down to client desired rate
+        streamer.onClientBatchDesired(2.0f);
+        assertEquals(Math.min(2, base), streamer.effectiveRealBudget(cfg));
+
+        // Fast client (desired >> configured) on healthy link: bursts up to min(32, min(desired, configured * 4))
+        streamer.onClientBatchDesired(40.0f);
+        int expectedBurst = Math.min(32, Math.min(40, base * 4));
+        assertEquals(expectedBurst, streamer.effectiveRealBudget(cfg));
+
+        // Invalid values are ignored
+        streamer.onClientBatchDesired(Float.NaN);
+        streamer.onClientBatchDesired(-5.0f);
+        assertEquals(expectedBurst, streamer.effectiveRealBudget(cfg));
     }
 }

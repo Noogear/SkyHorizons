@@ -100,9 +100,9 @@ public final class ChunkFrameEncoder {
     private static final int PACKET_ID = PACKET_IDS[0], FORGET_PACKET_ID = PACKET_IDS[1];
 
     private final ServerLevel level;
-    private final int minSectionY, sectionCount, threshold, chunkCompressionLevel, templateCompressionLevel;
+    private final int minSectionY, sectionCount, threshold, chunkCompressionLevel, syntheticCompressionLevel, templateCompressionLevel;
     private final int dataVersion = SharedConstants.getCurrentVersion().dataVersion().version();
-    private final boolean hasSky;
+    private final boolean hasSky, preferDirectFrames;
     private final PalettedContainerFactory containerFactory;
     private final Codec<PalettedContainer<BlockState>> blockStatesCodec;
     private final Codec<PalettedContainer<Holder<Biome>>> biomesCodec;
@@ -123,7 +123,9 @@ public final class ChunkFrameEncoder {
         this.diskSnapshots = ScratchPool.of(() -> new Snapshot(sectionCount));
         this.hasSky = level.dimensionType().hasSkyLight();
         this.threshold = NmsBridge.INSTANCE.compressionThreshold();
+        this.preferDirectFrames = this.threshold < 0 || !NmsBridge.INSTANCE.usesEncryption();
         this.chunkCompressionLevel = config.resolveChunkCompressionLevel(NmsBridge.INSTANCE.paperCompressionLevel());
+        this.syntheticCompressionLevel = chunkCompressionLevel == 0 ? 0 : 1;
         this.templateCompressionLevel = config.templateCompressionLevel();
         this.containerFactory = level.palettedContainerFactory();
         this.blockStatesCodec = containerFactory.blockStatesContainerCodec();
@@ -172,6 +174,10 @@ public final class ChunkFrameEncoder {
         return ids;
     }
 
+    public boolean preferDirectFrames() { return preferDirectFrames; }
+    public int packetId() { return PACKET_ID; }
+    public int syntheticCompressionLevel() { return syntheticCompressionLevel; }
+    public byte[] airSectionBytes() { return airSectionBytes; }
     public int threshold() { return threshold; }
     public boolean hasAntiXray() { return antiXray != null; }
     public RegistryAccess registryAccess() { return level.registryAccess(); }
@@ -403,8 +409,19 @@ public final class ChunkFrameEncoder {
         return out;
     }
 
+    public ChunkFrame finalizeSyntheticWire(RegistryFriendlyByteBuf buf, int idLength) {
+        int bytes = buf.writerIndex();
+        int compLevel = syntheticCompressionLevel;
+        if (preferDirectFrames) {
+            return ChunkFrame.ofDirect(bytes, threshold, idLength,
+                WireCompressor.encodeWireDirect(buf, threshold, compLevel), ChunkFrame.SYNTHETIC, false);
+        }
+        byte[] wire = WireCompressor.encodeWire(buf, threshold, compLevel);
+        return new ChunkFrame(null, bytes, threshold, idLength, wire, ChunkFrame.SYNTHETIC, false);
+    }
+
     private ChunkFrame pack(int x, int z, Snapshot snap) {
-        int compLevel = chunkCompressionLevel;
+        int compLevel = snap.synthetic ? syntheticCompressionLevel : chunkCompressionLevel;
         var buf = new RegistryFriendlyByteBuf(
             WireCompressor.allocateEncodeBuffer(65536, 2_000_000, threshold, compLevel),
             level.registryAccess());
@@ -412,6 +429,10 @@ public final class ChunkFrameEncoder {
             int start = writeSnapshotBody(buf, x, z, snap);
             int bytes = buf.writerIndex();
             long fingerprint = snap.synthetic ? ChunkFrame.SYNTHETIC : WireCompressor.fingerprint(buf);
+            if (preferDirectFrames) {
+                return ChunkFrame.ofDirect(bytes, threshold, start,
+                    WireCompressor.encodeWireDirect(buf, threshold, compLevel), fingerprint, !snap.stripped);
+            }
             byte[] wire = WireCompressor.encodeWire(buf, threshold, compLevel);
             return new ChunkFrame(null, bytes, threshold, start, wire, fingerprint, !snap.stripped);
         } finally {

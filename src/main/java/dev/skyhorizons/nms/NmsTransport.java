@@ -1,6 +1,7 @@
 package dev.skyhorizons.nms;
 
 import dev.skyhorizons.core.ChunkKeys;
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
@@ -75,18 +76,22 @@ public final class NmsTransport {
         private final CompressionEncoder compressor;
         private final boolean compressed;
         private final boolean preframed;
+        private final boolean encrypted;
 
         private DirectBinding(
-            ChannelHandlerContext[] chain, ChannelHandlerContext downstream, boolean compressed, boolean preframed
+            ChannelHandlerContext[] chain, ChannelHandlerContext downstream,
+            boolean compressed, boolean preframed, boolean encrypted
         ) {
             this.chain = chain;
             this.writeTarget = downstream != null ? downstream : chain[0];
             this.compressor = compressed ? (CompressionEncoder) chain[preframed ? 1 : 0].handler() : null;
             this.compressed = compressed;
             this.preframed = preframed;
+            this.encrypted = encrypted;
         }
 
         public boolean isPreframed() { return preframed; }
+        public boolean isEncrypted() { return encrypted; }
 
         public ChannelHandlerContext target(int threshold) {
             if (compressor != null) {
@@ -108,6 +113,11 @@ public final class NmsTransport {
         public String modeLabel() {
             if (preframed) return compressed ? "direct(z+f)" : "direct(raw+f)";
             return compressed ? "direct(z)" : "direct(raw)";
+        }
+
+        public static void writeUnloadInto(ByteBuf dst, byte[] forgetPrefix, long pos) {
+            dst.writeBytes(forgetPrefix);
+            dst.writeLong(pos);
         }
 
         public static void unloadSingle(ChannelHandlerContext ctx, ChannelHandlerContext directTarget, byte[] forgetPrefix, long pos) {
@@ -161,6 +171,7 @@ public final class NmsTransport {
             if (CTX_PREV == null || !(bridge.channel() instanceof SocketChannel)
                 || bridge.executor() != bridge.channel().eventLoop()) return null;
             ChannelPipeline pipeline = bridge.pipeline();
+            boolean encrypted = pipeline.context("encrypt") != null;
             ChannelHandlerContext prepender = pipeline.context("prepender");
             boolean canonicalPrepender = prepender != null
                 && prepender.handler().getClass() == Varint21LengthFieldPrepender.class
@@ -170,7 +181,7 @@ public final class NmsTransport {
                 if (compressor.handler().getClass() != CompressionEncoder.class
                     || compressor.executor() != bridge.executor()) return null;
                 boolean bypassPrep = canonicalPrepender && CTX_PREV.getVolatile(compressor) == prepender;
-                return bindFrom(pipeline, bridge, bypassPrep ? prepender : compressor, null, true, bypassPrep);
+                return bindFrom(pipeline, bridge, bypassPrep ? prepender : compressor, null, true, bypassPrep, encrypted);
             }
             ChannelHandlerContext encoder = pipeline.context("encoder");
             if (encoder == null || prepender == null
@@ -179,14 +190,14 @@ public final class NmsTransport {
                 || prepender.executor() != bridge.executor()
                 || CTX_PREV.getVolatile(encoder) != prepender) return null;
             return canonicalPrepender
-                ? bindFrom(pipeline, bridge, prepender, null, false, true)
-                : bindFrom(pipeline, bridge, encoder, prepender, false, false);
+                ? bindFrom(pipeline, bridge, prepender, null, false, true, encrypted)
+                : bindFrom(pipeline, bridge, encoder, prepender, false, false, encrypted);
         }
 
         private static DirectBinding bindFrom(
             ChannelPipeline pipeline, ChannelHandlerContext bridge,
             ChannelHandlerContext anchor, ChannelHandlerContext downstream,
-            boolean compressed, boolean preframed
+            boolean compressed, boolean preframed, boolean encrypted
         ) {
             List<ChannelHandlerContext> contexts = new ArrayList<>(6);
             int compIdx = preframed ? 1 : 0;
@@ -206,7 +217,7 @@ public final class NmsTransport {
                     if (type != PacketEncoder.class || !"encoder".equals(ctx.name())) return null;
                 } else if (ctx == bridge) {
                     contexts.add(ctx);
-                    return new DirectBinding(contexts.toArray(ChannelHandlerContext[]::new), downstream, compressed, preframed);
+                    return new DirectBinding(contexts.toArray(ChannelHandlerContext[]::new), downstream, compressed, preframed, encrypted);
                 } else if (type != PacketBundleUnpacker.class && !("hackfix".equals(ctx.name())
                     && type.getEnclosingClass() == Connection.class
                     && type.getSuperclass() == ChannelOutboundHandlerAdapter.class)) {

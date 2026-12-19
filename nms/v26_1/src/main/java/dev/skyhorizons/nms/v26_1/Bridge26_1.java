@@ -50,6 +50,7 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.BitSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.IntBinaryOperator;
 import java.util.function.Predicate;
@@ -60,7 +61,7 @@ public final class Bridge26_1 extends NmsBridge {
     public boolean runNoiseAndSurface(
         ServerLevel level, NoiseBasedChunkGenerator noiseGenerator, WorldGenerationContext genContext,
         RandomState randomState, BiomeManager baseBiomeManager, Registry<Biome> biomeRegistry,
-        ProtoChunk proto, StructureManager sm, int cx, int cz
+        ProtoChunk proto, StructureManager sm, int cx, int cz, Set<Holder<Biome>> possibleBiomes
     ) {
         noiseGenerator.fillFromNoise(Blender.empty(), randomState, sm, proto).join();
         noiseGenerator.buildSurface(
@@ -109,6 +110,11 @@ public final class Bridge26_1 extends NmsBridge {
     @Override
     public boolean placeFeature(PlacedFeature feature, WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin) {
         return feature.placeWithBiomeCheck(level, generator, random, origin);
+    }
+
+    @Override
+    public boolean placeRawFeature(PlacedFeature feature, WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin) {
+        return feature.feature().value().place(level, generator, random, origin);
     }
 
     @Override

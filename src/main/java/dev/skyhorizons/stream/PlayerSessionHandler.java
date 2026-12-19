@@ -42,7 +42,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
     private static final String FLUSH_NAME = "skyhorizons_flush";
 
     // O(1) per-class dispatch tags: 0 = pass-through (~95% of all MC packets exit in 1 branch).
-    private static final int IN_PASS = 0, IN_MOVE = 1, IN_PONG = 2, IN_VEHICLE = 3, IN_CLIENT_INFO = 4, IN_OBSERVER = 5;
+    private static final int IN_PASS = 0, IN_MOVE = 1, IN_PONG = 2, IN_VEHICLE = 3, IN_CLIENT_INFO = 4, IN_OBSERVER = 5, IN_CHUNK_BATCH = 6;
     private static final int OUT_PASS = 0, OUT_OBSERVER = -1;
     private static final int OUT_BLOCK = 1, OUT_SECTION = 2, OUT_CHUNK = 3, OUT_FORGET = 4,
         OUT_BATCH_START = 5, OUT_BATCH_END = 6, OUT_POS = 7, OUT_CENTER = 8,
@@ -54,6 +54,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
             if (ServerboundPongPacket.class.isAssignableFrom(c)) return IN_PONG;
             if (ServerboundMoveVehiclePacket.class.isAssignableFrom(c)) return IN_VEHICLE;
             if (ServerboundClientInformationPacket.class.isAssignableFrom(c)) return IN_CLIENT_INFO;
+            if (ServerboundChunkBatchReceivedPacket.class.isAssignableFrom(c)) return IN_CHUNK_BATCH;
             if (ServerboundInteractPacket.class.isAssignableFrom(c)
                 || ServerboundAttackPacket.class.isAssignableFrom(c)
                 || c == NmsBridge.INBOUND_SWING_CLASS) return IN_OBSERVER;
@@ -327,6 +328,15 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
     }
 
     @Override
+    public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
+        if (!ctx.isRemoved() && ctx.channel().isWritable()) {
+            streamer.wake();
+            streamer.fastDrain(ctx);
+        }
+        super.channelWritabilityChanged(ctx);
+    }
+
+    @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
         int tag = INBOUND_TAG.get(msg.getClass());
         if (tag == IN_PASS) { ctx.fireChannelRead(msg); return; }
@@ -338,6 +348,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
             case IN_PONG -> {
                 if (streamer.link.acknowledge(((ServerboundPongPacket) msg).getId())) {
                     streamer.wake();
+                    streamer.fastDrain(ctx);
                     return;
                 }
             }
@@ -351,6 +362,9 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
             case IN_CLIENT_INFO -> {
                 int vd = ((ServerboundClientInformationPacket) msg).information().viewDistance();
                 if (vd >= 2) { client = vd; streamer.wake(); }
+            }
+            case IN_CHUNK_BATCH -> {
+                streamer.onClientBatchDesired(((ServerboundChunkBatchReceivedPacket) msg).desiredChunksPerTick());
             }
         }
         ctx.fireChannelRead(msg);

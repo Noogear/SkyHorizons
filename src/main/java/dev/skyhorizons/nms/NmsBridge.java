@@ -2,6 +2,7 @@ package dev.skyhorizons.nms;
 
 import ca.spottedleaf.concurrentutil.util.Priority;
 import ca.spottedleaf.moonrise.common.PlatformHooks;
+import ca.spottedleaf.moonrise.patches.chunk_system.io.ChunkSystemRegionFileStorage;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 import ca.spottedleaf.moonrise.patches.starlight.blockstate.StarlightAbstractBlockState;
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
@@ -38,10 +39,13 @@ import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.chunk.storage.RegionFile;
+import net.minecraft.world.level.chunk.storage.RegionFileStorage;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -69,10 +73,12 @@ import org.spigotmc.SpigotConfig;
 
 import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
+import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -95,6 +101,8 @@ public abstract class NmsBridge {
     @SuppressWarnings("rawtypes")
     private static final VarHandle CONTAINER_STRATEGY = ReflectionKit.findPrivateField(
         PalettedContainer.class, Strategy.class, "strategy");
+    private static final VarHandle REGION_OFFSETS = ReflectionKit.findPrivateField(
+        RegionFile.class, IntBuffer.class, "offsets");
 
     private static final Class<?>[] MACRO_DIRECT_CLASSES = resolveFeatureClasses(
         "TreeFeature", "FallenTreeFeature", "HugeFungusFeature", "AbstractHugeMushroomFeature",
@@ -109,6 +117,13 @@ public abstract class NmsBridge {
     );
     private static final Class<?>[] MACRO_GLOWSTONE_CLASSES = resolveFeatureClasses(
         "RandomNeighborSpreadFeature", "GlowstoneFeature"
+    );
+    private static final Class<?>[] STAMP_BAKABLE_DIRECT = resolveFeatureClasses(
+        "TreeFeature", "FallenTreeFeature", "HugeFungusFeature", "AbstractHugeMushroomFeature",
+        "BambooFeature", "ChorusPlantFeature", "SpikeFeature"
+    );
+    private static final Class<?>[] SNOW_FREEZE_CLASSES = resolveFeatureClasses(
+        "SnowAndFreezeFeature"
     );
 
     @FunctionalInterface
@@ -133,8 +148,16 @@ public abstract class NmsBridge {
     public abstract boolean runNoiseAndSurface(
         ServerLevel level, NoiseBasedChunkGenerator noiseGenerator, WorldGenerationContext genContext,
         RandomState randomState, BiomeManager baseBiomeManager, Registry<Biome> biomeRegistry,
-        ProtoChunk proto, StructureManager sm, int cx, int cz
+        ProtoChunk proto, StructureManager sm, int cx, int cz, Set<Holder<Biome>> possibleBiomes
     );
+
+    public final boolean runNoiseAndSurface(
+        ServerLevel level, NoiseBasedChunkGenerator noiseGenerator, WorldGenerationContext genContext,
+        RandomState randomState, BiomeManager baseBiomeManager, Registry<Biome> biomeRegistry,
+        ProtoChunk proto, StructureManager sm, int cx, int cz
+    ) {
+        return runNoiseAndSurface(level, noiseGenerator, genContext, randomState, baseBiomeManager, biomeRegistry, proto, sm, cx, cz, null);
+    }
 
     public abstract Climate.Sampler resolveSampler(RandomState randomState);
 
@@ -145,6 +168,12 @@ public abstract class NmsBridge {
     public abstract BiomeManager biomeManagerForChunk(BiomeManager base, ChunkAccess chunk);
 
     public abstract IntBinaryOperator resolveSurfaceEstimator(RandomState randomState);
+
+    public MacroDensitySampler createMacroDensitySampler(
+        ServerLevel level, NoiseBasedChunkGenerator generator, RandomState randomState, boolean hasCeiling
+    ) {
+        return null;
+    }
 
     public abstract boolean isStructureChunk(StructurePlacement placement, ChunkGeneratorStructureState state, int cx, int cz);
 
@@ -158,6 +187,20 @@ public abstract class NmsBridge {
     public abstract boolean placeFeature(
         PlacedFeature feature, WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin
     );
+
+    public abstract boolean placeRawFeature(
+        PlacedFeature feature, WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin
+    );
+
+    /** Evaluates per-chunk attempt count for a PlacedFeature's repeating/rarity modifiers (MC 26.3+). */
+    public int evaluateFeatureAttempts(PlacedFeature feature, RandomSource random, BlockPos origin) {
+        return 0;
+    }
+
+    /** Returns {@code SurfaceWaterDepthFilter.maxWaterDepth()} if present, or {@code 0} (dry land only). */
+    public int featureMaxWaterDepth(PlacedFeature feature) {
+        return 0;
+    }
 
     public abstract StructureTemplateManager resolveTemplateManager(ServerLevel level);
 
@@ -177,6 +220,14 @@ public abstract class NmsBridge {
     public abstract Vec3 vehiclePosition(ServerboundMoveVehiclePacket packet);
 
     public abstract Object[] fastPalette(PalettedContainer.Data<?> data);
+
+    public BlockState fastPaletteValue(Palette<BlockState> palette, Object[] fastArr, int slot) {
+        if (fastArr != null && slot < fastArr.length) {
+            Object v = fastArr[slot];
+            if (v != null) return (BlockState) v;
+        }
+        return palette.valueFor(slot);
+    }
 
     public abstract BlockEntity loadBlockEntity(BlockPos pos, BlockState state, CompoundTag tag, RegistryAccess registries);
 
@@ -248,6 +299,15 @@ public abstract class NmsBridge {
         if (isVelocityProxy()) return "velocity";
         if (isBungeeProxy()) return "bungee";
         return "";
+    }
+
+    public boolean usesEncryption() {
+        if (isVelocityProxy() || isBungeeProxy()) return false;
+        try {
+            return ((CraftServer) Bukkit.getServer()).getServer().usesAuthentication();
+        } catch (RuntimeException | LinkageError ignored) {
+            return true;
+        }
     }
 
     public int compressionThreshold() {
@@ -340,6 +400,38 @@ public abstract class NmsBridge {
         );
     }
 
+    /**
+     * Resolves Moonrise's standard Anvil {@link RegionFileStorage} ONCE at store init.
+     * Returns {@code null} on non-standard storage (e.g. Leaf {@code .linear} / {@code .b_linear})
+     * so hot-path {@link #probeStandardRegionStorage} has zero class/controller checks and zero {@code ChunkPos} allocation.
+     */
+    public ChunkSystemRegionFileStorage resolveStandardRegionStorage(ServerLevel level) {
+        try {
+            var controller = level.moonrise$getChunkDataController();
+            if (controller == null) return null;
+            RegionFileStorage storage = controller.getCache();
+            return (storage != null && storage.getClass() == RegionFileStorage.class)
+                ? (ChunkSystemRegionFileStorage) storage
+                : null;
+        } catch (RuntimeException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Zero-IO, zero-allocation memory probe against a pre-resolved standard {@link RegionFileStorage}.
+     * Returns {@code +1} if present, {@code -1} if absent, or {@code 0} if region is not loaded in Moonrise.
+     */
+    public static int probeStandardRegionStorage(ChunkSystemRegionFileStorage storage, int cx, int cz) {
+        if (storage.moonrise$doesRegionFileNotExistNoIO(cx, cz)) return -1;
+        RegionFile rf = storage.moonrise$getRegionFileIfLoaded(cx, cz);
+        if (rf == null) return 0;
+        if (REGION_OFFSETS != null) {
+            return ((IntBuffer) REGION_OFFSETS.get(rf)).get((cx & 31) | ((cz & 31) << 5)) != 0 ? 1 : -1;
+        }
+        return rf.hasChunk(new ChunkPos(cx, cz)) ? 1 : -1;
+    }
+
     public void scheduleLightLoad(ServerLevel level, int cx, int cz, Consumer<ChunkAccess> callback) {
         level.moonrise$getChunkTaskScheduler().scheduleChunkLoad(
             cx, cz, ChunkStatus.LIGHT, true, Priority.LOWER, callback
@@ -410,6 +502,30 @@ public abstract class NmsBridge {
     public static boolean isMacroPlacedFeature(PlacedFeature pf, String path) {
         if (pf == null) return false;
         return pf.getFeatures().anyMatch(cf -> isMacroFeatureObject(INSTANCE.unwrapFeature(cf), path));
+    }
+
+    public static boolean isSnowAndFreezeFeature(PlacedFeature pf) {
+        if (pf == null) return false;
+        return pf.getFeatures().anyMatch(cf -> {
+            Object f = INSTANCE.unwrapFeature(cf);
+            for (Class<?> cls : SNOW_FREEZE_CLASSES) if (cls.isInstance(f)) return true;
+            return false;
+        });
+    }
+
+    public static boolean isStampBakableFeature(PlacedFeature pf, String path) {
+        if (pf == null) return false;
+        return pf.getFeatures().anyMatch(cf -> {
+            Object f = INSTANCE.unwrapFeature(cf);
+            if (f == null) return false;
+            for (Class<?> cls : STAMP_BAKABLE_DIRECT) if (cls.isInstance(f)) return true;
+            if (path != null && !path.isEmpty()) {
+                for (Class<?> cls : MACRO_VEG_PATCH_CLASSES) {
+                    if (cls.isInstance(f)) return path.contains("cactus") || path.contains("sugar_cane");
+                }
+            }
+            return false;
+        });
     }
 
     private static boolean isMacroFeatureObject(Object f, String path) {

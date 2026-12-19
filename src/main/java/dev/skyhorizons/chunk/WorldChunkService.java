@@ -55,7 +55,27 @@ public final class WorldChunkService {
     static final long DIRTY_THROTTLE_NS = 250_000_000L;
     private static final long CAPTURE_WINDOW_NS = 50_000_000L;
     private static final int FALLBACK_LIVE_CAPTURES = 16;
+    private static final int STRIPES = 16;
+    private static final int STRIPE_MASK = STRIPES - 1;
     private static final CompletableFuture<ChunkFrame> SKIP = CompletableFuture.completedFuture(null);
+
+    /**
+     * Per-stripe chunk state isolating hot-path {@link #request} and {@link #onJobComplete}
+     * from world-wide lock contention across concurrent Netty EventLoop and worker threads.
+     */
+    private static final class ChunkStripe {
+        final Long2ObjectOpenHashMap<CompletableFuture<ChunkFrame>> jobs = new Long2ObjectOpenHashMap<>();
+        final Long2LongOpenHashMap inFlightDirtyDeadline = new Long2LongOpenHashMap();
+        final BoundedLong2LongLruMap retry = new BoundedLong2LongLruMap(512, Long.MIN_VALUE);
+        final LongOpenHashSet knownEmptyLoaded = new LongOpenHashSet();
+        final DirtyThrottle dirtyThrottle;
+        volatile long invalidationSeq;
+
+        ChunkStripe(DirtyThrottle.Config refreshCfg) {
+            this.inFlightDirtyDeadline.defaultReturnValue(Long.MIN_VALUE);
+            this.dirtyThrottle = new DirtyThrottle(refreshCfg, 1024);
+        }
+    }
 
     public final ServerLevel level;
     public final ChunkFrameEncoder encoder;
@@ -68,23 +88,17 @@ public final class WorldChunkService {
     private final ChunkStore store;
     private final ChunkSynthesizer synthesizer;
     private final ChunkPipeline pipeline;
-    private final DirtyThrottle dirtyThrottle;
+    private final ChunkStripe[] stripes = new ChunkStripe[STRIPES];
+    private final Object deltaLock = new Object();
+    private final Object captureLock = new Object();
+    private final Object warnLock = new Object();
     private final DeltaAggregator deltaAggregator;
     private final boolean deltaEnabled;
     private final CompletableFuture<ChunkFrame> airFuture;
 
-    private final Long2ObjectOpenHashMap<CompletableFuture<ChunkFrame>> jobs = new Long2ObjectOpenHashMap<>();
-    private final Long2LongOpenHashMap inFlightDirtyDeadline = new Long2LongOpenHashMap();
-    private final BoundedLong2LongLruMap retry = new BoundedLong2LongLruMap(8192, Long.MIN_VALUE);
     private final LongCooldownMap recentInvalidate = new LongCooldownMap(64, 4096, INVALIDATE_WINDOW_NS * 20L);
     private final LongCooldownMap recentDirty = new LongCooldownMap(64, 4096, DIRTY_THROTTLE_NS * 20L);
-    private final LongOpenHashSet knownEmptyLoaded = new LongOpenHashSet();
 
-    {
-        inFlightDirtyDeadline.defaultReturnValue(Long.MIN_VALUE);
-    }
-
-    private volatile long invalidationSeq;
     private long captureWindowStart, lastWarning;
     private int capturesInWindow;
     private boolean warned;
@@ -97,7 +111,10 @@ public final class WorldChunkService {
         this.playerTrackingRange = NmsBridge.INSTANCE.playerTrackingRange(level);
         this.farPlayersEnabled = deps.config().farPlayers().isEnabledIn(worldName);
         this.encoder = new ChunkFrameEncoder(level, deps.config());
-        this.dirtyThrottle = new DirtyThrottle(deps.config().refresh());
+        DirtyThrottle.Config refreshCfg = deps.config().refresh();
+        for (int i = 0; i < STRIPES; i++) {
+            stripes[i] = new ChunkStripe(refreshCfg);
+        }
         this.deltaEnabled = deps.config().deltaIntervalTicks() > 0 && !encoder.hasAntiXray();
         this.deltaAggregator = new DeltaAggregator(deps.config().deltaMaxBlocks(), DeltaAggregator.DEFAULT_MAX_WINDOWS);
         this.airFuture = CompletableFuture.completedFuture(encoder.emptyFrame);
@@ -114,6 +131,30 @@ public final class WorldChunkService {
         this.pipeline = new ChunkPipeline(
             deps.plugin(), level, encoder, store, synthesizer,
             deps.encodeWorkers(), deps.synthWorkers(), deps.lightLoads(), () -> closed, watchers::hasHorizonWatcher);
+    }
+
+    private ChunkStripe stripe(long pos) {
+        return stripes[ChunkKeys.shardIndex(pos, STRIPE_MASK)];
+    }
+
+    private boolean tryAcquireLiveCapture(int maxCaptures, long now) {
+        synchronized (captureLock) {
+            if (captureWindowStart == 0L || now - captureWindowStart >= CAPTURE_WINDOW_NS) {
+                captureWindowStart = now;
+                capturesInWindow = 0;
+            }
+            if (capturesInWindow < maxCaptures) {
+                capturesInWindow++;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private void releaseLiveCapture() {
+        synchronized (captureLock) {
+            if (capturesInWindow > 0) capturesInWindow--;
+        }
     }
 
     private void submit(Runnable r) { if (!closed) deps.scheduler().submit(r); }
@@ -140,7 +181,7 @@ public final class WorldChunkService {
         if (synthesizer.isActive()) submit(() -> { if (!closed) synthesizer.scanUndergroundAroundPlayer(bx, by, bz, vanillaRadius, horizonRadius); });
     }
 
-    private synchronized void upgradeSyntheticForUnderground(long pos) {
+    private void upgradeSyntheticForUnderground(long pos) {
         if (closed) return;
         long now = System.nanoTime();
         CompletableFuture<ChunkFrame> cached = deps.cache().peekDirect(cacheTable, pos, now);
@@ -150,65 +191,119 @@ public final class WorldChunkService {
             watchers.scheduleAll(pos, now);
             return;
         }
-        if (jobs.get(pos) instanceof ChunkPipeline.ChunkFuture cf && cf.synthetic) {
-            inFlightDirtyDeadline.put(pos, now);
-            watchers.scheduleAll(pos, now);
+        ChunkStripe s = stripe(pos);
+        boolean notify = false;
+        synchronized (s) {
+            if (!closed && s.jobs.get(pos) instanceof ChunkPipeline.ChunkFuture cf && cf.synthetic) {
+                s.inFlightDirtyDeadline.put(pos, now);
+                notify = true;
+            }
         }
+        if (notify) watchers.scheduleAll(pos, now);
     }
 
-    public synchronized void changed(int x, int z, boolean immediate, boolean present) {
+    public void changed(int x, int z, boolean immediate, boolean present) {
         if (closed) return;
         long pos = ChunkKeys.pack(x, z);
-        retry.remove(pos);
-        knownEmptyLoaded.remove(pos);
         long now = System.nanoTime();
         store.observe(x, z, present, now);
         if (immediate) {
             watchers.calibrateAll(pos, present);
             clearChunkState(pos);
-        } else if (!watchers.hasHorizonWatcher(pos)) {
-            dirtyThrottle.clear(pos);
-            deltaAggregator.discard(pos);
-            if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, now);
-            invalidationSeq++;
-            deps.cache().removeDirect(cacheTable, pos);
-        } else {
-            scheduleRefresh(pos, dirtyThrottle.onDirty(pos, now));
+            return;
         }
-    }
-
-    private void scheduleRefresh(long pos, long deadline) {
-        if (jobs.containsKey(pos)) inFlightDirtyDeadline.put(pos, deadline);
+        if (!watchers.hasHorizonWatcher(pos)) {
+            synchronized (deltaLock) { deltaAggregator.discard(pos); }
+            ChunkStripe s = stripe(pos);
+            synchronized (s) {
+                if (closed) return;
+                s.retry.remove(pos);
+                s.knownEmptyLoaded.remove(pos);
+                s.dirtyThrottle.clear(pos);
+                if (s.jobs.containsKey(pos)) s.inFlightDirtyDeadline.put(pos, now);
+                s.invalidationSeq++;
+            }
+            deps.cache().removeDirect(cacheTable, pos);
+            return;
+        }
+        ChunkStripe s = stripe(pos);
+        long deadline;
+        synchronized (s) {
+            if (closed) return;
+            s.retry.remove(pos);
+            s.knownEmptyLoaded.remove(pos);
+            deadline = s.dirtyThrottle.onDirty(pos, now);
+            if (s.jobs.containsKey(pos)) s.inFlightDirtyDeadline.put(pos, deadline);
+        }
         deps.cache().expireAtDirect(cacheTable, pos, deadline);
         watchers.scheduleAll(pos, deadline);
     }
 
-    private void tripCircuitBreaker(long pos, long now) { scheduleRefresh(pos, dirtyThrottle.trip(pos, now)); }
+    private void tripCircuitBreaker(long pos, long now) {
+        ChunkStripe s = stripe(pos);
+        long deadline;
+        synchronized (s) {
+            if (closed) return;
+            deadline = s.dirtyThrottle.trip(pos, now);
+            if (s.jobs.containsKey(pos)) s.inFlightDirtyDeadline.put(pos, deadline);
+        }
+        deps.cache().expireAtDirect(cacheTable, pos, deadline);
+        watchers.scheduleAll(pos, deadline);
+    }
 
-    synchronized void blockChangedFromNetwork(int cx, int cz, int sectionY, short localPos, BlockState state) {
+    private boolean isHotChunk(long pos, long now) {
+        ChunkStripe s = stripe(pos);
+        synchronized (s) {
+            return s.dirtyThrottle.isHot(pos, now);
+        }
+    }
+
+    void blockChangedFromNetwork(int cx, int cz, int sectionY, short localPos, BlockState state) {
         if (closed) return;
         long pos = ChunkKeys.pack(cx, cz);
-        knownEmptyLoaded.remove(pos);
+        ChunkStripe s = stripe(pos);
         long now = System.nanoTime();
-        if (deltaEnabled && watchers.hasHorizonWatcher(pos) && !dirtyThrottle.isHot(pos, now)
-            && deltaAggregator.record(pos, sectionY, localPos, state) == DeltaAggregator.Result.TRIPPED) {
-            store.observe(cx, cz, true, now);
-            tripCircuitBreaker(pos, now);
-            return;
+        boolean hot;
+        synchronized (s) {
+            if (closed) return;
+            s.knownEmptyLoaded.remove(pos);
+            hot = s.dirtyThrottle.isHot(pos, now);
+        }
+        if (deltaEnabled && watchers.hasHorizonWatcher(pos) && !hot) {
+            DeltaAggregator.Result res;
+            synchronized (deltaLock) {
+                res = deltaAggregator.record(pos, sectionY, localPos, state);
+            }
+            if (res == DeltaAggregator.Result.TRIPPED) {
+                store.observe(cx, cz, true, now);
+                tripCircuitBreaker(pos, now);
+                return;
+            }
         }
         handleNetworkDirty(cx, cz, false);
     }
 
-    synchronized void sectionChangedFromNetwork(int cx, int cz, int sectionY, short[] positions, BlockState[] states) {
+    void sectionChangedFromNetwork(int cx, int cz, int sectionY, short[] positions, BlockState[] states) {
         if (closed) return;
         long pos = ChunkKeys.pack(cx, cz);
-        knownEmptyLoaded.remove(pos);
+        ChunkStripe s = stripe(pos);
         long now = System.nanoTime();
-        if (deltaEnabled && positions != null && states != null && watchers.hasHorizonWatcher(pos) && !dirtyThrottle.isHot(pos, now)
-            && deltaAggregator.recordSection(pos, sectionY, positions, states) == DeltaAggregator.Result.TRIPPED) {
-            store.observe(cx, cz, true, now);
-            tripCircuitBreaker(pos, now);
-            return;
+        boolean hot;
+        synchronized (s) {
+            if (closed) return;
+            s.knownEmptyLoaded.remove(pos);
+            hot = s.dirtyThrottle.isHot(pos, now);
+        }
+        if (deltaEnabled && positions != null && states != null && watchers.hasHorizonWatcher(pos) && !hot) {
+            DeltaAggregator.Result res;
+            synchronized (deltaLock) {
+                res = deltaAggregator.recordSection(pos, sectionY, positions, states);
+            }
+            if (res == DeltaAggregator.Result.TRIPPED) {
+                store.observe(cx, cz, true, now);
+                tripCircuitBreaker(pos, now);
+                return;
+            }
         }
         handleNetworkDirty(cx, cz, false);
     }
@@ -217,28 +312,28 @@ public final class WorldChunkService {
 
     public void flushDeltas() {
         if (closed || !deltaEnabled) return;
-        List<Dispatch> dispatches;
-        synchronized (this) {
+        long now = System.nanoTime();
+        LongArrayList tripped = new LongArrayList(4);
+        List<DeltaAggregator.Batch> batches;
+        synchronized (deltaLock) {
             if (closed) return;
             if (deltaAggregator.pendingChunks() == 0) { deltaAggregator.advanceWindow(); return; }
-            long now = System.nanoTime();
-            LongArrayList tripped = new LongArrayList(4);
-            List<DeltaAggregator.Batch> batches = deltaAggregator.drain(tripped);
-            for (int i = 0, n = tripped.size(); i < n; i++) {
-                long pos = tripped.getLong(i);
-                if (watchers.hasHorizonWatcher(pos)) tripCircuitBreaker(pos, now);
-            }
-            if (batches.isEmpty()) return;
-            WatcherRegistry.Watcher[] views = watchers.snapshot();
-            dispatches = new ArrayList<>(batches.size());
-            for (var batch : batches) {
-                long pos = batch.chunkPos();
-                if (!watchers.hasHorizonWatcher(pos)) continue;
-                if (dirtyThrottle.isHot(pos, now)) { tripCircuitBreaker(pos, now); continue; }
-                List<WatcherRegistry.Watcher> targets = new ArrayList<>(views.length);
-                for (var view : views) if (view.hasDeliveredRealHorizon(pos)) targets.add(view);
-                if (!targets.isEmpty()) dispatches.add(new Dispatch(batch, targets));
-            }
+            batches = deltaAggregator.drain(tripped);
+        }
+        for (int i = 0, n = tripped.size(); i < n; i++) {
+            long pos = tripped.getLong(i);
+            if (watchers.hasHorizonWatcher(pos)) tripCircuitBreaker(pos, now);
+        }
+        if (batches.isEmpty()) return;
+        WatcherRegistry.Watcher[] views = watchers.snapshot();
+        List<Dispatch> dispatches = new ArrayList<>(batches.size());
+        for (var batch : batches) {
+            long pos = batch.chunkPos();
+            if (!watchers.hasHorizonWatcher(pos)) continue;
+            if (isHotChunk(pos, now)) { tripCircuitBreaker(pos, now); continue; }
+            List<WatcherRegistry.Watcher> targets = new ArrayList<>(views.length);
+            for (var view : views) if (view.hasDeliveredRealHorizon(pos)) targets.add(view);
+            if (!targets.isEmpty()) dispatches.add(new Dispatch(batch, targets));
         }
         int minSectionY = level.getMinSectionY(), maxSectionY = minSectionY + level.getSectionsCount();
         for (var dispatch : dispatches) {
@@ -266,14 +361,16 @@ public final class WorldChunkService {
     }
 
     private boolean acceptNetworkEvent(LongCooldownMap map, long pos, long windowNs) {
-        if (!map.tryAcquire(pos, System.nanoTime(), windowNs)) {
-            deps.dedupedInvalidates().increment();
-            return false;
+        synchronized (deltaLock) {
+            if (!map.tryAcquire(pos, System.nanoTime(), windowNs)) {
+                deps.dedupedInvalidates().increment();
+                return false;
+            }
+            return true;
         }
-        return true;
     }
 
-    synchronized boolean handleNetworkDirty(int x, int z, boolean fullInvalidate) {
+    boolean handleNetworkDirty(int x, int z, boolean fullInvalidate) {
         long pos = ChunkKeys.pack(x, z);
         if (closed || !acceptNetworkEvent(
             fullInvalidate ? recentInvalidate : recentDirty, pos,
@@ -283,7 +380,7 @@ public final class WorldChunkService {
         return true;
     }
 
-    public synchronized void invalidate(int x, int z, boolean observePresent) {
+    public void invalidate(int x, int z, boolean observePresent) {
         if (closed) return;
         long pos = ChunkKeys.pack(x, z), now = System.nanoTime();
         clearChunkState(pos);
@@ -292,33 +389,46 @@ public final class WorldChunkService {
     }
 
     private void clearChunkState(long pos) {
-        retry.remove(pos);
-        knownEmptyLoaded.remove(pos);
-        dirtyThrottle.clear(pos);
-        deltaAggregator.clear(pos);
-        inFlightDirtyDeadline.remove(pos);
-        var job = jobs.remove(pos);
+        synchronized (deltaLock) {
+            deltaAggregator.clear(pos);
+        }
+        ChunkStripe s = stripe(pos);
+        CompletableFuture<ChunkFrame> job;
+        synchronized (s) {
+            s.retry.remove(pos);
+            s.knownEmptyLoaded.remove(pos);
+            s.dirtyThrottle.clear(pos);
+            s.inFlightDirtyDeadline.remove(pos);
+            job = s.jobs.remove(pos);
+            s.invalidationSeq++;
+        }
         if (job != null) job.complete(null);
-        invalidationSeq++;
         deps.cache().removeDirect(cacheTable, pos);
     }
 
     private void resetAllState() {
-        var pending = jobs.values().toArray(CompletableFuture<?>[]::new);
-        jobs.clear();
-        inFlightDirtyDeadline.clear();
-        dirtyThrottle.clearAll();
-        deltaAggregator.clearAll();
-        for (var job : pending) job.complete(null);
-        retry.clear();
-        recentInvalidate.clear();
-        recentDirty.clear();
-        knownEmptyLoaded.clear();
-        invalidationSeq++;
+        synchronized (deltaLock) {
+            deltaAggregator.clearAll();
+            recentInvalidate.clear();
+            recentDirty.clear();
+        }
+        for (ChunkStripe s : stripes) {
+            CompletableFuture<?>[] pending;
+            synchronized (s) {
+                pending = s.jobs.values().toArray(CompletableFuture<?>[]::new);
+                s.jobs.clear();
+                s.inFlightDirtyDeadline.clear();
+                s.dirtyThrottle.clearAll();
+                s.retry.clear();
+                s.knownEmptyLoaded.clear();
+                s.invalidationSeq++;
+            }
+            for (var job : pending) job.complete(null);
+        }
         deps.cache().clearDirect(cacheTable);
     }
 
-    public synchronized void invalidateAll() {
+    public void invalidateAll() {
         if (!closed) resetAllState();
     }
 
@@ -326,69 +436,72 @@ public final class WorldChunkService {
         if (closed) return null;
         var fastCached = deps.cache().getDirect(cacheTable, pos, now);
         if (fastCached != null) return fastCached;
-        synchronized (this) {
+
+        int x = ChunkKeys.x(pos), z = ChunkKeys.z(pos);
+        LevelChunk liveChunk = NmsBridge.INSTANCE.getFullChunkIfLoaded(level, x, z);
+        boolean loaded = liveChunk != null;
+        ChunkStore.Presence presence = null;
+        if (!loaded) {
+            presence = store.presence(x, z, now);
+            if (presence == ChunkStore.Presence.ABSENT) {
+                CompletableFuture<ChunkFrame> fast = synthesizer.trySynthesizeFastFuture(x, z, airFuture);
+                if (fast != null) {
+                    if (fast != airFuture) deps.synthGenerated().increment();
+                    return fast;
+                }
+            }
+            if (presence == ChunkStore.Presence.UNKNOWN && store.isProbing(x, z)) return null;
+        }
+
+        ChunkStripe s = stripe(pos);
+        ChunkPipeline.ChunkFuture future;
+        boolean useLiveCapture = false;
+        synchronized (s) {
             if (closed) return null;
-            var job = jobs.get(pos);
+            var job = s.jobs.get(pos);
             if (job != null) return job;
-            long after = retry.peek(pos);
+            long after = s.retry.peek(pos);
             if (after != Long.MIN_VALUE) {
                 if (now - after < 0) return SKIP;
-                retry.remove(pos);
+                s.retry.remove(pos);
             }
             var cached = deps.cache().peekDirect(cacheTable, pos, now);
             if (cached != null) return cached;
-            int x = ChunkKeys.x(pos), z = ChunkKeys.z(pos);
-            LevelChunk liveChunk = NmsBridge.INSTANCE.getFullChunkIfLoaded(level, x, z);
-            boolean loaded = liveChunk != null, useLiveCapture = false;
-            ChunkStore.Presence presence = null;
             if (loaded) {
-                if (knownEmptyLoaded.contains(pos)) return airFuture;
-                if (captureWindowStart == 0L || now - captureWindowStart >= CAPTURE_WINDOW_NS) {
-                    captureWindowStart = now;
-                    capturesInWindow = 0;
-                }
+                if (!s.knownEmptyLoaded.isEmpty() && s.knownEmptyLoaded.contains(pos)) return airFuture;
                 int maxCaptures = deps.config().liveCaptures();
-                if (maxCaptures > 0 && capturesInWindow < maxCaptures) {
-                    capturesInWindow++;
+                if (maxCaptures > 0 && tryAcquireLiveCapture(maxCaptures, now)) {
                     useLiveCapture = true;
-                } else if (canSpilloverToDisk(liveChunk, pos, x, z, now)) {
+                } else if (NmsBridge.isChunkCleanOnDisk(liveChunk)
+                    && !s.dirtyThrottle.isHot(pos, now)
+                    && store.presence(x, z, now) == ChunkStore.Presence.PRESENT) {
                     useLiveCapture = false;
-                } else if (maxCaptures == 0 && capturesInWindow < FALLBACK_LIVE_CAPTURES) {
-                    capturesInWindow++;
+                } else if (maxCaptures == 0 && tryAcquireLiveCapture(FALLBACK_LIVE_CAPTURES, now)) {
                     useLiveCapture = true;
                 } else {
                     return null;
                 }
-            } else {
-                presence = store.presence(x, z, now);
-                if (presence == ChunkStore.Presence.ABSENT) {
-                    CompletableFuture<ChunkFrame> fast = synthesizer.trySynthesizeFastFuture(x, z, airFuture);
-                    if (fast != null) {
-                        if (fast != airFuture) deps.synthGenerated().increment();
-                        return fast;
-                    }
-                }
-                if (presence == ChunkStore.Presence.UNKNOWN && store.isProbing(x, z)) return null;
             }
             if (!deps.chunkSlots().tryAcquire()) {
-                if (useLiveCapture) capturesInWindow--;
+                if (useLiveCapture) releaseLiveCapture();
                 return null;
             }
-            dirtyThrottle.onRebuildStart(pos, now);
-            var future = new ChunkPipeline.ChunkFuture();
-            jobs.put(pos, future);
-            future.orTimeout(10, TimeUnit.SECONDS).whenComplete((frame, error) ->
-                onJobComplete(pos, x, z, future, frame, error, loaded));
-            try {
-                if (useLiveCapture) pipeline.captureLiveOnRegion(x, z, future);
-                else if (!loaded && synthesizer.isActive() && presence == ChunkStore.Presence.ABSENT)
-                    pipeline.synthesizeAsync(x, z, future);
-                else pipeline.readFromStore(x, z, future);
-            } catch (RuntimeException | LinkageError e) {
-                future.completeExceptionally(e);
-            }
-            return future;
+            s.dirtyThrottle.onRebuildStart(pos, now);
+            future = new ChunkPipeline.ChunkFuture();
+            s.jobs.put(pos, future);
         }
+        final boolean trackEmptyLoaded = loaded;
+        future.orTimeout(10, TimeUnit.SECONDS).whenComplete((frame, error) ->
+            onJobComplete(pos, x, z, future, frame, error, trackEmptyLoaded));
+        try {
+            if (useLiveCapture) pipeline.captureLiveOnRegion(x, z, future);
+            else if (!loaded && synthesizer.isActive() && presence == ChunkStore.Presence.ABSENT)
+                pipeline.synthesizeAsync(x, z, future);
+            else pipeline.readFromStore(x, z, future);
+        } catch (RuntimeException | LinkageError e) {
+            future.completeExceptionally(e);
+        }
+        return future;
     }
 
     private void onJobComplete(
@@ -397,35 +510,43 @@ public final class WorldChunkService {
     ) {
         ChunkPipeline.releaseLightPermit(future);
         deps.chunkSlots().release();
+        ChunkStripe s = stripe(pos);
         long completionNow, pendingDeadline, seqSnapshot;
-        boolean dirtyDuringFlight, watched, doObserve = false, doCachePut = false;
-        synchronized (this) {
-            if (jobs.get(pos) != future || closed) return;
-            jobs.remove(pos);
+        boolean dirtyDuringFlight, watched, doObserve = false, doCachePut = false, logWarn = false;
+        synchronized (s) {
+            if (s.jobs.get(pos) != future || closed) return;
+            s.jobs.remove(pos);
             completionNow = System.nanoTime();
-            pendingDeadline = inFlightDirtyDeadline.remove(pos);
+            pendingDeadline = s.inFlightDirtyDeadline.isEmpty() ? Long.MIN_VALUE : s.inFlightDirtyDeadline.remove(pos);
             dirtyDuringFlight = pendingDeadline != Long.MIN_VALUE;
             watched = dirtyDuringFlight && watchers.hasHorizonWatcher(pos);
-            seqSnapshot = invalidationSeq;
+            seqSnapshot = s.invalidationSeq;
             if (frame == null && !dirtyDuringFlight && !future.cancelled) {
-                retry.put(pos, completionNow + (future.lightPending ? LIGHT_PENDING_RETRY : RETRY));
+                s.retry.put(pos, completionNow + (future.lightPending ? LIGHT_PENDING_RETRY : RETRY));
             }
             if (error != null) {
-                if (!warned || completionNow - lastWarning > 10_000_000_000L) {
-                    warned = true;
-                    lastWarning = completionNow;
-                    deps.logger().log(Level.WARNING, "Skipping chunk " + x + "," + z, error);
-                }
+                logWarn = true;
             } else if (frame != null) {
                 if (!dirtyDuringFlight) {
                     doObserve = !future.synthetic;
                     if (frame == encoder.emptyFrame && trackEmptyLoaded) {
-                        if (knownEmptyLoaded.size() > 16384) knownEmptyLoaded.clear();
-                        knownEmptyLoaded.add(pos);
+                        if (s.knownEmptyLoaded.size() > 1024) s.knownEmptyLoaded.clear();
+                        s.knownEmptyLoaded.add(pos);
                     }
                 }
                 doCachePut = frame != encoder.emptyFrame && !frame.isTemplate() && (!dirtyDuringFlight || watched);
             }
+        }
+        if (logWarn) {
+            boolean shouldLog = false;
+            synchronized (warnLock) {
+                if (!warned || completionNow - lastWarning > 10_000_000_000L) {
+                    warned = true;
+                    lastWarning = completionNow;
+                    shouldLog = true;
+                }
+            }
+            if (shouldLog) deps.logger().log(Level.WARNING, "Skipping chunk " + x + "," + z, error);
         }
         if (watched) watchers.scheduleAll(pos, pendingDeadline);
         if (doObserve) store.observe(x, z, frame != encoder.emptyFrame, completionNow);
@@ -442,22 +563,19 @@ public final class WorldChunkService {
                 if (unsavedTtl > 0L) cacheDeadline = completionNow + unsavedTtl;
             }
             deps.cache().putDirect(cacheTable, pos, frame, completionNow, cacheDeadline);
-            if (closed || invalidationSeq != seqSnapshot) deps.cache().removeDirect(cacheTable, pos);
+            if (closed || s.invalidationSeq != seqSnapshot) deps.cache().removeDirect(cacheTable, pos);
         }
     }
 
-    public synchronized long retryDeadline(long pos, long now) {
-        long stored = retry.peek(pos);
-        return stored != Long.MIN_VALUE && stored - now > 0L ? stored : now + RETRY;
+    public long retryDeadline(long pos, long now) {
+        ChunkStripe s = stripe(pos);
+        synchronized (s) {
+            long stored = s.retry.peek(pos);
+            return stored != Long.MIN_VALUE && stored - now > 0L ? stored : now + RETRY;
+        }
     }
 
-    private boolean canSpilloverToDisk(LevelChunk chunk, long pos, int x, int z, long now) {
-        return NmsBridge.isChunkCleanOnDisk(chunk)
-            && !dirtyThrottle.isHot(pos, now)
-            && store.presence(x, z, now) == ChunkStore.Presence.PRESENT;
-    }
-
-    public synchronized void close() {
+    public void close() {
         closed = true;
         watchers.close();
         resetAllState();

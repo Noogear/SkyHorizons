@@ -16,6 +16,7 @@ import java.util.function.Predicate;
  */
 final class SyntheticLighting {
     private static final DataLayer FULL_SKY_LIGHT = createFullSkyLayer();
+    private static final DataLayer EMPTY_DARK_LIGHT = new DataLayer();
     private static final Predicate<BlockState> LIGHT_EMITTER = s -> s.getLightEmission() > 0;
     private static final Predicate<BlockState> NON_FULL_LIGHT = s -> s.getLightEmission() < 15;
     private static final Predicate<BlockState> IS_WATER = s -> s.getBlock() == Blocks.WATER;
@@ -47,15 +48,31 @@ final class SyntheticLighting {
 
     void fillSkyLight(ChunkFrameEncoder.Snapshot snap, int[] surface, int minSurfaceY, int maxSurfaceY,
                       LevelChunkSection[] sections, SynthScratch pool) {
-        snap.sky[sectionCount + 1] = FULL_SKY_LIGHT;
+        // Both Vanilla SkyLightSectionStorage and Starlight treat omitted (null) sky layers strictly above
+        // the highest stored sky section (topSection) as full sky light 15. Omit upper pure-air sections
+        // to save 20-32 KiB raw per chunk while remaining 100% lighting-exact on Vanilla & Starlight clients.
+        int worldMaxY = minY + (sectionCount << 4);
+        snap.sky[sectionCount + 1] = maxSurfaceY >= worldMaxY ? FULL_SKY_LIGHT : null;
         int waterLightFloor = Math.max(minY, minSurfaceY - 15);
+        int highestSkySection = -1;
         for (int i = 0; i < sectionCount; i++) {
             int secBottom = (minSectionY + i) << 4, secTop = secBottom + 15;
-            if (secBottom >= maxSurfaceY) { snap.sky[i + 1] = FULL_SKY_LIGHT; continue; }
-            if (secTop < waterLightFloor) { snap.sky[i + 1] = null; continue; }
+            if (secBottom >= maxSurfaceY) {
+                snap.sky[i + 1] = null;
+                continue;
+            }
+            if (secTop < waterLightFloor) {
+                snap.sky[i + 1] = EMPTY_DARK_LIGHT;
+                highestSkySection = i;
+                continue;
+            }
             LevelChunkSection sec = sections[i];
             boolean hasWater = sec != null && sec != solidStoneSection && !sec.hasOnlyAir() && sec.getStates().maybeHas(IS_WATER);
-            if (secTop < minSurfaceY && !hasWater) { snap.sky[i + 1] = null; continue; }
+            if (secTop < minSurfaceY && !hasWater) {
+                snap.sky[i + 1] = EMPTY_DARK_LIGHT;
+                highestSkySection = i;
+                continue;
+            }
 
             int fullAirStartY = Math.min(16, Math.max(0, maxSurfaceY - secBottom));
             DataLayer layer = null;
@@ -116,7 +133,17 @@ final class SyntheticLighting {
                     }
                 }
             }
+            if (layer == null) {
+                layer = EMPTY_DARK_LIGHT;
+            }
             snap.sky[i + 1] = layer;
+            highestSkySection = i;
+        }
+        // If flat solid terrain ends exactly on a section boundary with zero partial sky layers above it,
+        // EMPTY_DARK_LIGHT at highestSkySection already anchors topSection = highestSkySection + 1 (0 wire bytes).
+        if (highestSkySection < 0 && maxSurfaceY > minY) {
+            int anchor = Math.min(sectionCount - 1, Math.max(0, ((maxSurfaceY - 1) >> 4) - minSectionY));
+            snap.sky[anchor + 1] = EMPTY_DARK_LIGHT;
         }
     }
 

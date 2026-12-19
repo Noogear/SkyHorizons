@@ -23,12 +23,14 @@ public final class SectionCompactor {
 
     private static final class Buffers {
         final int[] unpacked = new int[SECTION_VOLUME];
-        int[] counts = new int[256], order = new int[256], remap = new int[256];
+        int[] counts = new int[256], order = new int[256], remap = new int[256], canonFold = new int[256];
         boolean[] hiddenSlots = new boolean[256];
+        BlockState[] canonStates = new BlockState[256];
 
         void ensure(int size) {
             if (counts.length < size) {
-                counts = new int[size]; order = new int[size]; remap = new int[size]; hiddenSlots = new boolean[size];
+                counts = new int[size]; order = new int[size]; remap = new int[size];
+                canonFold = new int[size]; hiddenSlots = new boolean[size]; canonStates = new BlockState[size];
             }
         }
     }
@@ -152,28 +154,49 @@ public final class SectionCompactor {
         boolean doOcclude = occludeTopY != null && filler != null && secBottomY < maxOccludeY;
         int fillerSlot = -1;
         boolean anyOccludable = false;
-        if (doOcclude) {
-            for (int i = 0; i < origSize; i++) {
-                BlockState st = fastValue(i, palArr, origPal);
-                if (st == filler) {
-                    fillerSlot = i;
-                    buf.hiddenSlots[i] = false;
-                } else {
-                    boolean occ = !st.isAir() && st.canOcclude()
-                        && !NmsBridge.INSTANCE.isConditionallyFullOpaque(st)
-                        && st.getLightEmission() == 0;
-                    buf.hiddenSlots[i] = occ;
-                    anyOccludable |= occ;
-                }
+        boolean anyFolded = false;
+        BlockState[] canonStates = buf.canonStates;
+        int[] canonFold = buf.canonFold;
+        int uniqueCanon = 0;
+        for (int i = 0; i < origSize; i++) {
+            BlockState raw = fastValue(i, palArr, origPal);
+            BlockState st = CanonicalBlockStates.canonicalize(raw);
+            if (st != raw) anyFolded = true;
+            int targetIdx = -1;
+            for (int u = 0; u < uniqueCanon; u++) {
+                if (canonStates[u] == st) { targetIdx = u; break; }
             }
-            if (!anyOccludable) doOcclude = false;
+            if (targetIdx < 0) {
+                targetIdx = uniqueCanon++;
+                canonStates[targetIdx] = st;
+                if (doOcclude) {
+                    if (st == filler) {
+                        fillerSlot = targetIdx;
+                        buf.hiddenSlots[targetIdx] = false;
+                    } else {
+                        boolean occ = !st.isAir() && st.canOcclude()
+                            && !NmsBridge.INSTANCE.isConditionallyFullOpaque(st)
+                            && st.getLightEmission() == 0;
+                        buf.hiddenSlots[targetIdx] = occ;
+                        anyOccludable |= occ;
+                    }
+                }
+            } else {
+                anyFolded = true;
+            }
+            canonFold[i] = targetIdx;
+        }
+        if (doOcclude && !anyOccludable) doOcclude = false;
+
+        int totalSlots = doOcclude && fillerSlot < 0 ? uniqueCanon + 1 : uniqueCanon;
+        if (doOcclude && fillerSlot < 0) {
+            fillerSlot = uniqueCanon;
+            canonStates[fillerSlot] = filler;
+            buf.hiddenSlots[fillerSlot] = false;
         }
 
-        int totalSlots = doOcclude && fillerSlot < 0 ? origSize + 1 : origSize;
-        if (doOcclude && fillerSlot < 0) fillerSlot = origSize;
-
-        boolean direct4Bit = !doOcclude && BitWords.isRaw4Bit(storage, currentBits);
-        boolean modified = false;
+        boolean direct4Bit = !doOcclude && !anyFolded && BitWords.isRaw4Bit(storage, currentBits);
+        boolean modified = anyFolded;
         int[] counts = buf.counts;
         if (direct4Bit) {
             Arrays.fill(counts, 0, SLOTS_4BIT, 0);
@@ -183,9 +206,20 @@ public final class SectionCompactor {
             int[] unpacked = buf.unpacked;
             storage.unpack(unpacked);
             if (!doOcclude) {
-                for (int i = 0; i < SECTION_VOLUME; i++) {
-                    int id = unpacked[i];
-                    if (id >= 0 && id < origSize) counts[id]++;
+                if (!anyFolded) {
+                    for (int i = 0; i < SECTION_VOLUME; i++) {
+                        int id = unpacked[i];
+                        if (id >= 0 && id < origSize) counts[id]++;
+                    }
+                } else {
+                    for (int i = 0; i < SECTION_VOLUME; i++) {
+                        int id = unpacked[i];
+                        if (id >= 0 && id < origSize) {
+                            int folded = canonFold[id];
+                            unpacked[i] = folded;
+                            counts[folded]++;
+                        }
+                    }
                 }
             } else {
                 boolean[] occSlots = buf.hiddenSlots;
@@ -193,32 +227,46 @@ public final class SectionCompactor {
                 for (int ly = 0; ly < occludeLayers; ly++) {
                     int y = secBottomY + ly;
                     int rowBase = ly << 8;
-                    // z = 0 border row (count only)
-                    for (int x = 0; x < 16; x++) counts[unpacked[rowBase | x]]++;
-                    // Interior z = 1..14
+                    for (int x = 0; x < 16; x++) {
+                        int idx = rowBase | x;
+                        int id = canonFold[unpacked[idx]];
+                        unpacked[idx] = id;
+                        counts[id]++;
+                    }
                     for (int z = 1; z < 15; z++) {
                         int zBase = rowBase | (z << 4);
-                        counts[unpacked[zBase]]++;
+                        int id0 = canonFold[unpacked[zBase]];
+                        unpacked[zBase] = id0;
+                        counts[id0]++;
                         int colBase = z << 4;
                         for (int x = 1; x < 15; x++) {
                             int idx = zBase | x;
-                            int id = unpacked[idx];
+                            int id = canonFold[unpacked[idx]];
                             if (y < occludeTopY[colBase | x] && occSlots[id]) {
                                 unpacked[idx] = fillerSlot;
                                 counts[fillerSlot]++;
                                 modified = true;
                             } else {
+                                unpacked[idx] = id;
                                 counts[id]++;
                             }
                         }
-                        counts[unpacked[zBase | 15]]++;
+                        int id15 = canonFold[unpacked[zBase | 15]];
+                        unpacked[zBase | 15] = id15;
+                        counts[id15]++;
                     }
-                    // z = 15 border row (count only)
                     int lastRow = rowBase | 240;
-                    for (int x = 0; x < 16; x++) counts[unpacked[lastRow | x]]++;
+                    for (int x = 0; x < 16; x++) {
+                        int idx = lastRow | x;
+                        int id = canonFold[unpacked[idx]];
+                        unpacked[idx] = id;
+                        counts[id]++;
+                    }
                 }
                 for (int i = occludeLayers << 8; i < SECTION_VOLUME; i++) {
-                    counts[unpacked[i]]++;
+                    int id = canonFold[unpacked[i]];
+                    unpacked[i] = id;
+                    counts[id]++;
                 }
             }
         }
@@ -237,7 +285,7 @@ public final class SectionCompactor {
 
         var strategy = NmsBridge.blockStateStrategy(states);
         if (active <= 1) {
-            BlockState sole = slotState(active == 0 ? 0 : order[0], origSize, palArr, origPal, filler);
+            BlockState sole = canonStates[active == 0 ? 0 : order[0]];
             states.data = new PalettedContainer<>(sole, strategy).data;
             return;
         }
@@ -248,8 +296,8 @@ public final class SectionCompactor {
             order[j + 1] = key;
         }
 
-        BlockState top = slotState(order[0], origSize, palArr, origPal, filler);
-        BlockState second = slotState(order[1], origSize, palArr, origPal, filler);
+        BlockState top = canonStates[order[0]];
+        BlockState second = canonStates[order[1]];
         var fresh = new PalettedContainer<>(top, strategy);
         int[] remap = buf.remap;
         remap[order[1]] = fresh.onResize(targetBits, second);
@@ -257,7 +305,7 @@ public final class SectionCompactor {
         remap[order[0]] = finalPal.idFor(top, fresh);
         for (int i = 2; i < active; i++) {
             int oldSlot = order[i];
-            remap[oldSlot] = finalPal.idFor(slotState(oldSlot, origSize, palArr, origPal, filler), fresh);
+            remap[oldSlot] = finalPal.idFor(canonStates[oldSlot], fresh);
         }
 
         BitStorage dst = fresh.data.storage();
@@ -271,11 +319,7 @@ public final class SectionCompactor {
     }
 
     private static BlockState fastValue(int slot, Object[] palArr, Palette<BlockState> origPal) {
-        if (palArr != null && slot < palArr.length) {
-            Object v = palArr[slot];
-            if (v != null) return (BlockState) v;
-        }
-        return origPal.valueFor(slot);
+        return NmsBridge.INSTANCE.fastPaletteValue(origPal, palArr, slot);
     }
 
     private static BlockState slotState(

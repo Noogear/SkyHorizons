@@ -144,4 +144,19 @@ final class RegionPresenceIndexTest {
         assertTrue(index.cachedRegionCount() <= RegionPresenceIndex.MAX_ENTRIES,
             "RegionPresenceIndex must enforce bounded LRU size");
     }
+
+    @Test
+    void peekObservedReturnsObservedWithoutDiskProbe(@TempDir Path dir) {
+        AtomicInteger probes = new AtomicInteger();
+        RegionPresenceIndex index = new RegionPresenceIndex(dir, r -> { probes.incrementAndGet(); r.run(); }, null);
+        long t0 = 5_000L;
+        assertEquals(ChunkStore.Presence.UNKNOWN, index.peekObserved(10, 20, t0));
+        assertEquals(0, probes.get());
+
+        index.observe(10, 20, true, t0);
+        assertEquals(ChunkStore.Presence.PRESENT, index.peekObserved(10, 20, t0 + 1));
+        index.observe(11, 20, false, t0);
+        assertEquals(ChunkStore.Presence.ABSENT, index.peekObserved(11, 20, t0 + 1));
+        assertEquals(0, probes.get(), "peekObserved must never trigger disk probes");
+    }
 }

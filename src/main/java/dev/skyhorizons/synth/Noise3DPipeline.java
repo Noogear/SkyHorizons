@@ -3,6 +3,7 @@ package dev.skyhorizons.synth;
 import dev.skyhorizons.codec.ChunkFrame;
 import dev.skyhorizons.codec.ChunkFrameEncoder;
 import dev.skyhorizons.nms.IsolatedGenWorld;
+import dev.skyhorizons.nms.MacroDensitySampler;
 import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
@@ -26,7 +27,10 @@ import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.ticks.ProtoChunkTicks;
 
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
@@ -63,6 +67,8 @@ final class Noise3DPipeline {
     private final ChunkFinalizer finalizer;
     private final LongConsumer onWavefrontUpgrade;
     private final IntBinaryOperator surfaceEstimator;
+    private final MacroTileCache macroTileCache;
+    private final FlatColumnarCompiler flatCompiler;
     private final ConcurrentLinkedQueue<SynthScratch.SnapshotBuffers> encodeBufferPool = new ConcurrentLinkedQueue<>();
     private final AtomicInteger encodeBufferPoolSize = new AtomicInteger();
     private final int minY;
@@ -107,6 +113,13 @@ final class Noise3DPipeline {
         this.finalizer = new ChunkFinalizer(level, topology, templates, lighting, borderIndex, wavefront, onWavefrontUpgrade);
         this.onWavefrontUpgrade = onWavefrontUpgrade;
         this.surfaceEstimator = !topology.hasCeiling() ? NmsBridge.INSTANCE.resolveSurfaceEstimator(randomState) : null;
+        MacroDensitySampler macroSampler = NmsBridge.INSTANCE.createMacroDensitySampler(
+            level, noiseGenerator, randomState, topology.hasCeiling()
+        );
+        this.macroTileCache = macroSampler != null ? new MacroTileCache(macroSampler, topology) : null;
+        this.flatCompiler = (macroTileCache != null && topology.supportsSurfaceBand())
+            ? new FlatColumnarCompiler(level, encoder, biomeRegistry, topology, templates, borderIndex, decorator)
+            : null;
         this.minY = topology.minY();
         this.minSectionY = level.getMinSectionY();
         this.sectionCount = level.getSectionsCount();
@@ -134,7 +147,9 @@ final class Noise3DPipeline {
     ChunkFrame synthesize(int cx, int cz) {
         SynthScratch sc = SynthScratch.POOL.get();
         try {
-            prepare(cx, cz, sc);
+            ChunkFrame fast = tryFlatFastPath(cx, cz, sc);
+            if (fast != null) return fast;
+            prepareFallback(cx, cz, sc);
             if (sc.fastVoid) {
                 borderIndex.publishVoid(cx, cz);
                 return encoder.emptyFrame;
@@ -149,10 +164,10 @@ final class Noise3DPipeline {
     }
 
     /**
-     * Two-stage async pipeline: Stage 1 (terrain, structures, trees, lighting, border publish) runs on
-     * {@code SkyHorizons-Synth}, then hands off a pooled {@link SynthScratch.SnapshotBuffers} to
-     * {@code encodeWorkers} ({@code SkyHorizons-Encode}) for palette compaction, buried occlusion,
-     * serialization, and {@code libdeflate} compression.
+     * Two-stage async pipeline: Stage 1 attempts the zero-{@code ProtoChunk} {@link FlatColumnarCompiler}
+     * fast path directly (skipping neighbor shard locks and {@code ProtoChunk} allocation entirely);
+     * fallback chunks run terrain/structures/lighting on {@code SkyHorizons-Synth} and hand off a pooled
+     * {@link SynthScratch.SnapshotBuffers} to {@code encodeWorkers} ({@code SkyHorizons-Encode}).
      */
     void synthesizeTo(int cx, int cz, Executor encodeWorkers, CompletableFuture<ChunkFrame> future) {
         if (encodeWorkers == null) {
@@ -163,7 +178,12 @@ final class Noise3DPipeline {
         SynthScratch.SnapshotBuffers bufs = null;
         boolean handedOff = false;
         try {
-            prepare(cx, cz, sc);
+            ChunkFrame fast = tryFlatFastPath(cx, cz, sc);
+            if (fast != null) {
+                future.complete(fast);
+                return;
+            }
+            prepareFallback(cx, cz, sc);
             if (sc.fastVoid) {
                 borderIndex.publishVoid(cx, cz);
                 future.complete(encoder.emptyFrame);
@@ -199,13 +219,30 @@ final class Noise3DPipeline {
         }
     }
 
-    private void prepare(int cx, int cz, SynthScratch sc) {
-        borderIndex.probeNeighbors(level, topology, cx, cz, sc);
+    /**
+     * Shortest-branch primary path for MC 26.3+ surface dimensions: queries structures & underground hints,
+     * fetches the shared 4x4 Macro-Tile, and compiles straight to wire with zero neighbor shard locks
+     * and zero {@code biomes4x4}/{@code ProtoChunk} work.
+     */
+    private ChunkFrame tryFlatFastPath(int cx, int cz, SynthScratch sc) {
         List<StructureStart> affectingStarts = structureIndex != null ? structureIndex.queryAffecting(cx, cz) : List.of();
         sc.affectingStarts = affectingStarts;
         sc.ugHint = (!wavefront.isEmpty() && topology.supportsUndergroundHints()) ? wavefront.get(cx, cz) : null;
+        sc.macroTile = null;
         sc.fastVoid = false;
         sc.uniqueBiomeCount = 0;
+
+        if (flatCompiler != null && affectingStarts.isEmpty() && sc.ugHint == null) {
+            MacroDensitySampler.TileData tile = macroTileCache.getOrComputeForChunk(cx, cz);
+            sc.macroTile = tile;
+            return flatCompiler.tryCompile(cx, cz, tile, sc);
+        }
+        return null;
+    }
+
+    private void prepareFallback(int cx, int cz, SynthScratch sc) {
+        borderIndex.probeNeighbors(level, topology, cx, cz, sc);
+        List<StructureStart> affectingStarts = sc.affectingStarts;
 
         boolean coherentVoid = topology.allowVoidFastPath() && affectingStarts.isEmpty() && sc.neighborVoidHits >= 2;
         if (coherentVoid) {
@@ -217,6 +254,31 @@ final class Noise3DPipeline {
                 sc.fastVoid = true;
                 return;
             }
+        }
+
+        // Reuse already-fetched (or fetch once) 4x4 Macro-Tile for fallback surface estimate & 4x4 biomes
+        if (macroTileCache != null && !topology.hasCeiling()) {
+            MacroDensitySampler.TileData tile = sc.macroTile;
+            if (tile == null) {
+                tile = macroTileCache.getOrComputeForChunk(cx, cz);
+                sc.macroTile = tile;
+            }
+            int localIdx = MacroDensitySampler.TileData.chunkLocalIndex(cx, cz);
+            if (tile.chunkMinEst != null && tile.chunkMaxEst != null) {
+                sc.minEst = tile.chunkMinEst[localIdx];
+                sc.maxEst = tile.chunkMaxEst[localIdx];
+                sc.hasEstimate = true;
+            } else {
+                sc.minEst = seaLevel;
+                sc.maxEst = seaLevel;
+                sc.hasEstimate = false;
+            }
+            if (topology.allowVoidFastPath() && affectingStarts.isEmpty() && isTileChunkAllVoid(cx, cz, tile)) {
+                sc.fastVoid = true;
+                return;
+            }
+            populateBiomesFromTile(cx, cz, tile, sc);
+            return;
         }
 
         int minEst = seaLevel;
@@ -260,6 +322,52 @@ final class Noise3DPipeline {
         }
     }
 
+    private static void populateBiomesFromTile(int cx, int cz, MacroDensitySampler.TileData tile, SynthScratch sc) {
+        if (tile.isUniformBiome()) {
+            Holder<Biome> sole = tile.biomePalette[0];
+            Arrays.fill(sc.biomes4x4, sole);
+            sc.uniqueBiomes[0] = sole;
+            sc.uniqueBiomeCount = 1;
+            return;
+        }
+        int qBaseX = (cx & 3) << 2;
+        int qBaseZ = (cz & 3) << 2;
+        int uniqueCount = 0;
+        for (int qz = 0; qz < 4; qz++) {
+            int row = qz << 2;
+            int tRow = (qBaseZ + qz) << 4;
+            for (int qx = 0; qx < 4; qx++) {
+                Holder<Biome> h = tile.biomePalette[tile.biomes16x16[tRow | (qBaseX + qx)] & 0xFF];
+                sc.biomes4x4[row | qx] = h;
+                boolean seen = false;
+                for (int u = 0; u < uniqueCount; u++) {
+                    if (sc.uniqueBiomes[u] == h) { seen = true; break; }
+                }
+                if (!seen) sc.uniqueBiomes[uniqueCount++] = h;
+            }
+        }
+        sc.uniqueBiomeCount = uniqueCount;
+    }
+
+    private static boolean isTileChunkAllVoid(int cx, int cz, MacroDensitySampler.TileData tile) {
+        int cellsXz = 16 / tile.cellSizeXz;
+        int baseIx = (cx & 3) * cellsXz;
+        int baseIz = (cz & 3) * cellsXz;
+        int sizeX = tile.sizeX;
+        int sizeY = tile.sizeY;
+        float[] coarse = tile.coarseDensity;
+        for (int iz = baseIz, zEnd = baseIz + cellsXz; iz <= zEnd; iz++) {
+            int zRow = iz * sizeX;
+            for (int ix = baseIx, xEnd = baseIx + cellsXz; ix <= xEnd; ix++) {
+                int colOff = (zRow + ix) * sizeY;
+                for (int iy = 0; iy < sizeY; iy++) {
+                    if (coarse[colOff + iy] > 0.0F) return false;
+                }
+            }
+        }
+        return true;
+    }
+
     private ChunkFrameEncoder.Snapshot synthesizeCore(int cx, int cz, SynthScratch sc) {
         BandPlanner.Plan plan = bandPlanner.plan(sc);
         List<StructureStart> affectingStarts = plan.mergedStarts();
@@ -274,10 +382,11 @@ final class Noise3DPipeline {
         ChunkPos chunkPos = new ChunkPos(cx, cz);
         ProtoChunk proto = createProtoChunk(chunkPos, plan, noiseSm, projectedBiomes, sc);
         LevelChunkSection[] protoSections = proto.getSections();
-        if (uniqueCount < 1 && decorator != null) {
+        if (uniqueCount < 1) {
             uniqueCount = sc.collectUniqueBiomes(protoSections);
         }
-        if (!NmsBridge.INSTANCE.runNoiseAndSurface(level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, proto, noiseSm, cx, cz)) {
+        Set<Holder<Biome>> possibleBiomes = buildBiomeSet(sc.uniqueBiomes, uniqueCount);
+        if (!NmsBridge.INSTANCE.runNoiseAndSurface(level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, proto, noiseSm, cx, cz, possibleBiomes)) {
             return null;
         }
 
@@ -296,10 +405,11 @@ final class Noise3DPipeline {
             );
             proto = createProtoChunk(chunkPos, plan, noiseSm, projectedBiomes, sc);
             protoSections = proto.getSections();
-            if (projectedBiomes < 1 && decorator != null) {
+            if (projectedBiomes < 1) {
                 uniqueCount = sc.collectUniqueBiomes(protoSections);
+                possibleBiomes = buildBiomeSet(sc.uniqueBiomes, uniqueCount);
             }
-            if (!NmsBridge.INSTANCE.runNoiseAndSurface(level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, proto, noiseSm, cx, cz)) {
+            if (!NmsBridge.INSTANCE.runNoiseAndSurface(level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, proto, noiseSm, cx, cz, possibleBiomes)) {
                 return null;
             }
         }
@@ -349,12 +459,12 @@ final class Noise3DPipeline {
         noiseGenerator.createBiomes(randomState, Blender.empty(), ugNoiseSm, ugProto).join();
         ugProto.setPersistedStatus(ChunkStatus.BIOMES);
 
-        if (!NmsBridge.INSTANCE.runNoiseAndSurface(level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, ugProto, ugNoiseSm, cx, cz)) {
+        LevelChunkSection[] ugSections = ugProto.getSections();
+        int ugUniqueCount = sc.collectUniqueBiomes(ugSections);
+        Set<Holder<Biome>> ugBiomes = buildBiomeSet(sc.uniqueBiomes, ugUniqueCount);
+        if (!NmsBridge.INSTANCE.runNoiseAndSurface(level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, ugProto, ugNoiseSm, cx, cz, ugBiomes)) {
             return;
         }
-
-        LevelChunkSection[] ugSections = ugProto.getSections();
-        int ugUniqueCount = decorator != null ? sc.collectUniqueBiomes(ugSections) : 0;
 
         boolean needUgStruct = !ugStarts.isEmpty() && structureIndex != null;
         boolean needUgDecor = decorator != null && ugUniqueCount > 0 && decorator.hasFeatures(sc.uniqueBiomes, ugUniqueCount);
@@ -404,6 +514,14 @@ final class Noise3DPipeline {
         }
         proto.setPersistedStatus(ChunkStatus.BIOMES);
         return proto;
+    }
+
+    private static Set<Holder<Biome>> buildBiomeSet(Holder<Biome>[] uniqueBiomes, int count) {
+        if (count <= 0) return null;
+        if (count == 1) return Set.of(uniqueBiomes[0]);
+        HashSet<Holder<Biome>> set = new HashSet<>(count * 2);
+        for (int i = 0; i < count; i++) set.add(uniqueBiomes[i]);
+        return set;
     }
 
     private static boolean hasNonAirTopLayer(LevelChunkSection topSec) {

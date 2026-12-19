@@ -1,6 +1,8 @@
 package dev.skyhorizons.nms.v26_3;
 
+import ca.spottedleaf.moonrise.patches.fast_palette.FastHashMapPalette;
 import dev.skyhorizons.core.ChunkKeys;
+import dev.skyhorizons.nms.MacroDensitySampler;
 import dev.skyhorizons.nms.NmsBridge;
 import dev.skyhorizons.nms.ReflectionKit;
 import it.unimi.dsi.fastutil.ints.IntList;
@@ -33,6 +35,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
+import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
@@ -47,8 +50,13 @@ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.material.rule.MaterialRule;
+import net.minecraft.world.level.levelgen.placement.CountOnEveryLayerPlacement;
 import net.minecraft.world.level.levelgen.placement.FeaturePlacer;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import net.minecraft.world.level.levelgen.placement.PlacementModifier;
+import net.minecraft.world.level.levelgen.placement.RarityFilter;
+import net.minecraft.world.level.levelgen.placement.RepeatingPlacement;
+import net.minecraft.world.level.levelgen.placement.SurfaceWaterDepthFilter;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.level.levelgen.structure.placement.StructurePlacement;
@@ -89,13 +97,16 @@ public final class Bridge26_3 extends NmsBridge {
     public boolean runNoiseAndSurface(
         ServerLevel level, NoiseBasedChunkGenerator noiseGenerator, WorldGenerationContext genContext,
         RandomState randomState, BiomeManager baseBiomeManager, Registry<Biome> biomeRegistry,
-        ProtoChunk proto, StructureManager sm, int cx, int cz
+        ProtoChunk proto, StructureManager sm, int cx, int cz, Set<Holder<Biome>> possibleBiomes
     ) {
         if (CREATE_NOISE_CHUNK == null || DO_FILL == null || BUILD_SURFACE == null) return false;
         try {
             NoiseGeneratorSettings genSettings = noiseGenerator.generatorSettings().value();
             NoiseSettings noiseSettings = genSettings.noiseSettings().clampToHeightAccessor(proto.getHeightAccessorForGeneration());
             if (noiseSettings.height() <= 0) return true;
+            // MC 26.3 BiomeCondition compiles empty (non-null) possibleBiomes to () -> false;
+            // coerce empty set to null so dynamic biome checks run, while non-empty real sets enable compile-time pruning.
+            Set<Holder<Biome>> effectiveBiomes = (possibleBiomes != null && !possibleBiomes.isEmpty()) ? possibleBiomes : null;
             try (NoiseChunk noiseChunk = (NoiseChunk) CREATE_NOISE_CHUNK.invokeExact(
                 noiseGenerator, (ChunkAccess) proto, sm, Blender.empty(), randomState, noiseSettings)) {
                 DensityVolume vol = noiseChunk.volume();
@@ -110,7 +121,7 @@ public final class Bridge26_3 extends NmsBridge {
                 BUILD_SURFACE.invokeExact(
                     noiseGenerator, (ChunkAccess) proto, noiseChunk, randomState,
                     baseBiomeManager.withDifferentSource(proto),
-                    (Set<Holder<Biome>>) new HashSet<Holder<Biome>>(), genSettings.materialRule().value(), level
+                    effectiveBiomes, genSettings.materialRule().value(), level
                 );
             }
             return true;
@@ -141,6 +152,13 @@ public final class Bridge26_3 extends NmsBridge {
     }
 
     @Override
+    public MacroDensitySampler createMacroDensitySampler(
+        ServerLevel level, NoiseBasedChunkGenerator generator, RandomState randomState, boolean hasCeiling
+    ) {
+        return HorizonDensity26_3.tryCreate(generator, randomState, hasCeiling);
+    }
+
+    @Override
     public boolean isStructureChunk(StructurePlacement placement, ChunkGeneratorStructureState state, int cx, int cz) {
         return placement.isStructureChunk(state, cx, cz);
     }
@@ -162,6 +180,43 @@ public final class Bridge26_3 extends NmsBridge {
     @Override
     public boolean placeFeature(PlacedFeature feature, WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin) {
         return new FeaturePlacer(level, generator).placeWithBiomeCheck(feature, random, origin);
+    }
+
+    @Override
+    public boolean placeRawFeature(PlacedFeature feature, WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin) {
+        return feature.feature().value().place(level, generator, random, origin);
+    }
+
+    @Override
+    public int evaluateFeatureAttempts(PlacedFeature feature, RandomSource random, BlockPos origin) {
+        int count = 1;
+        List<PlacementModifier> mods = feature.placement();
+        for (int i = 0, n = mods.size(); i < n; i++) {
+            PlacementModifier mod = mods.get(i);
+            if (mod instanceof RarityFilter rf) {
+                if (random.nextFloat() >= 1.0F / rf.chance()) return 0;
+            } else if (mod instanceof RepeatingPlacement rp) {
+                int c = rp.count(random, origin);
+                if (c <= 0) return 0;
+                count = Math.min(24, count * c);
+            } else if (mod instanceof CountOnEveryLayerPlacement clp) {
+                int c = clp.count().sample(random);
+                if (c <= 0) return 0;
+                count = Math.min(24, count * c);
+            }
+        }
+        return count;
+    }
+
+    @Override
+    public int featureMaxWaterDepth(PlacedFeature feature) {
+        List<PlacementModifier> mods = feature.placement();
+        for (int i = 0, n = mods.size(); i < n; i++) {
+            if (mods.get(i) instanceof SurfaceWaterDepthFilter swd) {
+                return swd.maxWaterDepth();
+            }
+        }
+        return 0;
     }
 
     @Override
@@ -196,6 +251,14 @@ public final class Bridge26_3 extends NmsBridge {
 
     @Override
     public Object[] fastPalette(PalettedContainer.Data<?> data) { return null; }
+
+    @Override
+    public BlockState fastPaletteValue(Palette<BlockState> palette, Object[] fastArr, int slot) {
+        if (palette instanceof FastHashMapPalette<BlockState> fhp) {
+            return fhp.directValueFor(slot);
+        }
+        return palette.valueFor(slot);
+    }
 
     @Override
     public BlockEntity loadBlockEntity(BlockPos pos, BlockState state, CompoundTag tag, RegistryAccess registries) {

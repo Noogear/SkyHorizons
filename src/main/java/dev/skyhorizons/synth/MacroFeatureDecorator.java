@@ -45,7 +45,8 @@ public final class MacroFeatureDecorator {
         Heightmap.Types.MOTION_BLOCKING_NO_LEAVES
     );
 
-    private record IndexedFeature(int stepOrdinal, int featureIndex, PlacedFeature feature) implements Comparable<IndexedFeature> {
+    record IndexedFeature(int stepOrdinal, int featureIndex, PlacedFeature feature, String path)
+        implements Comparable<IndexedFeature> {
         @Override
         public int compareTo(IndexedFeature o) {
             int c = Integer.compare(this.stepOrdinal, o.stepOrdinal);
@@ -114,14 +115,18 @@ public final class MacroFeatureDecorator {
                 String path = id != null ? id.getPath().toLowerCase(Locale.ROOT) : "";
                 if (NmsBridge.isMacroPlacedFeature(pf, path)) {
                     int idx = data.indexMapping().applyAsInt(pf);
-                    map.put(pf, new IndexedFeature(stepOrd, idx, pf));
+                    map.put(pf, new IndexedFeature(stepOrd, idx, pf, path));
                 }
             }
         }
         return map;
     }
 
-    private List<IndexedFeature> featuresForBiome(Biome biome) {
+    ChunkGenerator generator() { return generator; }
+
+    long seed() { return seed; }
+
+    List<IndexedFeature> featuresForBiome(Biome biome) {
         return biomeCache.computeIfAbsent(biome, b -> {
             List<HolderSet<PlacedFeature>> byStep = b.getGenerationSettings().features();
             List<IndexedFeature> found = null;

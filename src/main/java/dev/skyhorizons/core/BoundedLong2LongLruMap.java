@@ -21,9 +21,13 @@ public final class BoundedLong2LongLruMap {
         this.maxEntries = maxEntries;
     }
 
-    /** Looks up {@code key} without updating LRU order. */
+    /** Looks up {@code key} without updating LRU order; skips hashing when empty. */
     public long peek(long key) {
-        return map.get(key);
+        return map.isEmpty() ? map.defaultReturnValue() : map.get(key);
+    }
+
+    public boolean isEmpty() {
+        return map.isEmpty();
     }
 
     /** Looks up {@code key} and promotes it to most-recently-used if present. */

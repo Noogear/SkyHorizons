@@ -10,6 +10,7 @@ import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import net.minecraft.network.VarInt;
 
+import java.nio.ByteBuffer;
 import java.util.zip.CRC32C;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
@@ -17,9 +18,12 @@ import java.util.zip.Inflater;
 
 /**
  * Unified wire framing, Velocity/JDK Zlib compression, decompression, and hardware CRC32C fingerprinting.
+ * Reuses a single thread-local compression output scratch buffer to avoid per-chunk Netty pool churn.
  */
 public final class WireCompressor {
     private static final long FINGERPRINT_LEN_MIX = 0x9E3779B9L;
+    private static final int SCRATCH_INIT_CAP = 32768;
+    private static final int SCRATCH_MAX_CAP = 2_200_000;
 
     private static final class ThreadEncoders {
         final CRC32C crc32c = new CRC32C();
@@ -28,6 +32,8 @@ public final class WireCompressor {
         VelocityCompressor velocity;
         boolean velocityDisabled;
         Deflater deflater;
+        ByteBuf directOut;
+        ByteBuf heapOut;
 
         VelocityCompressor velocityFor(int level) {
             if (velocityDisabled) return null;
@@ -41,6 +47,36 @@ public final class WireCompressor {
                 velocityDisabled = true;
                 return null;
             }
+        }
+
+        ByteBuf borrowNativeOut(VelocityCompressor comp, int minCap) {
+            boolean wantDirect = comp.preferredBufferType() == BufferPreference.DIRECT_REQUIRED
+                || comp.preferredBufferType() == BufferPreference.DIRECT_PREFERRED;
+            return wantDirect ? borrowDirectOut(minCap) : borrowHeapOut(minCap);
+        }
+
+        ByteBuf borrowDirectOut(int minCap) {
+            ByteBuf buf = directOut;
+            if (buf == null || buf.refCnt() == 0) {
+                buf = PooledByteBufAllocator.DEFAULT.directBuffer(Math.max(SCRATCH_INIT_CAP, minCap), SCRATCH_MAX_CAP);
+                directOut = buf;
+            } else {
+                buf.clear();
+                if (buf.capacity() < minCap) buf.ensureWritable(minCap);
+            }
+            return buf;
+        }
+
+        ByteBuf borrowHeapOut(int minCap) {
+            ByteBuf buf = heapOut;
+            if (buf == null || buf.refCnt() == 0) {
+                buf = PooledByteBufAllocator.DEFAULT.heapBuffer(Math.max(SCRATCH_INIT_CAP, minCap), SCRATCH_MAX_CAP);
+                heapOut = buf;
+            } else {
+                buf.clear();
+                if (buf.capacity() < minCap) buf.ensureWritable(minCap);
+            }
+            return buf;
         }
 
         Deflater deflaterFor(int level) {
@@ -61,6 +97,8 @@ public final class WireCompressor {
         void closeAll() {
             closeVelocity();
             if (deflater != null) { try { deflater.end(); } catch (RuntimeException ignored) {} deflater = null; }
+            if (directOut != null && directOut.refCnt() > 0) { directOut.release(); directOut = null; }
+            if (heapOut != null && heapOut.refCnt() > 0) { heapOut.release(); heapOut = null; }
         }
     }
 
@@ -90,13 +128,19 @@ public final class WireCompressor {
         return i < framed.length ? i + 1 : 0;
     }
 
-    private static byte[] frameBuffer(ByteBuf dst) {
-        int bodyLen = dst.readableBytes();
-        int prefixLen = VarInt.getByteSize(bodyLen);
-        byte[] result = new byte[prefixLen + bodyLen];
-        writeVarInt(result, bodyLen);
-        dst.readBytes(result, prefixLen, bodyLen);
-        return result;
+    public static int varIntPrefixLength(ByteBuffer framed) {
+        int lim = framed.limit();
+        int i = 0;
+        while (i < lim && (framed.get(i) & 0x80) != 0) i++;
+        return i < lim ? i + 1 : 0;
+    }
+
+    private static void writeVarInt(ByteBuffer dst, int value) {
+        while ((value & ~0x7F) != 0) {
+            dst.put((byte) ((value & 0x7F) | 0x80));
+            value >>>= 7;
+        }
+        dst.put((byte) value);
     }
 
     public static long fingerprint(ByteBuf data) {
@@ -127,6 +171,43 @@ public final class WireCompressor {
         return alloc.heapBuffer(initialCapacity, maxCapacity);
     }
 
+    /** Single shared compression core writing {@code VarInt(uncompressedSize) + deflatedBytes} into thread-local scratch. */
+    private static ByteBuf deflateToScratch(ByteBuf data, int size, int level) {
+        ThreadEncoders enc = POOL.get();
+        VelocityCompressor nativeComp = enc.velocityFor(level);
+        if (nativeComp != null) {
+            ByteBuf dst = enc.borrowNativeOut(nativeComp, size + 16);
+            int savedReader = data.readerIndex();
+            BufferPreference pref = nativeComp.preferredBufferType();
+            boolean compatible = data.nioBufferCount() == 1 && (pref == BufferPreference.DIRECT_REQUIRED
+                ? data.hasMemoryAddress()
+                : (pref == BufferPreference.HEAP_REQUIRED ? data.hasArray() : (data.hasMemoryAddress() || data.hasArray())));
+            ByteBuf src = compatible ? data : MoreByteBufUtils.ensureCompatible(PooledByteBufAllocator.DEFAULT, nativeComp, data.slice());
+            try {
+                VarInt.write(dst, size);
+                nativeComp.deflate(src, dst);
+                return dst;
+            } catch (DataFormatException | RuntimeException | LinkageError ignored) {
+                enc.velocityDisabled = true;
+            } finally {
+                if (compatible) data.readerIndex(savedReader);
+                else src.release();
+            }
+        }
+
+        ByteBuf dst = enc.borrowHeapOut((size >>> 1) + 64);
+        VarInt.write(dst, size);
+        Deflater zlib = enc.deflaterFor(level);
+        zlib.setInput(data.nioBuffer());
+        zlib.finish();
+        byte[] block = enc.deflateScratch;
+        while (!zlib.finished()) {
+            int written = zlib.deflate(block);
+            if (written > 0) dst.writeBytes(block, 0, written);
+        }
+        return dst;
+    }
+
     public static byte[] encodeWire(ByteBuf data, int threshold, int level) {
         int size = data.readableBytes();
         if (threshold < 0) {
@@ -144,41 +225,46 @@ public final class WireCompressor {
             data.getBytes(data.readerIndex(), result, prefixLen + 1, size);
             return result;
         }
+        ByteBuf body = deflateToScratch(data, size, level);
+        int bodyLen = body.readableBytes();
+        int prefixLen = VarInt.getByteSize(bodyLen);
+        byte[] result = new byte[prefixLen + bodyLen];
+        writeVarInt(result, bodyLen);
+        body.getBytes(body.readerIndex(), result, prefixLen, bodyLen);
+        return result;
+    }
 
-        ThreadEncoders enc = POOL.get();
-        VelocityCompressor nativeComp = enc.velocityFor(level);
-        if (nativeComp != null) {
-            var alloc = PooledByteBufAllocator.DEFAULT;
-            ByteBuf src = null, dst = null;
-            try {
-                src = MoreByteBufUtils.ensureCompatible(alloc, nativeComp, data.slice());
-                dst = MoreByteBufUtils.preferredBuffer(alloc, nativeComp, size + 16);
-                VarInt.write(dst, size);
-                nativeComp.deflate(src, dst);
-                return frameBuffer(dst);
-            } catch (DataFormatException | RuntimeException | LinkageError ignored) {
-                enc.velocityDisabled = true;
-            } finally {
-                if (src != null) src.release();
-                if (dst != null) dst.release();
-            }
+    /**
+     * Encodes directly into an immutable off-heap {@link ByteBuffer} for zero-copy Netty writes
+     * on unencrypted channels (e.g. Velocity/Bungee proxy backends), sharing the unified zero-alloc deflate scratch.
+     */
+    public static ByteBuffer encodeWireDirect(ByteBuf data, int threshold, int level) {
+        int size = data.readableBytes();
+        if (threshold < 0) {
+            int prefixLen = VarInt.getByteSize(size);
+            ByteBuffer raw = ByteBuffer.allocateDirect(prefixLen + size);
+            writeVarInt(raw, size);
+            raw.put(data.nioBuffer());
+            raw.flip();
+            return raw.asReadOnlyBuffer();
         }
-
-        ByteBuf dst = PooledByteBufAllocator.DEFAULT.heapBuffer(size / 2 + 64);
-        try {
-            VarInt.write(dst, size);
-            Deflater zlib = enc.deflaterFor(level);
-            zlib.setInput(data.nioBuffer());
-            zlib.finish();
-            byte[] block = enc.deflateScratch;
-            while (!zlib.finished()) {
-                int written = zlib.deflate(block);
-                if (written > 0) dst.writeBytes(block, 0, written);
-            }
-            return frameBuffer(dst);
-        } finally {
-            dst.release();
+        if (size < threshold) {
+            int bodyLen = size + 1, prefixLen = VarInt.getByteSize(bodyLen);
+            ByteBuffer result = ByteBuffer.allocateDirect(prefixLen + bodyLen);
+            writeVarInt(result, bodyLen);
+            result.put((byte) 0);
+            result.put(data.nioBuffer());
+            result.flip();
+            return result.asReadOnlyBuffer();
         }
+        ByteBuf body = deflateToScratch(data, size, level);
+        int bodyLen = body.readableBytes();
+        int prefixLen = VarInt.getByteSize(bodyLen);
+        ByteBuffer result = ByteBuffer.allocateDirect(prefixLen + bodyLen);
+        writeVarInt(result, bodyLen);
+        result.put(body.nioBuffer());
+        result.flip();
+        return result.asReadOnlyBuffer();
     }
 
     public static byte[] decodeWirePayload(byte[] wire, int offset, int threshold, int idLength) {

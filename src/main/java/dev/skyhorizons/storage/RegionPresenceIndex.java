@@ -181,6 +181,12 @@ public final class RegionPresenceIndex {
         return e != null && e.probing;
     }
 
+    /** Checks only recent in-memory explicit observations without triggering disk probing. */
+    public synchronized ChunkStore.Presence peekObserved(int cx, int cz, long now) {
+        Entry e = entries.peek(ChunkKeys.regionKey(cx, cz));
+        return e != null ? e.observed(cx, cz, now) : ChunkStore.Presence.UNKNOWN;
+    }
+
     public synchronized ChunkStore.Presence get(int cx, int cz, long now) {
         Entry e = entry(cx, cz);
         ChunkStore.Presence obs = e.observed(cx, cz, now);

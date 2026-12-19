@@ -85,6 +85,7 @@ public final class ChunkBorderIndex {
     private final ShardedLongCache<BorderSummary> summaries = new ShardedLongCache<>(MAX_SUMMARIES);
     private final ExpiringLongMap<SpilloverEntry> spillovers = new ExpiringLongMap<>(
         64, MAX_SPILLOVER_CHUNKS, 10_000_000_000L, e -> e.expiresAtNs);
+    private volatile boolean anySynthLightHalo;
 
     private BorderSummary get(int cx, int cz) {
         return summaries.get(ChunkKeys.pack(cx, cz));
@@ -113,8 +114,37 @@ public final class ChunkBorderIndex {
     }
 
     public List<SpillBlock> takeSpillover(int cx, int cz) {
+        if (spillovers.isEmpty()) return null;
         SpilloverEntry entry = spillovers.take(ChunkKeys.pack(cx, cz), System.nanoTime());
         return entry != null && !entry.blocks.isEmpty() ? entry.blocks : null;
+    }
+
+    /**
+     * Lightweight neighbor light-halo check for {@link FlatColumnarCompiler}:
+     * performs 4 lock-free {@code getFullChunkIfLoaded} probes and completely skips all 4
+     * {@link ShardedLongCache} shard locks whenever no synthetic chunk in this world has emitted block light.
+     */
+    public boolean probeLightNeighborsFast(ServerLevel level, int cx, int cz, SynthScratch sc) {
+        boolean hasLight = false;
+        boolean checkSynth = anySynthLightHalo;
+        for (int dir = 0; dir < 4; dir++) {
+            int nx = dir == DIR_W ? cx - 1 : (dir == DIR_E ? cx + 1 : cx);
+            int nz = dir == DIR_N ? cz - 1 : (dir == DIR_S ? cz + 1 : cz);
+            LevelChunk real = NmsBridge.INSTANCE.getFullChunkIfLoaded(level, nx, nz);
+            sc.realNeighbors[dir] = real;
+            if (real != null) {
+                sc.synthNeighbors[dir] = null;
+                hasLight = true;
+            } else if (checkSynth) {
+                BorderSummary s = get(nx, nz);
+                sc.synthNeighbors[dir] = s;
+                if (s != null && s.hasLightHalo()) hasLight = true;
+            } else {
+                sc.synthNeighbors[dir] = null;
+            }
+        }
+        sc.neighborHasLightHalo = hasLight;
+        return hasLight;
     }
 
     /**
@@ -204,18 +234,28 @@ public final class ChunkBorderIndex {
         int cx, int cz, ChunkFrameEncoder.Snapshot snap, int sectionCount,
         int minSurfaceY, int maxSurfaceY, int collapseBelowSec, Holder<Biome> uniformBiome
     ) {
+        publishChunk(cx, cz, snap.block, sectionCount, minSurfaceY, maxSurfaceY, collapseBelowSec, uniformBiome);
+    }
+
+    public void publishChunk(
+        int cx, int cz, DataLayer[] blockLayers, int sectionCount,
+        int minSurfaceY, int maxSurfaceY, int collapseBelowSec, Holder<Biome> uniformBiome
+    ) {
         int[] lN = null, lS = null, lW = null, lE = null;
         boolean anyBlockLight = false;
-        for (int si = 0; si < sectionCount; si++) {
-            if (snap.block[si + 1] != null) { anyBlockLight = true; break; }
+        if (blockLayers != null) {
+            for (int si = 0; si < sectionCount; si++) {
+                if (blockLayers[si + 1] != null) { anyBlockLight = true; break; }
+            }
         }
         if (anyBlockLight) {
-            lN = extractFaceHalo(snap.block, sectionCount, true, 0);
-            lS = extractFaceHalo(snap.block, sectionCount, true, 15);
-            lW = extractFaceHalo(snap.block, sectionCount, false, 0);
-            lE = extractFaceHalo(snap.block, sectionCount, false, 15);
+            lN = extractFaceHalo(blockLayers, sectionCount, true, 0);
+            lS = extractFaceHalo(blockLayers, sectionCount, true, 15);
+            lW = extractFaceHalo(blockLayers, sectionCount, false, 0);
+            lE = extractFaceHalo(blockLayers, sectionCount, false, 15);
         }
         boolean hasHalo = lN != null || lS != null || lW != null || lE != null;
+        if (hasHalo && !anySynthLightHalo) anySynthLightHalo = true;
         long meta = (minSurfaceY & 0xFFFFL)
             | ((maxSurfaceY & 0xFFFFL) << 16)
             | ((collapseBelowSec & 0xFFL) << 32)

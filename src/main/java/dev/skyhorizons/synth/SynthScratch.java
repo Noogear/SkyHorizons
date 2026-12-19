@@ -3,6 +3,7 @@ package dev.skyhorizons.synth;
 import dev.skyhorizons.codec.ChunkFrameEncoder;
 import dev.skyhorizons.core.ScratchPool;
 import dev.skyhorizons.nms.IsolatedGenWorld;
+import dev.skyhorizons.nms.MacroDensitySampler;
 import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
@@ -146,6 +147,7 @@ public final class SynthScratch {
     public int uniqueBiomeCount;
     public List<StructureStart> affectingStarts;
     public UndergroundWavefront.Hint ugHint;
+    public MacroDensitySampler.TileData macroTile;
 
     private final SnapshotBuffers defaultBuffers = new SnapshotBuffers();
     private SnapshotBuffers activeBuffers = defaultBuffers;
@@ -191,6 +193,7 @@ public final class SynthScratch {
         neighborsProbed = false;
         neighborUniformBiome = null;
         hasTerrainSurfaceBounds = false;
+        macroTile = null;
         pooledGenWorld.unbind();
         for (int i = 0; i < 4; i++) {
             realNeighbors[i] = null;

@@ -33,10 +33,15 @@ public final class DirtyThrottle {
     }
 
     private final Config config;
-    private final BoundedLongLruMap<State> states = new BoundedLongLruMap<>(MAX_ENTRIES);
+    private final BoundedLongLruMap<State> states;
 
     public DirtyThrottle(Config config) {
+        this(config, MAX_ENTRIES);
+    }
+
+    public DirtyThrottle(Config config, int maxEntries) {
         this.config = config;
+        this.states = new BoundedLongLruMap<>(Math.max(16, maxEntries));
     }
 
     public long onDirty(long pos, long now) {
