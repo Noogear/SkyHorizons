@@ -71,8 +71,12 @@ import org.bukkit.generator.BiomeProvider;
 import org.bukkit.generator.WorldInfo;
 import org.spigotmc.SpigotConfig;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -86,6 +90,8 @@ import java.util.function.IntBinaryOperator;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.zip.Deflater;
+
+import static java.lang.invoke.MethodType.methodType;
 
 /**
  * Unified per-version NMS bridge: exactly one concrete subclass ({@code v26_1} or {@code v26_3})
@@ -129,6 +135,15 @@ public abstract class NmsBridge {
     @FunctionalInterface
     public interface QuartBiomeLookup {
         Holder<Biome> getNoiseBiome(int qx, int qy, int qz);
+    }
+
+    @FunctionalInterface
+    public interface RegionStorageProbe {
+        /**
+         * Zero-IO memory probe against Moonrise's loaded region cache.
+         * Returns {@code +1} if present, {@code -1} if absent, or {@code 0} if region is not loaded.
+         */
+        int probe(int cx, int cz);
     }
 
     private static NmsBridge load() {
@@ -416,35 +431,126 @@ public abstract class NmsBridge {
     }
 
     /**
-     * Resolves Moonrise's standard Anvil {@link RegionFileStorage} ONCE at store init.
-     * Returns {@code null} on non-standard storage (e.g. Leaf {@code .linear} / {@code .b_linear})
-     * so hot-path {@link #probeStandardRegionStorage} has zero class/controller checks and zero {@code ChunkPos} allocation.
+     * Binds a zero-IO region probe ONCE at store init, selecting the fastest compatible strategy:
+     * <ul>
+     *   <li>Standard Paper/Folia ({@code RegionFileStorage} + {@code RegionFile} return descriptor):
+     *       direct typed {@code invokeinterface} + {@code IntBuffer} VarHandle with zero reflection and zero allocation.</li>
+     *   <li>Linear / {@code AbstractRegionFile} forks (e.g. Leaf/Luminol/DivineMC changing the return type of
+     *       {@code moonrise$getRegionFileIfLoaded(int, int)}): bound {@link MethodHandle} avoiding
+     *       {@link NoSuchMethodError}, using {@code REGION_OFFSETS} for {@link RegionFile} and {@code hasChunk} otherwise.</li>
+     * </ul>
      */
-    public ChunkSystemRegionFileStorage resolveStandardRegionStorage(ServerLevel level) {
+    public RegionStorageProbe resolveRegionStorageProbe(ServerLevel level) {
         try {
             var controller = level.moonrise$getChunkDataController();
             if (controller == null) return null;
-            RegionFileStorage storage = controller.getCache();
-            return (storage != null && storage.getClass() == RegionFileStorage.class)
-                ? (ChunkSystemRegionFileStorage) storage
-                : null;
-        } catch (RuntimeException | LinkageError ignored) {
+            Object storage;
+            try {
+                storage = controller.getCache();
+            } catch (LinkageError e) {
+                Method getCache = findPublicMethod(controller.getClass(), "getCache", null);
+                if (getCache == null) return null;
+                storage = getCache.invoke(controller);
+            }
+            return bindRegionStorageProbe(storage);
+        } catch (Throwable ignored) {
             return null;
         }
     }
 
-    /**
-     * Zero-IO, zero-allocation memory probe against a pre-resolved standard {@link RegionFileStorage}.
-     * Returns {@code +1} if present, {@code -1} if absent, or {@code 0} if region is not loaded in Moonrise.
-     */
-    public static int probeStandardRegionStorage(ChunkSystemRegionFileStorage storage, int cx, int cz) {
-        if (storage.moonrise$doesRegionFileNotExistNoIO(cx, cz)) return -1;
-        RegionFile rf = storage.moonrise$getRegionFileIfLoaded(cx, cz);
-        if (rf == null) return 0;
-        if (REGION_OFFSETS != null) {
-            return ((IntBuffer) REGION_OFFSETS.get(rf)).get((cx & 31) | ((cz & 31) << 5)) != 0 ? 1 : -1;
+    static RegionStorageProbe bindRegionStorageProbe(Object storage) {
+        if (storage == null) return null;
+        try {
+            Class<?> storageClass = storage.getClass();
+            Method noIoMethod = findPublicMethod(storageClass, "moonrise$doesRegionFileNotExistNoIO", boolean.class, int.class, int.class);
+            Method loadedMethod = findPublicMethod(storageClass, "moonrise$getRegionFileIfLoaded", null, int.class, int.class);
+            if (loadedMethod == null) return null;
+
+            // Only link StandardAnvil*Probe when the exact ChunkSystemRegionFileStorage interface descriptors match,
+            // guaranteeing forks that widen moonrise$getRegionFileIfLoaded to AbstractRegionFile/IRegionFile never throw NoSuchMethodError.
+            if (storage instanceof ChunkSystemRegionFileStorage cs
+                && storageClass == RegionFileStorage.class
+                && noIoMethod != null
+                && ChunkSystemRegionFileStorage.class.getMethod("moonrise$doesRegionFileNotExistNoIO", int.class, int.class).getReturnType() == boolean.class
+                && ChunkSystemRegionFileStorage.class.getMethod("moonrise$getRegionFileIfLoaded", int.class, int.class).getReturnType() == RegionFile.class) {
+                return REGION_OFFSETS != null
+                    ? new StandardAnvilOffsetsProbe(cs)
+                    : new StandardAnvilHasChunkProbe(cs);
+            }
+
+            var lookup = MethodHandles.publicLookup();
+            MethodHandle noIo = noIoMethod == null ? null
+                : lookup.unreflect(noIoMethod).bindTo(storage).asType(methodType(boolean.class, int.class, int.class));
+            MethodHandle getLoaded = lookup.unreflect(loadedMethod).bindTo(storage).asType(methodType(Object.class, int.class, int.class));
+            Class<?> rfType = loadedMethod.getReturnType();
+            Method hasChunkMethod = findPublicMethod(rfType, "hasChunk", boolean.class, ChunkPos.class);
+            if (hasChunkMethod == null) hasChunkMethod = findPublicMethod(rfType, "doesChunkExist", boolean.class, ChunkPos.class);
+            MethodHandle hasChunk = hasChunkMethod == null ? null
+                : lookup.unreflect(hasChunkMethod).asType(methodType(boolean.class, Object.class, ChunkPos.class));
+            if (hasChunk == null && REGION_OFFSETS == null) return null;
+            return new DynamicRegionProbe(noIo, getLoaded, hasChunk);
+        } catch (Throwable ignored) {
+            return null;
         }
-        return rf.hasChunk(new ChunkPos(cx, cz)) ? 1 : -1;
+    }
+
+    private static Method findPublicMethod(Class<?> type, String name, Class<?> expectedReturn, Class<?>... params) {
+        if (Modifier.isPublic(type.getModifiers())) {
+            try {
+                Method m = type.getMethod(name, params);
+                if (Modifier.isPublic(m.getDeclaringClass().getModifiers())
+                    && (expectedReturn == null || m.getReturnType() == expectedReturn)) {
+                    return m;
+                }
+            } catch (NoSuchMethodException ignored) {}
+        }
+        for (Class<?> cur = type; cur != null; cur = cur.getSuperclass()) {
+            for (Class<?> iface : cur.getInterfaces()) {
+                Method found = findPublicMethod(iface, name, expectedReturn, params);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private record StandardAnvilOffsetsProbe(ChunkSystemRegionFileStorage storage) implements RegionStorageProbe {
+        @Override
+        public int probe(int cx, int cz) {
+            if (storage.moonrise$doesRegionFileNotExistNoIO(cx, cz)) return -1;
+            RegionFile rf = storage.moonrise$getRegionFileIfLoaded(cx, cz);
+            return rf == null ? 0 : (((IntBuffer) REGION_OFFSETS.get(rf)).get((cx & 31) | ((cz & 31) << 5)) != 0 ? 1 : -1);
+        }
+    }
+
+    private record StandardAnvilHasChunkProbe(ChunkSystemRegionFileStorage storage) implements RegionStorageProbe {
+        @Override
+        public int probe(int cx, int cz) {
+            if (storage.moonrise$doesRegionFileNotExistNoIO(cx, cz)) return -1;
+            RegionFile rf = storage.moonrise$getRegionFileIfLoaded(cx, cz);
+            return rf == null ? 0 : (rf.hasChunk(new ChunkPos(cx, cz)) ? 1 : -1);
+        }
+    }
+
+    private record DynamicRegionProbe(
+        MethodHandle noIo, MethodHandle getLoaded, MethodHandle hasChunk
+    ) implements RegionStorageProbe {
+        @Override
+        public int probe(int cx, int cz) {
+            try {
+                if (noIo != null && (boolean) noIo.invokeExact(cx, cz)) return -1;
+                Object rf = getLoaded.invokeExact(cx, cz);
+                if (rf == null) return 0;
+                if (REGION_OFFSETS != null && rf instanceof RegionFile) {
+                    return ((IntBuffer) REGION_OFFSETS.get(rf)).get((cx & 31) | ((cz & 31) << 5)) != 0 ? 1 : -1;
+                }
+                if (hasChunk != null) {
+                    return (boolean) hasChunk.invokeExact(rf, new ChunkPos(cx, cz)) ? 1 : -1;
+                }
+                return 0;
+            } catch (Throwable ignored) {
+                return 0;
+            }
+        }
     }
 
     public void scheduleLightLoad(ServerLevel level, int cx, int cz, Consumer<ChunkAccess> callback) {

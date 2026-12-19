@@ -1,6 +1,5 @@
 package dev.skyhorizons.storage;
 
-import ca.spottedleaf.moonrise.patches.chunk_system.io.ChunkSystemRegionFileStorage;
 import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
@@ -19,20 +18,20 @@ import java.util.function.LongConsumer;
 public final class AnvilChunkStore implements ChunkStore {
     private final ServerLevel level;
     private final RegionPresenceIndex presenceIndex;
-    private final ChunkSystemRegionFileStorage fastStorage;
+    private final NmsBridge.RegionStorageProbe fastProbe;
 
     public AnvilChunkStore(ServerLevel level, Path regionDir, Executor io, LongConsumer onNewlySaved) {
         this.level = level;
         this.presenceIndex = new RegionPresenceIndex(regionDir, io, onNewlySaved);
-        this.fastStorage = NmsBridge.INSTANCE.resolveStandardRegionStorage(level);
+        this.fastProbe = NmsBridge.INSTANCE.resolveRegionStorageProbe(level);
     }
 
     @Override
     public Presence presence(int cx, int cz, long nowNs) {
         Presence obs = presenceIndex.peekObserved(cx, cz, nowNs);
         if (obs != Presence.UNKNOWN) return obs;
-        if (fastStorage != null) {
-            int probe = NmsBridge.probeStandardRegionStorage(fastStorage, cx, cz);
+        if (fastProbe != null) {
+            int probe = fastProbe.probe(cx, cz);
             if (probe != 0) return probe > 0 ? Presence.PRESENT : Presence.ABSENT;
         }
         return presenceIndex.get(cx, cz, nowNs);
