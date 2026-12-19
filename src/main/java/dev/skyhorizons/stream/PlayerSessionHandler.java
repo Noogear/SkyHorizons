@@ -308,6 +308,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
                 if (advertised != radius) {
                     ctx.writeAndFlush(new ClientboundSetChunkCacheRadiusPacket(radius));
                     advertised = radius;
+                    if (ctx.isRemoved()) return;
                 }
                 streamer.tick(ctx, src, cx, cz, target, nativeRadius, underground, moveDx, moveDz, observer);
             }

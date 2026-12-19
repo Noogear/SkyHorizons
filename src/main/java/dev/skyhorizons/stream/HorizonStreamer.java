@@ -11,6 +11,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -35,16 +36,17 @@ public final class HorizonStreamer {
     private static final int MAX_INCREMENTAL_STEP = 4;
     private static final int MAX_ADAPTIVE_REAL_PER_TICK = 32;
 
-    private static final int MODE_FALLBACK = 0;
-    private static final int MODE_ZERO_COPY_PREFRAMED = 1;
-    private static final int MODE_COALESCED_PREFRAMED = 2;
-    private static final int MODE_DIRECT_UNFRAMED = 3;
+    static final int MODE_FALLBACK = 0;
+    static final int MODE_ZERO_COPY_PREFRAMED = 1;
+    static final int MODE_COALESCED_PREFRAMED = 2;
+    static final int MODE_DIRECT_UNFRAMED = 3;
 
     private final SharedDeps deps;
     private final TokenBucket personal;
     private int claimedGlobal;
     private boolean drainSawAir;
-    private boolean fastDraining;
+    boolean draining;
+    private int resetGeneration;
     private float clientDesiredChunksPerTick = Float.NaN;
 
     final LinkPacer link = new LinkPacer();
@@ -90,45 +92,58 @@ public final class HorizonStreamer {
 
     /** Event-driven drain invoked immediately on Pong ack or channel writability recovery. */
     void fastDrain(ChannelHandlerContext ctx) {
-        if (fastDraining || ctx == null || ctx.isRemoved() || !ctx.channel().isWritable()) return;
+        if (draining || ctx == null || ctx.isRemoved() || !ctx.channel().isWritable()) return;
         WorldChunkService src = source;
         if (src == null || src.closed || view.queue.isEmpty()) return;
         long now = System.nanoTime();
         link.tick(now);
         if (!link.allows(now)) return;
-        fastDraining = true;
+        draining = true;
         try {
             PluginConfig cfg = deps.config().get();
+            int gen = resetGeneration;
             boolean needsFlush = drainAvailable(ctx, src, cfg, effectiveRealBudget(cfg), now, now + (MAX_TICK_NANOS >>> 1));
+            if (resetGeneration != gen) return;
             if (link.shouldProbe(now)) {
                 ctx.write(new ClientboundPingPacket(link.startProbe(now)));
                 needsFlush = true;
+                if (resetGeneration != gen) return;
             }
-            if (needsFlush) ctx.flush();
+            if (needsFlush) {
+                ctx.flush();
+                if (resetGeneration != gen) return;
+            }
             int curSent = view.sent.size(), curQueue = view.queue.size() + pending.size();
             if (curSent != statSent) statSent = curSent;
             if (curQueue != statQueue) statQueue = curQueue;
         } finally {
-            fastDraining = false;
+            draining = false;
         }
     }
 
     private boolean drainAvailable(
         ChannelHandlerContext ctx, WorldChunkService src, PluginConfig cfg, int realBudget, long now, long deadline
     ) {
-        var target = direct == null ? null : direct.target(src.encoder.emptyFrame.threshold());
+        var encoder = src.encoder;
+        int threshold = encoder.emptyFrame.threshold();
+        var target = direct == null ? null : direct.target(threshold);
         boolean preframed = target != null && direct.isPreframed();
         boolean encrypted = target == null || direct.isEncrypted();
         int mode = target == null ? MODE_FALLBACK
             : !preframed ? MODE_DIRECT_UNFRAMED
             : encrypted ? MODE_COALESCED_PREFRAMED
             : MODE_ZERO_COPY_PREFRAMED;
+        boolean raw = threshold < 0;
+        var registryAccess = mode == MODE_FALLBACK ? encoder.registryAccess() : null;
 
+        int gen = resetGeneration;
         drainSawAir = false;
-        int sentReal = drainReal(ctx, target, mode, encrypted, realBudget, now, deadline);
+        int sentReal = drainReal(ctx, target, mode, encrypted, raw, registryAccess, realBudget, now, deadline);
         boolean flushed = sentReal > 0;
+        if (resetGeneration != gen || source != src) return flushed;
         if (drainSawAir && sentReal >= 0 && link.allows(now)) {
-            if (drainAir(ctx, target, mode, preframed, encrypted, cfg.air(), now, deadline) > 0) {
+            byte[] forgetPrefix = preframed ? encoder.forgetFramedPrefix : encoder.forgetPrefix;
+            if (drainAir(ctx, target, mode, preframed, raw, registryAccess, forgetPrefix, cfg.air(), now, deadline) > 0) {
                 flushed = true;
             }
         }
@@ -178,15 +193,15 @@ public final class HorizonStreamer {
     }
 
     void reset(ChannelHandlerContext ctx, boolean dimension) {
+        resetGeneration++;
         var world = source;
         if (world != null) world.unwatch(view);
+        LongArrayList toUnload = null;
         if (!dimension) {
             if (claimedGlobal > 0) { deps.globalBucket().refund(claimedGlobal); claimedGlobal = 0; }
             if (!view.sent.isEmpty()) {
-                unloadScratch.clear();
-                view.drainAllSent(unloadScratch);
-                unloadPositions(ctx, world, unloadScratch);
-                clearUnloadScratch();
+                toUnload = new LongArrayList(view.sent.size());
+                view.drainAllSent(toUnload);
             }
         }
         view.reset(dimension);
@@ -196,8 +211,10 @@ public final class HorizonStreamer {
         originX = originZ = cursor = pullCounter = statSent = statQueue = statRefresh = 0;
         lastUnderground = false;
         pending.clear();
-        clearUnloadScratch();
         sleepUntil = 0;
+        if (toUnload != null && !toUnload.isEmpty()) {
+            unloadPositions(ctx, world, toUnload);
+        }
     }
 
     int statSent() { return statSent; }
@@ -222,6 +239,7 @@ public final class HorizonStreamer {
 
     void tick(ChannelHandlerContext ctx, WorldChunkService world, int x, int z,
               int distance, int vanilla, boolean deepUnderground, double moveDx, double moveDz, PacketObserver observer) {
+        if (draining || ctx.isRemoved()) return;
         boolean resurfaced = lastUnderground && !deepUnderground;
         lastX = x; lastZ = z; lastDistance = distance; lastVanilla = vanilla; lastUnderground = deepUnderground;
         if (world == null || world.closed || distance <= vanilla) {
@@ -230,116 +248,146 @@ public final class HorizonStreamer {
             return;
         }
 
-        boolean needsFlush = false;
-        if (source != world || x != view.x || z != view.z || distance != view.radius || vanilla != view.inner) {
-            boolean worldChanged = source != world;
-            int oldX = view.x, oldZ = view.z, oldRadius = view.radius, oldRetain = view.retainRadius, oldVanilla = view.inner;
-            int maxStep = Math.max(Math.abs(x - oldX), Math.abs(z - oldZ));
-            boolean incremental = source != null && !worldChanged && distance == oldRadius && vanilla == oldVanilla
-                && maxStep > 0 && maxStep <= MAX_INCREMENTAL_STEP;
+        boolean flushAfterReturn = false;
+        draining = true;
+        try {
+            int gen = resetGeneration;
+            boolean needsFlush = false;
+            if (source != world || x != view.x || z != view.z || distance != view.radius || vanilla != view.inner) {
+                boolean worldChanged = source != world;
+                int oldX = view.x, oldZ = view.z, oldRadius = view.radius, oldRetain = view.retainRadius, oldVanilla = view.inner;
+                int maxStep = Math.max(Math.abs(x - oldX), Math.abs(z - oldZ));
+                boolean incremental = source != null && !worldChanged && distance == oldRadius && vanilla == oldVanilla
+                    && maxStep > 0 && maxStep <= MAX_INCREMENTAL_STEP;
 
-            if (worldChanged && source != null) reset(ctx, true);
-            view.move(x, z, distance, vanilla);
-            if (source == null) world.watch(view);
-            source = world;
+                if (worldChanged && source != null) {
+                    reset(ctx, true);
+                    gen = resetGeneration;
+                }
+                view.move(x, z, distance, vanilla);
+                if (source == null) world.watch(view);
+                source = world;
 
-            int retainRadius = distance + ChunkSpiral.UNLOAD_MARGIN;
-            if (incremental) {
-                applyIncrementalMove(oldX, oldZ, x, z, distance, retainRadius, oldRetain, vanilla, maxStep);
-            } else {
-                pending.clear();
-                view.pruneOutsideRetain(x, z, retainRadius, unloadScratch);
+                int retainRadius = distance + ChunkSpiral.UNLOAD_MARGIN;
+                if (incremental) {
+                    applyIncrementalMove(oldX, oldZ, x, z, distance, retainRadius, oldRetain, vanilla, maxStep);
+                } else {
+                    pending.clear();
+                    view.pruneOutsideRetain(x, z, retainRadius, unloadScratch);
+                    originX = x; originZ = z;
+                    order = ChunkSpiral.offsets(distance, ChunkSpiral.direction(moveDx, moveDz));
+                    cursor = ChunkSpiral.startCursor(order, vanilla);
+                }
+                if (!unloadScratch.isEmpty()) {
+                    try {
+                        unloadPositions(ctx, world, unloadScratch);
+                    } finally {
+                        clearUnloadScratch();
+                    }
+                    if (resetGeneration != gen) return;
+                    needsFlush = true;
+                    if (observer != null) {
+                        observer.onChunksUnloaded(ctx, chunkLoaded);
+                        if (resetGeneration != gen) return;
+                    }
+                }
+            } else if (resurfaced && order != null) {
+                // Player exited deep underground: sweep outward from vanilla border to fill any skipped outer rings.
                 originX = x; originZ = z;
-                order = ChunkSpiral.offsets(distance, ChunkSpiral.direction(moveDx, moveDz));
                 cursor = ChunkSpiral.startCursor(order, vanilla);
             }
-            if (!unloadScratch.isEmpty()) {
-                unloadPositions(ctx, world, unloadScratch);
-                clearUnloadScratch();
-                needsFlush = true;
-                if (observer != null) observer.onChunksUnloaded(ctx, chunkLoaded);
+
+            if (!ctx.channel().isWritable()) {
+                sleepUntil = 0;
+                flushAfterReturn = true;
+                return;
             }
-        } else if (resurfaced && order != null) {
-            // Player exited deep underground: sweep outward from vanilla border to fill any skipped outer rings.
-            originX = x; originZ = z;
-            cursor = ChunkSpiral.startCursor(order, vanilla);
-        }
 
-        if (!ctx.channel().isWritable()) { ctx.flush(); sleepUntil = 0; return; }
+            long now = System.nanoTime(), deadline = now + MAX_TICK_NANOS;
+            link.tick(now);
+            view.collect(now);
+            var queue = view.queue;
+            var refresh = view.refresh;
+            int end = order != null ? order.length : 0;
+            PluginConfig cfg = deps.config().get();
+            int realBudget = effectiveRealBudget(cfg);
+            int limit = Math.max(48, realBudget + cfg.air());
 
-        long now = System.nanoTime(), deadline = now + MAX_TICK_NANOS;
-        link.tick(now);
-        view.collect(now);
-        var queue = view.queue;
-        var refresh = view.refresh;
-        int end = order != null ? order.length : 0;
-        PluginConfig cfg = deps.config().get();
-        int realBudget = effectiveRealBudget(cfg);
-        int limit = Math.max(48, realBudget + cfg.air());
+            for (int refreshOps = 0; !refresh.isEmpty() && queue.size() < limit; refreshOps++) {
+                if ((refreshOps & 15) == 15 && System.nanoTime() - deadline >= 0) break;
+                long pos = refresh.firstLong();
+                var result = source.request(pos, now);
+                if (result == null) break;
+                queue.put(pos, result);
+                refresh.removeFirstLong();
+            }
 
-        for (int refreshOps = 0; !refresh.isEmpty() && queue.size() < limit; refreshOps++) {
-            if ((refreshOps & 15) == 15 && System.nanoTime() - deadline >= 0) break;
-            long pos = refresh.firstLong();
-            var result = source.request(pos, now);
-            if (result == null) break;
-            queue.put(pos, result);
-            refresh.removeFirstLong();
-        }
-
-        int reqRadius = effectiveRequestRadius(distance, vanilla, deepUnderground);
-        int originShift = Math.max(Math.abs(originX - x), Math.abs(originZ - z));
-        int maxOrderRing = deepUnderground ? (reqRadius + originShift) : Integer.MAX_VALUE;
-        boolean orderAtOrigin = originShift == 0;
-        boolean orderPaused = false;
-        for (int i = 0; i < 256 && queue.size() < limit; i++) {
-            if (i >= 32 && (i & 31) == 31 && System.nanoTime() - deadline >= 0) break;
-            boolean hasPending = !pending.isEmpty(), hasOrder = !orderPaused && cursor < end;
-            if (!hasPending && !hasOrder) break;
-            if (hasPending && (!hasOrder || (pullCounter++ & 3) != 3)) {
-                long pos = pending.firstLong();
-                int dx = ChunkKeys.x(pos) - x, dz = ChunkKeys.z(pos) - z;
-                if (ChunkSpiral.within(dx, dz, reqRadius) && !ChunkSpiral.inNativeRange(dx, dz, vanilla) && view.missing(pos)) {
-                    var result = source.request(pos, now);
-                    if (result == null) break;
-                    queue.put(pos, result);
-                }
-                pending.removeFirstLong();
-            } else {
-                long offset = order[cursor];
-                int ox = ChunkKeys.x(offset), oz = ChunkKeys.z(offset);
-                if (deepUnderground && Math.max(Math.abs(ox), Math.abs(oz)) > maxOrderRing) {
-                    orderPaused = true;
-                    continue;
-                }
-                int px = originX + ox, pz = originZ + oz;
-                int dx = px - x, dz = pz - z;
-                if ((orderAtOrigin && !deepUnderground || ChunkSpiral.within(dx, dz, reqRadius))
-                    && !ChunkSpiral.inNativeRange(dx, dz, vanilla)) {
-                    long pos = ChunkKeys.pack(px, pz);
-                    if (view.missing(pos)) {
+            int reqRadius = effectiveRequestRadius(distance, vanilla, deepUnderground);
+            int originShift = Math.max(Math.abs(originX - x), Math.abs(originZ - z));
+            int maxOrderRing = deepUnderground ? (reqRadius + originShift) : Integer.MAX_VALUE;
+            boolean orderAtOrigin = originShift == 0;
+            boolean orderPaused = false;
+            for (int i = 0; i < 256 && queue.size() < limit; i++) {
+                if (i >= 32 && (i & 31) == 31 && System.nanoTime() - deadline >= 0) break;
+                boolean hasPending = !pending.isEmpty(), hasOrder = !orderPaused && cursor < end;
+                if (!hasPending && !hasOrder) break;
+                if (hasPending && (!hasOrder || (pullCounter++ & 3) != 3)) {
+                    long pos = pending.firstLong();
+                    int dx = ChunkKeys.x(pos) - x, dz = ChunkKeys.z(pos) - z;
+                    if (ChunkSpiral.within(dx, dz, reqRadius) && !ChunkSpiral.inNativeRange(dx, dz, vanilla) && view.missing(pos)) {
                         var result = source.request(pos, now);
                         if (result == null) break;
                         queue.put(pos, result);
                     }
+                    pending.removeFirstLong();
+                } else {
+                    long offset = order[cursor];
+                    int ox = ChunkKeys.x(offset), oz = ChunkKeys.z(offset);
+                    if (deepUnderground && Math.max(Math.abs(ox), Math.abs(oz)) > maxOrderRing) {
+                        orderPaused = true;
+                        continue;
+                    }
+                    int px = originX + ox, pz = originZ + oz;
+                    int dx = px - x, dz = pz - z;
+                    if ((orderAtOrigin && !deepUnderground || ChunkSpiral.within(dx, dz, reqRadius))
+                        && !ChunkSpiral.inNativeRange(dx, dz, vanilla)) {
+                        long pos = ChunkKeys.pack(px, pz);
+                        if (view.missing(pos)) {
+                            var result = source.request(pos, now);
+                            if (result == null) break;
+                            queue.put(pos, result);
+                        }
+                    }
+                    cursor++;
                 }
-                cursor++;
             }
-        }
 
-        if (!queue.isEmpty() && link.allows(now)) {
-            if (drainAvailable(ctx, source, cfg, realBudget, now, deadline)) needsFlush = true;
-        }
-        if (link.shouldProbe(now)) { ctx.write(new ClientboundPingPacket(link.startProbe(now))); needsFlush = true; }
-        if (needsFlush) ctx.flush();
+            if (!queue.isEmpty() && link.allows(now)) {
+                if (drainAvailable(ctx, source, cfg, realBudget, now, deadline)) needsFlush = true;
+                if (resetGeneration != gen) return;
+            }
+            if (link.shouldProbe(now)) {
+                ctx.write(new ClientboundPingPacket(link.startProbe(now)));
+                needsFlush = true;
+                if (resetGeneration != gen) return;
+            }
+            if (needsFlush) {
+                ctx.flush();
+                if (resetGeneration != gen) return;
+            }
 
-        int curSent = view.sent.size(), curQueue = queue.size() + pending.size(), curRefresh = refresh.size();
-        if (curSent != statSent) statSent = curSent;
-        if (curQueue != statQueue) statQueue = curQueue;
-        if (curRefresh != statRefresh) statRefresh = curRefresh;
-        boolean orderDone = cursor >= end || orderPaused;
-        boolean idle = queue.isEmpty() && refresh.isEmpty() && pending.isEmpty() && orderDone
-            && link.outstanding() == 0 && !view.hasPendingEvents();
-        sleepUntil = idle ? view.nextDueNanos() : 0;
+            int curSent = view.sent.size(), curQueue = queue.size() + pending.size(), curRefresh = refresh.size();
+            if (curSent != statSent) statSent = curSent;
+            if (curQueue != statQueue) statQueue = curQueue;
+            if (curRefresh != statRefresh) statRefresh = curRefresh;
+            boolean orderDone = cursor >= end || orderPaused;
+            boolean idle = queue.isEmpty() && refresh.isEmpty() && pending.isEmpty() && orderDone
+                && link.outstanding() == 0 && !view.hasPendingEvents();
+            sleepUntil = idle ? view.nextDueNanos() : 0;
+        } finally {
+            draining = false;
+        }
+        if (flushAfterReturn) ctx.flush();
     }
 
     private void applyIncrementalMove(int oldX, int oldZ, int x, int z,
@@ -384,13 +432,12 @@ public final class HorizonStreamer {
      * Hot 95%+ send path for non-air (real & synthetic) chunks: zero air/unload branches,
      * loop-invariant send mode resolved once, zero-branch {@code ChunkFrame.framedLength()} sizing.
      */
-    private int drainReal(ChannelHandlerContext ctx, ChannelHandlerContext target, int mode,
-                          boolean encrypted, int remaining, long now, long deadline) {
+    int drainReal(ChannelHandlerContext ctx, ChannelHandlerContext target, int mode,
+                  boolean encrypted, boolean raw, RegistryAccess registryAccess,
+                  int remaining, long now, long deadline) {
         int sent = 0;
+        int gen = resetGeneration, epoch = view.queueEpoch;
         var channel = ctx.channel();
-        var encoder = source.encoder;
-        boolean raw = encoder.emptyFrame.threshold() < 0;
-        var registryAccess = mode == MODE_FALLBACK ? encoder.registryAccess() : null;
         ByteBuf batchBuf = null;
         boolean ok = false;
         try {
@@ -402,7 +449,12 @@ public final class HorizonStreamer {
                 if (!future.isDone()) continue;
                 var frame = future.isCompletedExceptionally() ? null : future.getNow(null);
                 long pos = entry.getLongKey();
-                if (frame == null) { view.schedule(pos, source.retryDeadline(pos, now)); it.remove(); continue; }
+                if (frame == null) {
+                    var src = source;
+                    view.schedule(pos, src != null ? src.retryDeadline(pos, now) : now + WorldChunkService.RETRY);
+                    it.remove();
+                    continue;
+                }
                 long fp = frame.fingerprint();
                 if (fp == ChunkFrame.AIR) { drainSawAir = true; continue; }
                 if (view.sent.get(pos) == fp) { it.remove(); continue; }
@@ -415,6 +467,10 @@ public final class HorizonStreamer {
                 };
                 if (!spendBuckets(bytes, now)) { ok = true; return -1; }
 
+                // Detach from view.queue BEFORE invoking Netty write() so any synchronous pipeline
+                // callback (e.g. channel close -> reset -> queue.clear()) never corrupts the map/iterator.
+                view.markSent(pos, fp, frame.exact());
+                it.remove();
                 switch (mode) {
                     case MODE_ZERO_COPY_PREFRAMED -> {
                         if (frame.directWire() != null) {
@@ -423,8 +479,8 @@ public final class HorizonStreamer {
                             var buf = ctx.alloc().ioBuffer(bytes, bytes);
                             try {
                                 frame.writePreframed(buf, ChunkKeys.x(pos), ChunkKeys.z(pos));
-                                target.write(buf);
                             } catch (Throwable t) { buf.release(); throw t; }
+                            target.write(buf);
                         }
                         deps.directSends().increment();
                     }
@@ -433,6 +489,7 @@ public final class HorizonStreamer {
                             ByteBuf flushMe = batchBuf;
                             batchBuf = null;
                             target.write(flushMe);
+                            if (resetGeneration != gen) { ok = true; return sent; }
                         }
                         if (batchBuf == null) {
                             int cap = Math.max(bytes, Math.min(MAX_COALESCE_BYTES, bytes * Math.min(remaining, 8)));
@@ -448,8 +505,8 @@ public final class HorizonStreamer {
                             var buf = ctx.alloc().ioBuffer(bytes, bytes);
                             try {
                                 frame.writeUnframed(buf, ChunkKeys.x(pos), ChunkKeys.z(pos));
-                                target.write(buf);
                             } catch (Throwable t) { buf.release(); throw t; }
+                            target.write(buf);
                         }
                         deps.directSends().increment();
                     }
@@ -461,10 +518,12 @@ public final class HorizonStreamer {
                 link.sent(raw ? Math.max(256, bytes >>> 3) : bytes, now);
                 deps.wireBytes().add(bytes);
                 deps.realSends().increment();
-                view.markSent(pos, fp, frame.exact());
-                it.remove();
                 remaining--;
                 sent++;
+                if (view.queueEpoch != epoch) {
+                    if (resetGeneration != gen) { ok = true; return sent; }
+                    break;
+                }
                 if (remaining > 0 && (!channel.isWritable() || !link.allows(now))) break;
                 if (sent >= 16 && (sent & 15) == 15 && System.nanoTime() - deadline >= 0) break;
             }
@@ -472,21 +531,19 @@ public final class HorizonStreamer {
             return sent;
         } finally {
             if (batchBuf != null) {
-                if (ok && batchBuf.isReadable()) target.write(batchBuf);
+                if (ok && resetGeneration == gen && batchBuf.isReadable()) target.write(batchBuf);
                 else batchBuf.release();
             }
         }
     }
 
     /** Dedicated cold path for air-only horizon chunks (invoked only when {@code drainSawAir} is true). */
-    private int drainAir(ChannelHandlerContext ctx, ChannelHandlerContext target, int mode,
-                         boolean preframed, boolean encrypted, int remaining, long now, long deadline) {
+    int drainAir(ChannelHandlerContext ctx, ChannelHandlerContext target, int mode,
+                 boolean preframed, boolean raw, RegistryAccess registryAccess, byte[] forgetPrefix,
+                 int remaining, long now, long deadline) {
         int sent = 0;
+        int gen = resetGeneration, epoch = view.queueEpoch;
         var channel = ctx.channel();
-        var encoder = source.encoder;
-        boolean raw = encoder.emptyFrame.threshold() < 0;
-        var registryAccess = mode == MODE_FALLBACK ? encoder.registryAccess() : null;
-        byte[] forgetPrefix = preframed ? encoder.forgetFramedPrefix : encoder.forgetPrefix;
         ByteBuf batchBuf = null;
         boolean ok = false;
         try {
@@ -506,6 +563,8 @@ public final class HorizonStreamer {
                 int bytes = !canDirect ? frame.bytes() : (preframed ? frame.framedLength() : frame.wireBodyLength());
                 if (!spendBuckets(bytes, now)) { ok = true; return -1; }
 
+                view.markSent(pos, ChunkFrame.AIR, frame.exact());
+                it.remove();
                 boolean needUnload = prevFp != Long.MIN_VALUE;
                 if (canDirect) {
                     if (preframed) {
@@ -514,11 +573,14 @@ public final class HorizonStreamer {
                         if (needUnload && forgetPrefix == null) {
                             if (batchBuf != null && batchBuf.isReadable()) {
                                 ByteBuf flushMe = batchBuf; batchBuf = null; target.write(flushMe);
+                                if (resetGeneration != gen) { ok = true; return sent; }
                             }
                             NmsTransport.DirectBinding.unloadSingle(ctx, null, null, pos);
+                            if (resetGeneration != gen) { ok = true; return sent; }
                         }
                         if (batchBuf != null && batchBuf.writableBytes() < totalNeeded) {
                             ByteBuf flushMe = batchBuf; batchBuf = null; target.write(flushMe);
+                            if (resetGeneration != gen) { ok = true; return sent; }
                         }
                         if (batchBuf == null) {
                             int cap = Math.max(totalNeeded, Math.min(MAX_COALESCE_BYTES, totalNeeded * Math.min(remaining, 16)));
@@ -527,30 +589,39 @@ public final class HorizonStreamer {
                         if (unloadLen > 0) NmsTransport.DirectBinding.writeUnloadInto(batchBuf, forgetPrefix, pos);
                         frame.writePreframed(batchBuf, ChunkKeys.x(pos), ChunkKeys.z(pos));
                     } else {
-                        if (needUnload) NmsTransport.DirectBinding.unloadSingle(ctx, target, forgetPrefix, pos);
+                        if (needUnload) {
+                            NmsTransport.DirectBinding.unloadSingle(ctx, target, forgetPrefix, pos);
+                            if (resetGeneration != gen) { ok = true; return sent; }
+                        }
                         var buf = ctx.alloc().ioBuffer(bytes, bytes);
                         try {
                             frame.writeUnframed(buf, ChunkKeys.x(pos), ChunkKeys.z(pos));
-                            target.write(buf);
                         } catch (Throwable t) { buf.release(); throw t; }
+                        target.write(buf);
                     }
                     deps.directSends().increment();
                 } else {
                     if (batchBuf != null && batchBuf.isReadable()) {
                         ByteBuf flushMe = batchBuf; batchBuf = null; target.write(flushMe);
+                        if (resetGeneration != gen) { ok = true; return sent; }
                     }
-                    if (needUnload) NmsTransport.DirectBinding.unloadSingle(ctx, target, forgetPrefix, pos);
-                    if (registryAccess == null) registryAccess = encoder.registryAccess();
+                    if (needUnload) {
+                        NmsTransport.DirectBinding.unloadSingle(ctx, target, forgetPrefix, pos);
+                        if (resetGeneration != gen) { ok = true; return sent; }
+                    }
+                    if (registryAccess == null && source != null) registryAccess = source.encoder.registryAccess();
                     ctx.write(frame.resolvePacket(registryAccess, ChunkKeys.x(pos), ChunkKeys.z(pos)));
                     deps.fallbackSends().increment();
                 }
                 link.sent(raw ? 256 : bytes, now);
                 deps.wireBytes().add(bytes);
                 deps.airSends().increment();
-                view.markSent(pos, ChunkFrame.AIR, frame.exact());
-                it.remove();
                 remaining--;
                 sent++;
+                if (view.queueEpoch != epoch) {
+                    if (resetGeneration != gen) { ok = true; return sent; }
+                    break;
+                }
                 if (remaining > 0 && (!channel.isWritable() || !link.allows(now))) break;
                 if (sent >= 16 && (sent & 15) == 15 && System.nanoTime() - deadline >= 0) break;
             }
@@ -558,7 +629,7 @@ public final class HorizonStreamer {
             return sent;
         } finally {
             if (batchBuf != null) {
-                if (ok && batchBuf.isReadable()) target.write(batchBuf);
+                if (ok && resetGeneration == gen && batchBuf.isReadable()) target.write(batchBuf);
                 else batchBuf.release();
             }
         }

@@ -49,6 +49,7 @@ public final class ChunkView implements WatcherRegistry.Watcher {
     volatile boolean woken;
     volatile int x, z, radius = -1, retainRadius = -1;
     int inner;
+    int queueEpoch;
 
     boolean inLoadRadius(long pos) {
         int r = radius;
@@ -111,7 +112,7 @@ public final class ChunkView implements WatcherRegistry.Watcher {
             if (due.isEmpty()) nextDue = Long.MAX_VALUE;
             hasInbox = !due.isEmpty() || !presence.isEmpty();
         }
-        if (!queue.isEmpty()) queue.keySet().removeIf(outsideLoadOrInner);
+        if (!queue.isEmpty() && queue.keySet().removeIf(outsideLoadOrInner)) queueEpoch++;
         if (!refresh.isEmpty()) refresh.removeIf(outsideRetain);
         woken = true;
     }
@@ -123,6 +124,7 @@ public final class ChunkView implements WatcherRegistry.Watcher {
         sent.clear();
         exactSent.clear();
         queue.clear();
+        queueEpoch++;
         refresh.clear();
         if (hasInbox) {
             due.clear();
@@ -185,7 +187,7 @@ public final class ChunkView implements WatcherRegistry.Watcher {
             hasInbox = !due.isEmpty() || !presence.isEmpty();
         }
         sent.remove(pos);
-        if (!queue.isEmpty()) queue.remove(pos);
+        if (!queue.isEmpty() && queue.remove(pos) != null) queueEpoch++;
         if (replaced) return NATIVE_REPLACED;
         return (wasExact && !wasDue && !wasRefresh) ? NATIVE_SUPPRESSED : NATIVE_FORWARD;
     }
@@ -258,7 +260,9 @@ public final class ChunkView implements WatcherRegistry.Watcher {
                     long pos = e.getLongKey();
                     long fp = sent.get(pos);
                     boolean mismatch = fp != Long.MIN_VALUE && fp != ChunkFrame.NATIVE && (fp == ChunkFrame.AIR) == e.getBooleanValue();
-                    if (queue.remove(pos) != null || mismatch) refresh.add(pos);
+                    boolean removed = queue.remove(pos) != null;
+                    if (removed) queueEpoch++;
+                    if (removed || mismatch) refresh.add(pos);
                 }
                 presence.clear();
             }
@@ -272,7 +276,7 @@ public final class ChunkView implements WatcherRegistry.Watcher {
                         continue;
                     }
                     if (!nativeChunks.contains(pos) && (!inInner(pos) || sent.containsKey(pos))) {
-                        queue.remove(pos);
+                        if (queue.remove(pos) != null) queueEpoch++;
                         refresh.add(pos);
                     }
                     it.remove();
