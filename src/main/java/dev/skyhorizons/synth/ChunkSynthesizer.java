@@ -14,16 +14,13 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.levelgen.FlatLevelSource;
-import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.LongConsumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -37,36 +34,25 @@ public final class ChunkSynthesizer {
         VOID,
         NOISE_3D,
         FLAT,
-        CUSTOM_BUKKIT,
-        COLUMN_25D
+        CUSTOM_BUKKIT
     }
 
-    /** Multi-scale prime-offset probes avoiding origin spawn islands, 512/1000 grids, and End void rings. */
-    static final int[][] VOID_PROBE_COORDS = {
-        {211, 317},
-        {-419, 613},
-        {1217, -823},
-        {-1601, -1307}
-    };
     static final int CIRCUIT_BREAKER_THRESHOLD = 3;
     static final int EMPTY_DEMOTE_THRESHOLD = 16;
 
     private final ServerLevel level;
     private final ChunkFrameEncoder encoder;
     private final Logger logger;
-    private final LongConsumer onUndergroundUpgrade;
     private final AtomicInteger consecutiveFailures = new AtomicInteger();
-    private final AtomicInteger col25dEmptyStreak = new AtomicInteger();
+    private final AtomicInteger customEmptyStreak = new AtomicInteger();
 
     private volatile Strategy strategy;
     private WorldTopology topology;
-    private UndergroundWavefront wavefront;
     private SyntheticLighting lighting;
     private SynthTemplates templates;
     private StructureIndex flatStructures;
     private Noise3DPipeline noise3D;
     private CustomBukkitPipeline customBukkit;
-    private Column25DPipeline column25D;
 
     public ChunkSynthesizer(
         ServerLevel level,
@@ -75,12 +61,10 @@ public final class ChunkSynthesizer {
         boolean forceVoid,
         boolean structuresEnabled,
         boolean treesEnabled,
-        LongConsumer onUndergroundUpgrade,
         Logger logger
     ) {
         this.level = level;
         this.encoder = encoder;
-        this.onUndergroundUpgrade = onUndergroundUpgrade;
         this.logger = logger;
 
         if (!enabled) {
@@ -101,7 +85,6 @@ public final class ChunkSynthesizer {
                 : NmsBridge.unwrapGenerator(rawGenerator);
             RandomState rs = chunkSource.randomState();
             this.topology = WorldTopology.introspect(level, unwrapped);
-            this.wavefront = new UndergroundWavefront();
             ChunkBorderIndex borderIndex = new ChunkBorderIndex();
 
             PalettedContainerFactory containerFactory = level.palettedContainerFactory();
@@ -113,7 +96,7 @@ public final class ChunkSynthesizer {
             byte[] solidStoneBytes = encoder.preEncodeSection(solidStoneSection);
 
             this.lighting = new SyntheticLighting(
-                level, topology, borderIndex, solidStoneSection,
+                level, borderIndex, solidStoneSection,
                 topology.minY(), level.getMinSectionY(), level.getSectionsCount()
             );
             this.templates = new SynthTemplates(level, encoder, topology, solidStoneSection, solidStoneBytes);
@@ -137,10 +120,9 @@ public final class ChunkSynthesizer {
                     : null;
                 this.noise3D = new Noise3DPipeline(
                     level, encoder, nbcg, rs, biomeRegistry, noiseBiomeSource,
-                    topology, templates, lighting, borderIndex, wavefront,
+                    topology, templates, lighting, borderIndex,
                     structures,
-                    (decorator != null && decorator.isUsable()) ? decorator : null,
-                    onUndergroundUpgrade
+                    (decorator != null && decorator.isUsable()) ? decorator : null
                 );
                 this.strategy = Strategy.NOISE_3D;
             } else if (unwrapped instanceof FlatLevelSource flat) {
@@ -160,26 +142,18 @@ public final class ChunkSynthesizer {
                     this.flatStructures = tryCreateStructureIndex(structuresEnabled, unwrapped, rs, climateSampler);
                     this.strategy = Strategy.FLAT;
                 }
-            } else if (looksLikeVoidGenerator(unwrapped, rs, topology.minY())) {
-                this.strategy = Strategy.VOID;
             } else {
-                StructureIndex structures = tryCreateStructureIndex(structuresEnabled, unwrapped, rs, climateSampler);
-                this.column25D = new Column25DPipeline(
-                    level, encoder, unwrapped, rs, noiseBiomeSource, topology, templates, lighting, structures
-                );
-                this.strategy = Strategy.COLUMN_25D;
+                this.strategy = Strategy.VOID;
             }
         } catch (Throwable t) {
             if (t instanceof Error && !(t instanceof LinkageError || t instanceof AssertionError)) throw t;
             this.strategy = Strategy.VOID;
             this.topology = null;
-            this.wavefront = null;
             this.lighting = null;
             this.templates = null;
             this.flatStructures = null;
             this.noise3D = null;
             this.customBukkit = null;
-            this.column25D = null;
             if (logger != null) {
                 logger.log(Level.WARNING, "Disabling terrain synthesis for world '" + level.getWorld().getName()
                     + "' after initialization error (disk horizon remains active)", t);
@@ -233,34 +207,6 @@ public final class ChunkSynthesizer {
         return null;
     }
 
-    public void synthesizeTo(int cx, int cz, Executor encodeWorkers, CompletableFuture<ChunkFrame> future) {
-        Strategy s = strategy;
-        if (s == Strategy.DISABLED || s == Strategy.VOID) {
-            future.complete(encoder.emptyFrame);
-            return;
-        }
-        if (s == Strategy.NOISE_3D) {
-            try {
-                noise3D.synthesizeTo(cx, cz, encodeWorkers, future);
-                if (consecutiveFailures.get() != 0) consecutiveFailures.lazySet(0);
-            } catch (Throwable t) {
-                if (t instanceof Error && !(t instanceof LinkageError || t instanceof AssertionError)) throw t;
-                int fails = consecutiveFailures.incrementAndGet();
-                if (fails == 1 && logger != null) {
-                    logger.log(Level.WARNING, "Terrain synthesis error for world '" + level.getWorld().getName()
-                        + "' at (" + cx + "," + cz + ")", t);
-                }
-                if (fails >= CIRCUIT_BREAKER_THRESHOLD) {
-                    demoteToVoid("failed " + CIRCUIT_BREAKER_THRESHOLD + " consecutive times ("
-                        + t.getClass().getSimpleName() + ": " + t.getMessage() + ")", t);
-                }
-                future.complete(encoder.emptyFrame);
-            }
-            return;
-        }
-        future.complete(synthesize(cx, cz));
-    }
-
     public ChunkFrame synthesize(int cx, int cz) {
         Strategy s = strategy;
         if (s == Strategy.DISABLED || s == Strategy.VOID) return encoder.emptyFrame;
@@ -269,23 +215,22 @@ public final class ChunkSynthesizer {
                 case NOISE_3D -> noise3D.synthesize(cx, cz);
                 case FLAT -> synthesizeFlat(cx, cz);
                 case CUSTOM_BUKKIT -> customBukkit.synthesize(cx, cz);
-                case COLUMN_25D -> column25D.synthesize(cx, cz);
                 default -> encoder.emptyFrame;
             };
             if (consecutiveFailures.get() != 0) consecutiveFailures.lazySet(0);
-            if (s == Strategy.CUSTOM_BUKKIT && customBukkit.isTripped()) {
-                this.strategy = Strategy.DISABLED;
-                return encoder.emptyFrame;
-            }
-            if (s == Strategy.COLUMN_25D || s == Strategy.CUSTOM_BUKKIT) {
-                int streak = col25dEmptyStreak.get();
+            if (s == Strategy.CUSTOM_BUKKIT) {
+                if (customBukkit.isTripped()) {
+                    this.strategy = Strategy.DISABLED;
+                    return encoder.emptyFrame;
+                }
+                int streak = customEmptyStreak.get();
                 if (streak >= 0) {
                     if (frame == encoder.emptyFrame) {
-                        if (col25dEmptyStreak.incrementAndGet() >= EMPTY_DEMOTE_THRESHOLD) {
+                        if (customEmptyStreak.incrementAndGet() >= EMPTY_DEMOTE_THRESHOLD) {
                             demoteToVoid("produced " + EMPTY_DEMOTE_THRESHOLD + " consecutive empty chunks");
                         }
                     } else if (frame != null) {
-                        col25dEmptyStreak.set(-1);
+                        customEmptyStreak.set(-1);
                     }
                 }
             }
@@ -316,13 +261,6 @@ public final class ChunkSynthesizer {
         return templates.flatFrame();
     }
 
-    public void scanUndergroundAroundPlayer(int bx, int by, int bz, int vanillaRadius, int horizonRadius) {
-        if (wavefront == null || !isActive()) return;
-        wavefront.scanAroundPlayer(
-            level, topology.supportsUndergroundHints(), bx, by, bz, vanillaRadius, horizonRadius, onUndergroundUpgrade
-        );
-    }
-
     private synchronized void demoteToVoid(String reason) {
         demoteToVoid(reason, null);
     }
@@ -338,19 +276,6 @@ public final class ChunkSynthesizer {
             } else {
                 logger.warning(msg);
             }
-        }
-    }
-
-    private boolean looksLikeVoidGenerator(ChunkGenerator gen, RandomState rs, int minY) {
-        try {
-            for (int[] probe : VOID_PROBE_COORDS) {
-                if (gen.getBaseHeight(probe[0], probe[1], Heightmap.Types.WORLD_SURFACE_WG, level, rs) > minY) {
-                    return false;
-                }
-            }
-            return true;
-        } catch (RuntimeException | LinkageError ignored) {
-            return true;
         }
     }
 }

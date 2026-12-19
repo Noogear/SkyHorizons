@@ -8,7 +8,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
-import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.*;
@@ -28,8 +27,6 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
-import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
@@ -37,7 +34,10 @@ import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.minecraft.world.level.levelgen.NoiseChunk;
+import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.SurfaceRules;
 import net.minecraft.world.level.levelgen.WorldGenerationContext;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
@@ -64,6 +64,20 @@ public final class Bridge26_1 extends NmsBridge {
         ProtoChunk proto, StructureManager sm, int cx, int cz, Set<Holder<Biome>> possibleBiomes
     ) {
         noiseGenerator.fillFromNoise(Blender.empty(), randomState, sm, proto).join();
+        if (SurfaceRulePruner26_1.isUsable() && possibleBiomes != null && !possibleBiomes.isEmpty()) {
+            NoiseChunk nc = proto.getOrCreateNoiseChunk(c -> null);
+            if (nc != null) {
+                NoiseGeneratorSettings genSettings = noiseGenerator.generatorSettings().value();
+                SurfaceRules.RuleSource pruned = SurfaceRulePruner26_1.prune(genSettings.surfaceRule(), possibleBiomes);
+                if (pruned != null) {
+                    randomState.surfaceSystem().buildSurface(
+                        randomState, baseBiomeManager.withDifferentSource(proto), biomeRegistry,
+                        genSettings.useLegacyRandomSource(), genContext, proto, nc, pruned
+                    );
+                }
+                return true;
+            }
+        }
         noiseGenerator.buildSurface(
             proto, genContext, randomState, sm,
             baseBiomeManager.withDifferentSource(proto), biomeRegistry, Blender.empty()
@@ -157,16 +171,6 @@ public final class Bridge26_1 extends NmsBridge {
 
     @Override
     public Object[] fastPalette(PalettedContainer.Data<?> data) { return data == null ? null : data.moonrise$getPalette(); }
-
-    @Override
-    public BlockEntity loadBlockEntity(BlockPos pos, BlockState state, CompoundTag tag, RegistryAccess registries) {
-        return BlockEntity.loadStatic(pos, state, tag, registries);
-    }
-
-    @Override
-    public CompoundTag blockEntityUpdateTag(BlockEntity entity, RegistryAccess registries) {
-        return entity.getUpdateTag(registries);
-    }
 
     @Override public Class<?> inboundSwingClass() { return ServerboundSwingPacket.class; }
     @Override public Class<?> outboundSwingClass() { return ClientboundAnimatePacket.class; }

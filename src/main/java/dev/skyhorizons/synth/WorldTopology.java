@@ -130,7 +130,6 @@ public final class WorldTopology {
     public boolean hasSolidFloor() { return hasSolidFloor; }
     public boolean hasHighAltitudeTerrain() { return hasHighAltitudeTerrain; }
     public boolean supportsSurfaceBand() { return hasSky && !hasCeiling && hasSolidFloor; }
-    public boolean supportsUndergroundHints() { return hasSky && !hasCeiling && hasSolidFloor; }
     public boolean allowVoidFastPath() { return !hasSolidFloor && !hasCeiling; }
     public boolean primeDecorHeightmaps() { return !hasCeiling; }
 }

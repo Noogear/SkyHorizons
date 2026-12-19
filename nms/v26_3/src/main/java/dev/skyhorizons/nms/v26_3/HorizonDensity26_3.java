@@ -229,41 +229,17 @@ final class HorizonDensity26_3 implements MacroDensitySampler {
                 topPositive = bandMaxY < worldTopY && anyPositiveOnTopLayer(coarse, sizeX, sizeY, sizeZ);
             }
 
-            int chunkCeilingMask = 0;
-            if (topPositive) {
-                int topY = sizeY - 1;
-                for (int lcz = 0; lcz < 4; lcz++) {
-                    int zStart = lcz * chunkCellsXz;
-                    int zEnd = zStart + chunkCellsXz;
-                    for (int lcx = 0; lcx < 4; lcx++) {
-                        int xStart = lcx * chunkCellsXz;
-                        int xEnd = xStart + chunkCellsXz;
-                        outer:
-                        for (int iz = zStart; iz <= zEnd; iz++) {
-                            int zColBase = iz * sizeX;
-                            for (int ix = xStart; ix <= xEnd; ix++) {
-                                if (coarse[(zColBase + ix) * sizeY + topY] > 0.0F) {
-                                    chunkCeilingMask |= 1 << ((lcz << 2) | lcx);
-                                    break outer;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            int chunkCeilingMask = topPositive ? computeCeilingMask(coarse, sizeX, sizeY, chunkCellsXz) : 0;
 
             // Sample 16x16 surface biomes for all 16 chunks in ONE vectorized pass sharing ctx 2D caches
             int sampleBlockY = Math.max(seaLevel, tileMaxEst - 4) & ~3;
-            ArrayList<Holder<Biome>> palette = new ArrayList<>(4);
-            byte[] biomes16x16 = new byte[256];
-            sampleBiomes16x16(ctx, tileX, tileZ, baseBlockX, baseBlockZ, sampleBlockY, palette, biomes16x16);
+            BiomePacker packer = new BiomePacker();
+            sampleBiomes16x16(ctx, tileX, tileZ, baseBlockX, baseBlockZ, sampleBlockY, packer);
 
-            @SuppressWarnings("unchecked")
-            Holder<Biome>[] paletteArr = palette.toArray(Holder[]::new);
             return new TileData(
                 tileX, tileZ, cellSizeXz, cellSizeY, sizeX, sizeY, sizeZ,
                 bandMinY, bandMaxY, coarse, chunkCeilingMask, chunkMinEst, chunkMaxEst,
-                paletteArr, biomes16x16
+                packer.toPaletteArray(), packer.biomes16x16
             );
         } finally {
             ThreadLocalDensityBufferArena.release(arena);
@@ -271,8 +247,7 @@ final class HorizonDensity26_3 implements MacroDensitySampler {
     }
 
     private void sampleBiomes16x16(
-        SamplerContext ctx, int tileX, int tileZ, int baseBlockX, int baseBlockZ, int sampleBlockY,
-        ArrayList<Holder<Biome>> palette, byte[] out16x16
+        SamplerContext ctx, int tileX, int tileZ, int baseBlockX, int baseBlockZ, int sampleBlockY, BiomePacker packer
     ) {
         Climate.Sampler climate = randomState.createClimateSampler(ctx);
         if (biomeSource instanceof MultiNoiseBiomeSource mn) {
@@ -297,43 +272,52 @@ final class HorizonDensity26_3 implements MacroDensitySampler {
                 climate.weirdness().sampleVolume(wBuf, bioVol);
                 float[] tv = tBuf.values, hv = hBuf.values, cv = cBuf.values;
                 float[] ev = eBuf.values, dv = dBuf.values, wv = wBuf.values;
-                Holder<Biome> lastBiome = null;
-                byte lastIdx = 0;
                 for (int qz = 0; qz < 16; qz++) {
-                    int rowOut = qz << 4;
-                    int rowIn = qz * bSize;
+                    int rowOut = qz << 4, rowIn = qz * bSize;
                     for (int qx = 0; qx < 16; qx++) {
                         int idx = rowIn + qx;
-                        Holder<Biome> biome = mn.getNoiseBiome(
+                        packer.put(rowOut | qx, mn.getNoiseBiome(
                             Climate.target(tv[idx], hv[idx], cv[idx], ev[idx], dv[idx], wv[idx])
-                        );
-                        if (biome != lastBiome) {
-                            lastBiome = biome;
-                            lastIdx = (byte) internBiome(palette, biome);
-                        }
-                        out16x16[rowOut | qx] = lastIdx;
+                        ));
                     }
                 }
             }
             return;
         }
-        int baseQx = tileX << 4;
-        int baseQz = tileZ << 4;
-        int sampleQy = sampleBlockY >> 2;
+        int baseQx = tileX << 4, baseQz = tileZ << 4, sampleQy = sampleBlockY >> 2;
         BiomeResolver resolver = biomeSource.createResolverForChunk(climate, baseQx, sampleQy, baseQz, 16, 1, 16);
-        Holder<Biome> lastBiome = null;
-        byte lastIdx = 0;
         for (int qz = 0; qz < 16; qz++) {
             int rowOut = qz << 4;
             for (int qx = 0; qx < 16; qx++) {
-                Holder<Biome> biome = resolver.getNoiseBiome(baseQx + qx, sampleQy, baseQz + qz);
-                if (biome != lastBiome) {
-                    lastBiome = biome;
-                    lastIdx = (byte) internBiome(palette, biome);
-                }
-                out16x16[rowOut | qx] = lastIdx;
+                packer.put(rowOut | qx, resolver.getNoiseBiome(baseQx + qx, sampleQy, baseQz + qz));
             }
         }
+    }
+
+    private static final class BiomePacker {
+        private final ArrayList<Holder<Biome>> palette = new ArrayList<>(4);
+        final byte[] biomes16x16 = new byte[256];
+        private Holder<Biome> lastBiome;
+        private byte lastIdx;
+
+        void put(int outIdx, Holder<Biome> biome) {
+            if (biome != lastBiome) {
+                lastBiome = biome;
+                int found = -1;
+                for (int i = 0, n = palette.size(); i < n; i++) {
+                    if (palette.get(i) == biome) { found = i; break; }
+                }
+                if (found < 0) {
+                    found = palette.size();
+                    palette.add(biome);
+                }
+                lastIdx = (byte) found;
+            }
+            biomes16x16[outIdx] = lastIdx;
+        }
+
+        @SuppressWarnings("unchecked")
+        Holder<Biome>[] toPaletteArray() { return palette.toArray(Holder[]::new); }
     }
 
     private static void updateChunkEst(int[] minArr, int[] maxArr, int ci, int est) {
@@ -341,13 +325,25 @@ final class HorizonDensity26_3 implements MacroDensitySampler {
         if (est > maxArr[ci]) maxArr[ci] = est;
     }
 
-    private static int internBiome(ArrayList<Holder<Biome>> palette, Holder<Biome> biome) {
-        for (int i = 0, n = palette.size(); i < n; i++) {
-            if (palette.get(i) == biome) return i;
+    private static int computeCeilingMask(float[] coarse, int sizeX, int sizeY, int chunkCellsXz) {
+        int mask = 0, topY = sizeY - 1;
+        for (int lcz = 0; lcz < 4; lcz++) {
+            int zStart = lcz * chunkCellsXz, zEnd = zStart + chunkCellsXz;
+            for (int lcx = 0; lcx < 4; lcx++) {
+                int xStart = lcx * chunkCellsXz, xEnd = xStart + chunkCellsXz;
+                outer:
+                for (int iz = zStart; iz <= zEnd; iz++) {
+                    int zColBase = iz * sizeX;
+                    for (int ix = xStart; ix <= xEnd; ix++) {
+                        if (coarse[(zColBase + ix) * sizeY + topY] > 0.0F) {
+                            mask |= 1 << ((lcz << 2) | lcx);
+                            break outer;
+                        }
+                    }
+                }
+            }
         }
-        int idx = palette.size();
-        palette.add(biome);
-        return idx;
+        return mask;
     }
 
     private static boolean anyPositiveOnTopLayer(float[] coarse, int sizeX, int sizeY, int sizeZ) {
@@ -450,45 +446,16 @@ final class HorizonDensity26_3 implements MacroDensitySampler {
         }
 
         private static DensityFunction simplifyBinary(BinaryFunction bf) {
-            DensityFunction l = bf.left();
-            DensityFunction r = bf.right();
+            DensityFunction l = bf.left(), r = bf.right();
             return switch (bf.type()) {
-                case ADD -> {
-                    if (r instanceof ConstantFunction c && c.value() == 0.0F) yield l;
-                    if (l instanceof ConstantFunction c && c.value() == 0.0F) yield r;
-                    if (l instanceof ConstantFunction lc && r instanceof ConstantFunction rc) {
-                        yield DensityFunctions.constant(lc.value() + rc.value());
-                    }
-                    yield bf;
-                }
-                case SUB -> {
-                    if (r instanceof ConstantFunction c && c.value() == 0.0F) yield l;
-                    yield bf;
-                }
-                case MUL -> {
-                    if (r instanceof ConstantFunction c) {
-                        if (c.value() == 1.0F) yield l;
-                        if (c.value() == 0.0F) yield DensityFunctions.zero();
-                    }
-                    if (l instanceof ConstantFunction c) {
-                        if (c.value() == 1.0F) yield r;
-                        if (c.value() == 0.0F) yield DensityFunctions.zero();
-                    }
-                    if (l instanceof ConstantFunction lc && r instanceof ConstantFunction rc) {
-                        yield DensityFunctions.constant(lc.value() * rc.value());
-                    }
-                    yield bf;
-                }
-                case MIN -> {
-                    if (r instanceof ConstantFunction c && (c.value() >= CAVE_SENTINEL || c.value() >= l.range().max())) yield l;
-                    if (l instanceof ConstantFunction c && (c.value() >= CAVE_SENTINEL || c.value() >= r.range().max())) yield r;
-                    yield bf;
-                }
-                case MAX -> {
-                    if (r instanceof ConstantFunction c && c.value() <= l.range().min()) yield l;
-                    if (l instanceof ConstantFunction c && c.value() <= r.range().min()) yield r;
-                    yield bf;
-                }
+                case ADD -> (r instanceof ConstantFunction c && c.value() == 0.0F) ? l
+                    : (l instanceof ConstantFunction c && c.value() == 0.0F) ? r : bf;
+                case MUL -> (r instanceof ConstantFunction c)
+                    ? (c.value() == 1.0F ? l : (c.value() == 0.0F ? DensityFunctions.zero() : bf))
+                    : (l instanceof ConstantFunction c)
+                    ? (c.value() == 1.0F ? r : (c.value() == 0.0F ? DensityFunctions.zero() : bf)) : bf;
+                case MIN -> (r instanceof ConstantFunction c && (c.value() >= CAVE_SENTINEL || c.value() >= l.range().max())) ? l
+                    : (l instanceof ConstantFunction c && (c.value() >= CAVE_SENTINEL || c.value() >= r.range().max())) ? r : bf;
                 default -> bf;
             };
         }

@@ -7,6 +7,7 @@ import dev.skyhorizons.nms.NmsBridge;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
@@ -28,15 +29,16 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Lazy pre-baked macro feature stamp library for {@link FlatColumnarCompiler}.
+ * Lazy pre-baked macro feature stamp library for {@link FlatChunkCompiler}.
  *
  * <p>Each baked {@link Stamp} deduplicates its own canonicalized {@link BlockState} palette (typically 2-3 states)
  * and packs {@code (palIdx << 24) | ((dx + 16) << 16) | ((dy + 16) << 8) | (dz + 16)} alongside its XZ bounding box,
  * enabling zero-virtual-dispatch, zero-re-canonicalization, zero-bounds-check interior blitting directly into
- * {@link FlatColumnarCompiler}'s flat {@code byte[] mat} grid.</p>
+ * {@link FlatChunkCompiler}'s flat {@code byte[] mat} grid.</p>
  */
 final class FeatureStampLibrary {
     static final int MAX_VARIANTS = 4;
@@ -87,18 +89,20 @@ final class FeatureStampLibrary {
         final PlacedFeature placed;
         final Stamp[] variants;
         final int maxWaterDepth;
-        /** Bitmask over {@link FlatColumnarCompiler}'s fixed core material IDs (0..15) valid as soil. */
+        final GroundKind groundKind;
+        /** Bitmask over {@link FlatSurfacePalette}'s fixed core material IDs (0..15) valid as soil. */
         final int validGroundMask;
 
         BakedFeature(
             int stepOrdinal, int featureIndex, PlacedFeature placed,
-            Stamp[] variants, int maxWaterDepth, int validGroundMask
+            Stamp[] variants, int maxWaterDepth, GroundKind groundKind, int validGroundMask
         ) {
             this.stepOrdinal = stepOrdinal;
             this.featureIndex = featureIndex;
             this.placed = placed;
             this.variants = variants;
             this.maxWaterDepth = maxWaterDepth;
+            this.groundKind = groundKind;
             this.validGroundMask = validGroundMask;
         }
     }
@@ -138,7 +142,11 @@ final class FeatureStampLibrary {
     private final long worldSeed;
     private final PalettedContainerFactory containerFactory;
     private final Holder<Biome> fallbackBiome;
+    private static final BakedFeature UNBAKABLE_SENTINEL =
+        new BakedFeature(-1, -1, null, new Stamp[0], 0, GroundKind.GRASS_OR_DIRT, 0);
+
     private final ConcurrentHashMap<PlacedFeature, BakedFeature> featureCache = new ConcurrentHashMap<>(32);
+    private final ConcurrentHashMap<PlacedFeature, CompletableFuture<BakedFeature>> bakingInFlight = new ConcurrentHashMap<>(16);
     private final ConcurrentHashMap<Biome, BiomePlan> biomePlanCache = new ConcurrentHashMap<>(32);
 
     FeatureStampLibrary(ServerLevel level, MacroFeatureDecorator decorator, Holder<Biome> fallbackBiome) {
@@ -162,13 +170,40 @@ final class FeatureStampLibrary {
             MacroFeatureDecorator.IndexedFeature f = list.get(i);
             if (NmsBridge.isSnowAndFreezeFeature(f.feature())) continue;
             if (!NmsBridge.isStampBakableFeature(f.feature(), f.path())) return BiomePlan.UNSUPPORTED;
-            BakedFeature bf = featureCache.computeIfAbsent(f.feature(), k -> bakeFeature(f));
-            if (bf == null) return BiomePlan.UNSUPPORTED;
+            BakedFeature bf = getOrBakeFeature(f);
+            if (bf == UNBAKABLE_SENTINEL) return BiomePlan.UNSUPPORTED;
             if (bf.variants.length > 0) baked.add(bf);
         }
         return baked.isEmpty()
             ? BiomePlan.EMPTY_SUPPORTED
             : new BiomePlan(true, baked.toArray(BakedFeature[]::new));
+    }
+
+    /** Single-flight feature baking outside {@code featureCache}'s bucket lock to eliminate cold-start contention. */
+    private BakedFeature getOrBakeFeature(MacroFeatureDecorator.IndexedFeature f) {
+        PlacedFeature pf = f.feature();
+        BakedFeature cached = featureCache.get(pf);
+        if (cached != null) return cached;
+        CompletableFuture<BakedFeature> created = new CompletableFuture<>();
+        CompletableFuture<BakedFeature> existing = bakingInFlight.putIfAbsent(pf, created);
+        if (existing != null) return existing.join();
+        try {
+            BakedFeature raced = featureCache.get(pf);
+            if (raced != null) {
+                created.complete(raced);
+                return raced;
+            }
+            BakedFeature built = bakeFeature(f);
+            BakedFeature result = built != null ? built : UNBAKABLE_SENTINEL;
+            featureCache.put(pf, result);
+            created.complete(result);
+            return result;
+        } catch (Throwable t) {
+            created.completeExceptionally(t);
+            throw t;
+        } finally {
+            bakingInFlight.remove(pf, created);
+        }
     }
 
     private BakedFeature bakeFeature(MacroFeatureDecorator.IndexedFeature f) {
@@ -190,7 +225,7 @@ final class FeatureStampLibrary {
             if (!variants.isEmpty()) {
                 return new BakedFeature(
                     f.stepOrdinal(), f.featureIndex(), f.feature(),
-                    variants.toArray(Stamp[]::new), maxWater, groundMaskFor(kind)
+                    variants.toArray(Stamp[]::new), maxWater, kind, groundMaskFor(kind)
                 );
             }
         }
@@ -337,7 +372,7 @@ final class FeatureStampLibrary {
      */
     int stampUniform(
         int cx, int cz, BiomePlan plan,
-        FlatColumnarCompiler.CompilerScratch cs, byte[] mat,
+        FlatChunkCompiler.Scratch cs, byte[] mat,
         int[] surfaceY, int[] solidTopY, int maxSurfaceY,
         int bandMinY, int bandTopYExclusive, ChunkBorderIndex borderIndex
     ) {
@@ -365,7 +400,7 @@ final class FeatureStampLibrary {
     /** Direct blitter for multi-biome chunks using pre-resolved {@code colPlans[16]}. */
     int stampMultiBiome(
         int cx, int cz, BiomePlan[] colPlans16, BiomePlan[] uniquePlans, int uniqueCount,
-        FlatColumnarCompiler.CompilerScratch cs, byte[] mat,
+        FlatChunkCompiler.Scratch cs, byte[] mat,
         int[] surfaceY, int[] solidTopY, int maxSurfaceY,
         int bandMinY, int bandTopYExclusive, ChunkBorderIndex borderIndex
     ) {
@@ -405,7 +440,7 @@ final class FeatureStampLibrary {
 
     private static int blitFeatureAttempts(
         int cx, int cz, BakedFeature bf, int attempts, BiomePlan[] colPlans16,
-        StampScratch sc, FlatColumnarCompiler.CompilerScratch cs,
+        StampScratch sc, FlatChunkCompiler.Scratch cs,
         byte[] mat, boolean[] replaceable,
         int[] surfaceY, int[] solidTopY, int maxSurfaceY,
         int bandMinY, int bandTopYExclusive, ChunkBorderIndex borderIndex
@@ -429,7 +464,11 @@ final class FeatureStampLibrary {
             if (sy - (solidY + 1) > maxWater) continue;
 
             int groundMat = mat[((solidY - bandMinY) << 8) | col] & 0xFF;
-            if (groundMat >= 16 || (groundMask & (1 << groundMat)) == 0) continue;
+            if (groundMat < 16) {
+                if ((groundMask & (1 << groundMat)) == 0) continue;
+            } else if (!matchesCustomSoil(bf.groundKind, cs.states[groundMat])) {
+                continue;
+            }
 
             int placeY = solidY + 1;
             int aboveMat = mat[((placeY - bandMinY) << 8) | col] & 0xFF;
@@ -494,17 +533,31 @@ final class FeatureStampLibrary {
 
     private static int groundMaskFor(GroundKind kind) {
         return switch (kind) {
-            case GRASS_OR_DIRT -> (1 << FlatColumnarCompiler.MAT_GRASS)
-                | (1 << FlatColumnarCompiler.MAT_SNOWY_GRASS)
-                | (1 << FlatColumnarCompiler.MAT_DIRT)
-                | (1 << FlatColumnarCompiler.MAT_MYCELIUM);
-            case SAND, SUGAR_CANE_SAND -> (1 << FlatColumnarCompiler.MAT_SAND);
-            case SNOW_OR_GRASS -> (1 << FlatColumnarCompiler.MAT_GRASS)
-                | (1 << FlatColumnarCompiler.MAT_SNOWY_GRASS)
-                | (1 << FlatColumnarCompiler.MAT_DIRT)
-                | (1 << FlatColumnarCompiler.MAT_SNOW);
-            case MUD -> (1 << FlatColumnarCompiler.MAT_GRASS) | (1 << FlatColumnarCompiler.MAT_DIRT);
-            case END_STONE -> (1 << FlatColumnarCompiler.MAT_STONE);
+            case GRASS_OR_DIRT -> (1 << FlatSurfacePalette.MAT_GRASS)
+                | (1 << FlatSurfacePalette.MAT_SNOWY_GRASS)
+                | (1 << FlatSurfacePalette.MAT_DIRT)
+                | (1 << FlatSurfacePalette.MAT_MYCELIUM)
+                | (1 << FlatSurfacePalette.MAT_PODZOL);
+            case SAND, SUGAR_CANE_SAND -> (1 << FlatSurfacePalette.MAT_SAND);
+            case SNOW_OR_GRASS -> (1 << FlatSurfacePalette.MAT_GRASS)
+                | (1 << FlatSurfacePalette.MAT_SNOWY_GRASS)
+                | (1 << FlatSurfacePalette.MAT_DIRT)
+                | (1 << FlatSurfacePalette.MAT_SNOW)
+                | (1 << FlatSurfacePalette.MAT_SNOW_BLOCK);
+            case MUD -> (1 << FlatSurfacePalette.MAT_GRASS)
+                | (1 << FlatSurfacePalette.MAT_DIRT)
+                | (1 << FlatSurfacePalette.MAT_MUD);
+            case END_STONE -> (1 << FlatSurfacePalette.MAT_STONE);
+        };
+    }
+
+    private static boolean matchesCustomSoil(GroundKind kind, BlockState st) {
+        if (st == null) return false;
+        return switch (kind) {
+            case GRASS_OR_DIRT, MUD -> st.is(BlockTags.DIRT);
+            case SAND, SUGAR_CANE_SAND -> st.is(BlockTags.SAND);
+            case SNOW_OR_GRASS -> st.is(BlockTags.SNOW) || st.is(BlockTags.DIRT);
+            case END_STONE -> st.is(Blocks.END_STONE);
         };
     }
 

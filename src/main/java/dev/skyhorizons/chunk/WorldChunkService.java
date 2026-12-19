@@ -127,7 +127,7 @@ public final class WorldChunkService {
         var synthCfg = deps.config().terrainSynthesis();
         this.synthesizer = new ChunkSynthesizer(
             level, encoder, synthCfg.isEnabledIn(worldName), slimeStore != null, synthCfg.structures(), synthCfg.trees(),
-            this::upgradeSyntheticForUnderground, deps.logger());
+            deps.logger());
         this.pipeline = new ChunkPipeline(
             deps.plugin(), level, encoder, store, synthesizer,
             deps.encodeWorkers(), deps.synthWorkers(), deps.lightLoads(), () -> closed, watchers::hasHorizonWatcher);
@@ -175,31 +175,6 @@ public final class WorldChunkService {
 
     public void enqueueSectionDelta(int cx, int cz, int sectionY, short[] positions, BlockState[] states) {
         if (positions != null && states != null) submit(() -> sectionChangedFromNetwork(cx, cz, sectionY, positions, states));
-    }
-
-    public void enqueueUndergroundScan(int bx, int by, int bz, int vanillaRadius, int horizonRadius) {
-        if (synthesizer.isActive()) submit(() -> { if (!closed) synthesizer.scanUndergroundAroundPlayer(bx, by, bz, vanillaRadius, horizonRadius); });
-    }
-
-    private void upgradeSyntheticForUnderground(long pos) {
-        if (closed) return;
-        long now = System.nanoTime();
-        CompletableFuture<ChunkFrame> cached = deps.cache().peekDirect(cacheTable, pos, now);
-        ChunkFrame frame = (cached != null && cached.isDone()) ? cached.getNow(null) : null;
-        if (frame != null && frame.isSynthetic()) {
-            deps.cache().removeDirect(cacheTable, pos);
-            watchers.scheduleAll(pos, now);
-            return;
-        }
-        ChunkStripe s = stripe(pos);
-        boolean notify = false;
-        synchronized (s) {
-            if (!closed && s.jobs.get(pos) instanceof ChunkPipeline.ChunkFuture cf && cf.synthetic) {
-                s.inFlightDirtyDeadline.put(pos, now);
-                notify = true;
-            }
-        }
-        if (notify) watchers.scheduleAll(pos, now);
     }
 
     public void changed(int x, int z, boolean immediate, boolean present) {

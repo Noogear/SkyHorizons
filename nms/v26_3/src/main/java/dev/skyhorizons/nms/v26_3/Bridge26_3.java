@@ -2,6 +2,7 @@ package dev.skyhorizons.nms.v26_3;
 
 import ca.spottedleaf.moonrise.patches.fast_palette.FastHashMapPalette;
 import dev.skyhorizons.core.ChunkKeys;
+import dev.skyhorizons.nms.FlatSurfaceEngine;
 import dev.skyhorizons.nms.MacroDensitySampler;
 import dev.skyhorizons.nms.NmsBridge;
 import dev.skyhorizons.nms.ReflectionKit;
@@ -10,7 +11,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
-import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.*;
@@ -30,7 +30,6 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
-import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
@@ -49,7 +48,6 @@ import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
-import net.minecraft.world.level.levelgen.material.rule.MaterialRule;
 import net.minecraft.world.level.levelgen.placement.CountOnEveryLayerPlacement;
 import net.minecraft.world.level.levelgen.placement.FeaturePlacer;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
@@ -66,7 +64,6 @@ import net.minecraft.world.phys.Vec3;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.VarHandle;
 import java.util.BitSet;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -75,7 +72,7 @@ import java.util.function.Predicate;
 
 import static java.lang.invoke.MethodType.methodType;
 
-/** Native MC 26.3+ NMS bridge: direct typed APIs with only 3 private MethodHandles + 1 private VarHandle. */
+/** Native MC 26.3+ NMS bridge: direct typed APIs with only 2 private MethodHandles + 1 private VarHandle. */
 public final class Bridge26_3 extends NmsBridge {
     private static final SamplerContext EMPTY_SAMPLER_CTX = SamplerContext.builder().build();
     private static final VarHandle ROUTER_FIELD = ReflectionKit.findPrivateField(RandomState.class, NoiseRouter.class, "router");
@@ -87,11 +84,6 @@ public final class Bridge26_3 extends NmsBridge {
     private static final MethodHandle DO_FILL = ReflectionKit.findPrivateMethod(
         NoiseBasedChunkGenerator.class, methodType(void.class, NoiseChunk.class, ChunkAccess.class), "doFill"
     );
-    private static final MethodHandle BUILD_SURFACE = ReflectionKit.findPrivateMethod(
-        NoiseBasedChunkGenerator.class,
-        methodType(void.class, ChunkAccess.class, NoiseChunk.class, RandomState.class, BiomeManager.class, Set.class, MaterialRule.class, ServerLevel.class),
-        "buildSurface"
-    );
 
     @Override
     public boolean runNoiseAndSurface(
@@ -99,7 +91,24 @@ public final class Bridge26_3 extends NmsBridge {
         RandomState randomState, BiomeManager baseBiomeManager, Registry<Biome> biomeRegistry,
         ProtoChunk proto, StructureManager sm, int cx, int cz, Set<Holder<Biome>> possibleBiomes
     ) {
-        if (CREATE_NOISE_CHUNK == null || DO_FILL == null || BUILD_SURFACE == null) return false;
+        return runNoiseChunk(level, noiseGenerator, randomState, baseBiomeManager, proto, sm, cx, cz, possibleBiomes, true);
+    }
+
+    @Override
+    public boolean runSurfaceOnly(
+        ServerLevel level, NoiseBasedChunkGenerator noiseGenerator, RandomState randomState,
+        BiomeManager baseBiomeManager, ProtoChunk proto, StructureManager sm,
+        int cx, int cz, Set<Holder<Biome>> possibleBiomes
+    ) {
+        return runNoiseChunk(level, noiseGenerator, randomState, baseBiomeManager, proto, sm, cx, cz, possibleBiomes, false);
+    }
+
+    private boolean runNoiseChunk(
+        ServerLevel level, NoiseBasedChunkGenerator noiseGenerator, RandomState randomState,
+        BiomeManager baseBiomeManager, ProtoChunk proto, StructureManager sm,
+        int cx, int cz, Set<Holder<Biome>> possibleBiomes, boolean fillNoise
+    ) {
+        if (CREATE_NOISE_CHUNK == null || (fillNoise && DO_FILL == null)) return false;
         try {
             NoiseGeneratorSettings genSettings = noiseGenerator.generatorSettings().value();
             NoiseSettings noiseSettings = genSettings.noiseSettings().clampToHeightAccessor(proto.getHeightAccessorForGeneration());
@@ -109,19 +118,28 @@ public final class Bridge26_3 extends NmsBridge {
             Set<Holder<Biome>> effectiveBiomes = (possibleBiomes != null && !possibleBiomes.isEmpty()) ? possibleBiomes : null;
             try (NoiseChunk noiseChunk = (NoiseChunk) CREATE_NOISE_CHUNK.invokeExact(
                 noiseGenerator, (ChunkAccess) proto, sm, Blender.empty(), randomState, noiseSettings)) {
-                DensityVolume vol = noiseChunk.volume();
-                int lo = Math.max(0, proto.getSectionIndex(vol.minBlockY()));
-                int hi = Math.min(proto.getSectionsCount() - 1, proto.getSectionIndex(vol.maxBlockY()));
-                for (int i = hi; i >= lo; i--) proto.getSection(i).acquire();
-                try {
-                    DO_FILL.invokeExact(noiseGenerator, noiseChunk, (ChunkAccess) proto);
-                } finally {
-                    for (int i = hi; i >= lo; i--) proto.getSection(i).release();
+                if (fillNoise) {
+                    DensityVolume vol = noiseChunk.volume();
+                    int lo = Math.max(0, proto.getSectionIndex(vol.minBlockY()));
+                    int hi = Math.min(proto.getSectionsCount() - 1, proto.getSectionIndex(vol.maxBlockY()));
+                    for (int i = hi; i >= lo; i--) proto.getSection(i).acquire();
+                    try {
+                        DO_FILL.invokeExact(noiseGenerator, noiseChunk, (ChunkAccess) proto);
+                    } finally {
+                        for (int i = hi; i >= lo; i--) proto.getSection(i).release();
+                    }
                 }
-                BUILD_SURFACE.invokeExact(
-                    noiseGenerator, (ChunkAccess) proto, noiseChunk, randomState,
+                WorldGenerationContext surfCtx = new WorldGenerationContext(
+                    noiseGenerator, proto.getHeightAccessorForGeneration(), level
+                );
+                randomState.surfaceSystem().buildSurface(
+                    randomState,
                     baseBiomeManager.withDifferentSource(proto),
-                    effectiveBiomes, genSettings.materialRule().value(), level
+                    surfCtx,
+                    proto,
+                    noiseChunk,
+                    genSettings.materialRule().value(),
+                    effectiveBiomes
                 );
             }
             return true;
@@ -156,6 +174,14 @@ public final class Bridge26_3 extends NmsBridge {
         ServerLevel level, NoiseBasedChunkGenerator generator, RandomState randomState, boolean hasCeiling
     ) {
         return HorizonDensity26_3.tryCreate(generator, randomState, hasCeiling);
+    }
+
+    @Override
+    public FlatSurfaceEngine createFlatSurfaceEngine(
+        ServerLevel level, NoiseBasedChunkGenerator generator, RandomState randomState,
+        int minY, int seaLevel, BlockState defaultBlock
+    ) {
+        return HorizonSurface26_3.tryCreate(level, generator, randomState, minY, defaultBlock);
     }
 
     @Override
@@ -258,16 +284,6 @@ public final class Bridge26_3 extends NmsBridge {
             return fhp.directValueFor(slot);
         }
         return palette.valueFor(slot);
-    }
-
-    @Override
-    public BlockEntity loadBlockEntity(BlockPos pos, BlockState state, CompoundTag tag, RegistryAccess registries) {
-        return BlockEntity.loadStatic(pos, state, tag, registries);
-    }
-
-    @Override
-    public CompoundTag blockEntityUpdateTag(BlockEntity entity, RegistryAccess registries) {
-        return entity.getUpdateTag(registries);
     }
 
     @Override public Class<?> inboundSwingClass() { return ServerboundPunchPacket.class; }

@@ -149,6 +149,11 @@ final class CustomBukkitPipeline {
         if (topology.hasSky()) {
             lighting.fillSkyLight(snap, surface, minSurfaceY, maxSurfaceY, snap.sections, sc);
         }
+        try {
+            lighting.fillBlockLight(cx, cz, snap, sc);
+        } finally {
+            sc.clearNeighbors();
+        }
         return encoder.packSynthetic(cx, cz, snap);
     }
 

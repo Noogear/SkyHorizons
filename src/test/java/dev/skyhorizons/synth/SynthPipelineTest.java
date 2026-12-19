@@ -1,17 +1,38 @@
 package dev.skyhorizons.synth;
 
+import dev.skyhorizons.codec.FlatSectionEncoder;
 import dev.skyhorizons.codec.WireCompressor;
 import dev.skyhorizons.nms.MacroDensitySampler;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.VarInt;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.Bootstrap;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.levelgen.WorldGenerationContext;
+import net.minecraft.world.level.levelgen.material.condition.BiomeCondition;
+import net.minecraft.world.level.levelgen.material.condition.NotCondition;
+import net.minecraft.world.level.levelgen.material.condition.SteepCondition;
+import net.minecraft.world.level.levelgen.material.rule.BandlandsRule;
+import net.minecraft.world.level.levelgen.material.rule.BlockRule;
+import net.minecraft.world.level.levelgen.material.rule.ConditionRule;
+import net.minecraft.world.level.levelgen.material.rule.MaterialRule;
+import net.minecraft.world.level.levelgen.material.rule.OreVeinRule;
+import net.minecraft.world.level.levelgen.material.rule.SequenceRule;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,7 +61,7 @@ final class SynthPipelineTest {
 
         ByteBuf out = Unpooled.buffer(4096);
         try {
-            FlatColumnarCompiler.writeSectionBlocks(out, mat, 0, globalIds, isFluid, 40, counts, order, remap);
+            FlatSectionEncoder.writeSectionBlocks(out, mat, 0, globalIds, isFluid, 40, counts, order, remap);
             assertEquals(4096, out.readShort());
             assertEquals(0, out.readShort());
             assertEquals(0, out.readByte());
@@ -58,7 +79,7 @@ final class SynthPipelineTest {
                 if (m != 0) expectedNonEmpty++;
                 if (isFluid[m]) expectedFluid++;
             }
-            FlatColumnarCompiler.writeSectionBlocks(out, mat, 0, globalIds, isFluid, 5, counts, order, remap);
+            FlatSectionEncoder.writeSectionBlocks(out, mat, 0, globalIds, isFluid, 5, counts, order, remap);
             assertEquals(expectedNonEmpty, out.readShort());
             assertEquals(expectedFluid, out.readShort());
             assertEquals(4, out.readByte());
@@ -91,7 +112,7 @@ final class SynthPipelineTest {
                 if (m != 0) expectedNonEmpty++;
                 if (isFluid[m]) expectedFluid++;
             }
-            FlatColumnarCompiler.writeSectionBlocks(out, mat, 0, globalIds, isFluid, 20, counts, order, remap);
+            FlatSectionEncoder.writeSectionBlocks(out, mat, 0, globalIds, isFluid, 20, counts, order, remap);
             assertEquals(expectedNonEmpty, out.readShort());
             assertEquals(expectedFluid, out.readShort());
             assertEquals(5, out.readByte());
@@ -122,7 +143,8 @@ final class SynthPipelineTest {
             // 1 biome -> 0-bit
             int[] ids16 = new int[16];
             Arrays.fill(ids16, 42);
-            FlatColumnarCompiler.writeProjectedBiomes(out, ids16, new int[]{42}, 1);
+            int[] slot16 = new int[16];
+            FlatSectionEncoder.writeProjectedBiomes(out, ids16, new int[]{42}, 1, slot16);
             assertEquals(0, out.readByte());
             assertEquals(42, VarInt.read(out));
             assertEquals(0, out.readableBytes());
@@ -131,7 +153,7 @@ final class SynthPipelineTest {
             out.clear();
             int[] uniq = {5, 11, 19, 27, 33, 48};
             for (int q = 0; q < 16; q++) ids16[q] = uniq[q % uniq.length];
-            FlatColumnarCompiler.writeProjectedBiomes(out, ids16, uniq, uniq.length);
+            FlatSectionEncoder.writeProjectedBiomes(out, ids16, uniq, uniq.length, slot16);
             assertEquals(3, out.readByte());
             assertEquals(6, VarInt.read(out));
             int[] pal = new int[6];
@@ -163,7 +185,7 @@ final class SynthPipelineTest {
         float c001 = 0.45F, c101 = -0.15F, c011 = -0.55F, c111 = -0.95F;
         int seaLevel = 61;
 
-        FlatColumnarCompiler.trilinearFillCell(
+        DensityRasterizer.trilinearFillCell(
             mat, surfaceY, solidTopY,
             4, 0, 8, 56, 4, 8, 0.25F, 0.125F, seaLevel,
             c000, c100, c010, c110, c001, c101, c011, c111
@@ -309,7 +331,7 @@ final class SynthPipelineTest {
     ) {
         Arrays.fill(surfaceY, 48);
         Arrays.fill(solidTopY, 47);
-        FlatColumnarCompiler.interpolateChunk(cx, cz, tile, mat, surfaceY, solidTopY, 48, 112, 63);
+        DensityRasterizer.rasterizeChunk(cx, cz, tile, mat, surfaceY, solidTopY, 48, 112, 63);
         // Simulate surface grass/dirt coloring
         for (int col = 0; col < 256; col++) {
             int top = solidTopY[col];
@@ -325,11 +347,74 @@ final class SynthPipelineTest {
             int secOff = s << 12;
             Arrays.fill(counts, 0);
             for (int k = 0; k < 4096; k++) counts[mat[secOff + k] & 0xFF]++;
-            FlatColumnarCompiler.writeSectionBlocks(payload, mat, secOff, globalIds, isFluid, 8, counts, order, remap);
+            FlatSectionEncoder.writeSectionBlocks(payload, mat, secOff, globalIds, isFluid, 8, counts, order, remap);
             payload.writeBytes(dummyBiome);
         }
         for (int i = 0; i < 14; i++) payload.writeBytes(dummyFastSec);
         ByteBuffer direct = WireCompressor.encodeWireDirect(payload, 256, 1);
         return direct.remaining();
+    }
+
+    @Test
+    void horizonSurface26_3BindsHandlesAndPrunesMaterialRuleAst() throws Exception {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+
+        Class<?> cls = Class.forName("dev.skyhorizons.nms.v26_3.HorizonSurface26_3");
+        for (String fieldName : List.of("CTX_CTOR", "CTX_UPDATE_XZ", "CTX_UPDATE_Y")) {
+            Field f = cls.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            assertNotNull(f.get(null), "Expected MethodHandle " + fieldName + " to resolve cleanly on MC 26.3");
+        }
+
+        Method prune = cls.getDeclaredMethod(
+            "pruneRuleForBiome", MaterialRule.class, Holder.class, WorldGenerationContext.class, int.class
+        );
+        prune.setAccessible(true);
+
+        Holder<Biome> plains = Holder.Reference.createStandAlone(
+            null, ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace("plains"))
+        );
+        Holder<Biome> desert = Holder.Reference.createStandAlone(
+            null, ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace("desert"))
+        );
+        Holder<Biome> end = Holder.Reference.createStandAlone(
+            null, ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace("end_midlands"))
+        );
+
+        MaterialRule oreVein = new OreVeinRule(
+            Blocks.IRON_ORE.defaultBlockState(), Blocks.RAW_IRON_BLOCK.defaultBlockState(),
+            Blocks.TUFF.defaultBlockState(), 0.02F, null, null, null
+        );
+        MaterialRule plainsRule = new BlockRule(Blocks.GRASS_BLOCK.defaultBlockState());
+        MaterialRule desertRule = BandlandsRule.INSTANCE;
+        MaterialRule steepRule = new ConditionRule(SteepCondition.INSTANCE, BandlandsRule.INSTANCE);
+        MaterialRule deadTail = new ConditionRule(SteepCondition.INSTANCE, new BlockRule(Blocks.STONE.defaultBlockState()));
+
+        MaterialRule tree = new SequenceRule(List.of(
+            oreVein,
+            new ConditionRule(new BiomeCondition(HolderSet.direct(desert)), desertRule),
+            new ConditionRule(new BiomeCondition(HolderSet.direct(plains)), new SequenceRule(List.of(
+                steepRule,
+                new ConditionRule(new NotCondition(new BiomeCondition(HolderSet.direct(desert))), plainsRule),
+                deadTail
+            )))
+        ));
+
+        // Plains: oreVein dropped, desert branch dropped, Not(desert) folded to TRUE -> plainsRule, deadTail truncated!
+        MaterialRule prunedPlains = (MaterialRule) prune.invoke(null, tree, plains, null, -64);
+        assertInstanceOf(SequenceRule.class, prunedPlains);
+        List<MaterialRule> seq = ((SequenceRule) prunedPlains).sequence();
+        assertEquals(2, seq.size(), "Expected [steepRule, plainsRule] with oreVein/desert/deadTail eliminated");
+        assertSame(steepRule, seq.get(0));
+        assertSame(plainsRule, seq.get(1));
+
+        // Desert: collapses directly to sole BandlandsRule!
+        MaterialRule prunedDesert = (MaterialRule) prune.invoke(null, tree, desert, null, -64);
+        assertSame(desertRule, prunedDesert);
+
+        // End: no rules match -> prunes cleanly to null (zero per-column surface painting)!
+        MaterialRule prunedEnd = (MaterialRule) prune.invoke(null, tree, end, null, 0);
+        assertNull(prunedEnd);
     }
 }

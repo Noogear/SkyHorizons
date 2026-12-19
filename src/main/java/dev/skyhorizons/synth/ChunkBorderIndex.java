@@ -1,6 +1,5 @@
 package dev.skyhorizons.synth;
 
-import dev.skyhorizons.codec.ChunkFrameEncoder;
 import dev.skyhorizons.core.ChunkKeys;
 import dev.skyhorizons.core.ExpiringLongMap;
 import dev.skyhorizons.core.ShardedLongCache;
@@ -11,7 +10,6 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.ArrayList;
@@ -120,7 +118,7 @@ public final class ChunkBorderIndex {
     }
 
     /**
-     * Lightweight neighbor light-halo check for {@link FlatColumnarCompiler}:
+     * Lightweight neighbor light-halo check for {@link FlatChunkCompiler}:
      * performs 4 lock-free {@code getFullChunkIfLoaded} probes and completely skips all 4
      * {@link ShardedLongCache} shard locks whenever no synthetic chunk in this world has emitted block light.
      */
@@ -144,6 +142,7 @@ public final class ChunkBorderIndex {
             }
         }
         sc.neighborHasLightHalo = hasLight;
+        sc.neighborsProbed = true;
         return hasLight;
     }
 
@@ -231,13 +230,6 @@ public final class ChunkBorderIndex {
     }
 
     public void publishChunk(
-        int cx, int cz, ChunkFrameEncoder.Snapshot snap, int sectionCount,
-        int minSurfaceY, int maxSurfaceY, int collapseBelowSec, Holder<Biome> uniformBiome
-    ) {
-        publishChunk(cx, cz, snap.block, sectionCount, minSurfaceY, maxSurfaceY, collapseBelowSec, uniformBiome);
-    }
-
-    public void publishChunk(
         int cx, int cz, DataLayer[] blockLayers, int sectionCount,
         int minSurfaceY, int maxSurfaceY, int collapseBelowSec, Holder<Biome> uniformBiome
     ) {
@@ -283,96 +275,5 @@ public final class ChunkBorderIndex {
         }
         if (count == 0) return null;
         return count == buf.length ? buf : Arrays.copyOf(buf, count);
-    }
-
-    public int seedBlockLightFromNeighbors(
-        ServerLevel level, WorldTopology topology, int cx, int cz,
-        ChunkFrameEncoder.Snapshot snap, LevelChunkSection solidStoneSection,
-        int sectionCount, int[] queue, int tail, int maxQ, SynthScratch sc
-    ) {
-        if (!sc.neighborsProbed) {
-            probeNeighbors(level, topology, cx, cz, sc);
-        }
-        if (!sc.neighborHasLightHalo || tail >= maxQ) return tail;
-        tail = seedFromCachedDir(sc, DIR_N, DIR_S, true, 15, 0, SyntheticLighting.DIR_NEG_Z, snap, solidStoneSection, sectionCount, queue, tail, maxQ);
-        tail = seedFromCachedDir(sc, DIR_S, DIR_N, true, 0, 15, SyntheticLighting.DIR_POS_Z, snap, solidStoneSection, sectionCount, queue, tail, maxQ);
-        tail = seedFromCachedDir(sc, DIR_W, DIR_E, false, 15, 0, SyntheticLighting.DIR_NEG_X, snap, solidStoneSection, sectionCount, queue, tail, maxQ);
-        tail = seedFromCachedDir(sc, DIR_E, DIR_W, false, 0, 15, SyntheticLighting.DIR_POS_X, snap, solidStoneSection, sectionCount, queue, tail, maxQ);
-        return tail;
-    }
-
-    private int seedFromCachedDir(
-        SynthScratch sc, int dir, int neighborFace,
-        boolean scanX, int nFixed, int ourFixed, int skipDir,
-        ChunkFrameEncoder.Snapshot snap, LevelChunkSection solidStoneSection,
-        int sectionCount, int[] queue, int tail, int maxQ
-    ) {
-        if (tail >= maxQ) return tail;
-        LevelChunk realNeighbor = sc.realNeighbors[dir];
-        if (realNeighbor != null) {
-            var blockNibbles = NmsBridge.INSTANCE.blockNibbles(realNeighbor);
-            if (blockNibbles != null) {
-                for (int si = 0; si < sectionCount && tail < maxQ; si++) {
-                    LevelChunkSection ourSec = snap.sections[si];
-                    if (ourSec == solidStoneSection) continue;
-                    int nibbleIdx = si + 1;
-                    if (nibbleIdx >= blockNibbles.length) continue;
-                    var swmr = blockNibbles[nibbleIdx];
-                    if (swmr == null || swmr.isNullNibbleVisible()) continue;
-                    boolean ourNonAir = ourSec != null && !ourSec.hasOnlyAir();
-                    for (int ly = 0; ly < 16 && tail < maxQ; ly++) {
-                        for (int u = 0; u < 16 && tail < maxQ; u++) {
-                            int nLvl = scanX ? swmr.getVisible(u, ly, nFixed) : swmr.getVisible(nFixed, ly, u);
-                            if (nLvl >= 2) {
-                                int x = scanX ? u : ourFixed;
-                                int z = scanX ? ourFixed : u;
-                                tail = injectSeed(snap, ourSec, ourNonAir, si, sectionCount, x, ly, z, nLvl - 1, skipDir, queue, tail, maxQ, sc);
-                            }
-                        }
-                    }
-                }
-            }
-            return tail;
-        }
-        BorderSummary summary = sc.synthNeighbors[dir];
-        if (summary == null || !summary.hasLightHalo()) return tail;
-        int[] halo = summary.lightOnFace(neighborFace);
-        if (halo == null) return tail;
-        for (int i = 0; i < halo.length && tail < maxQ; i++) {
-            int packed = halo[i];
-            int si = packed >>> 12;
-            if (si < 0 || si >= sectionCount) continue;
-            LevelChunkSection ourSec = snap.sections[si];
-            if (ourSec == solidStoneSection) continue;
-            int ly = (packed >>> 8) & 15;
-            int u = (packed >>> 4) & 15;
-            int nextLvl = (packed & 15) - 1;
-            if (nextLvl <= 0) continue;
-            int x = scanX ? u : ourFixed;
-            int z = scanX ? ourFixed : u;
-            boolean ourNonAir = ourSec != null && !ourSec.hasOnlyAir();
-            tail = injectSeed(snap, ourSec, ourNonAir, si, sectionCount, x, ly, z, nextLvl, skipDir, queue, tail, maxQ, sc);
-        }
-        return tail;
-    }
-
-    private static int injectSeed(
-        ChunkFrameEncoder.Snapshot snap, LevelChunkSection ourSec, boolean ourNonAir,
-        int si, int sectionCount, int x, int ly, int z, int nextLvl, int skipDir,
-        int[] queue, int tail, int maxQ, SynthScratch pool
-    ) {
-        if (ourNonAir && ourSec.getBlockState(x, ly, z).canOcclude()) return tail;
-        DataLayer dl = snap.block[si + 1];
-        if (dl == null) {
-            dl = pool.borrowBlockLayer(si, sectionCount);
-            snap.block[si + 1] = dl;
-        }
-        if (nextLvl > dl.get(x, ly, z)) {
-            dl.set(x, ly, z, nextLvl);
-            if (nextLvl > 1 && tail < maxQ) {
-                queue[tail++] = SyntheticLighting.packBfsEntry(skipDir, nextLvl, si, ly, z, x);
-            }
-        }
-        return tail;
     }
 }

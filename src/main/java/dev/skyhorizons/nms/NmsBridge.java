@@ -151,12 +151,16 @@ public abstract class NmsBridge {
         ProtoChunk proto, StructureManager sm, int cx, int cz, Set<Holder<Biome>> possibleBiomes
     );
 
-    public final boolean runNoiseAndSurface(
-        ServerLevel level, NoiseBasedChunkGenerator noiseGenerator, WorldGenerationContext genContext,
-        RandomState randomState, BiomeManager baseBiomeManager, Registry<Biome> biomeRegistry,
-        ProtoChunk proto, StructureManager sm, int cx, int cz
+    /**
+     * Runs only vanilla surface/material rules over a {@link ProtoChunk} whose base stone/fluid blocks
+     * and {@code WORLD_SURFACE_WG} heightmap were already rasterized from a cached Macro-Tile (MC 26.3+).
+     */
+    public boolean runSurfaceOnly(
+        ServerLevel level, NoiseBasedChunkGenerator noiseGenerator, RandomState randomState,
+        BiomeManager baseBiomeManager, ProtoChunk proto, StructureManager sm,
+        int cx, int cz, Set<Holder<Biome>> possibleBiomes
     ) {
-        return runNoiseAndSurface(level, noiseGenerator, genContext, randomState, baseBiomeManager, biomeRegistry, proto, sm, cx, cz, null);
+        return false;
     }
 
     public abstract Climate.Sampler resolveSampler(RandomState randomState);
@@ -171,6 +175,13 @@ public abstract class NmsBridge {
 
     public MacroDensitySampler createMacroDensitySampler(
         ServerLevel level, NoiseBasedChunkGenerator generator, RandomState randomState, boolean hasCeiling
+    ) {
+        return null;
+    }
+
+    public FlatSurfaceEngine createFlatSurfaceEngine(
+        ServerLevel level, NoiseBasedChunkGenerator generator, RandomState randomState,
+        int minY, int seaLevel, BlockState defaultBlock
     ) {
         return null;
     }
@@ -229,9 +240,13 @@ public abstract class NmsBridge {
         return palette.valueFor(slot);
     }
 
-    public abstract BlockEntity loadBlockEntity(BlockPos pos, BlockState state, CompoundTag tag, RegistryAccess registries);
+    public BlockEntity loadBlockEntity(BlockPos pos, BlockState state, CompoundTag tag, RegistryAccess registries) {
+        return BlockEntity.loadStatic(pos, state, tag, registries);
+    }
 
-    public abstract CompoundTag blockEntityUpdateTag(BlockEntity entity, RegistryAccess registries);
+    public CompoundTag blockEntityUpdateTag(BlockEntity entity, RegistryAccess registries) {
+        return entity.getUpdateTag(registries);
+    }
 
     // ==================== Version-Specific Entity Packets ====================
 

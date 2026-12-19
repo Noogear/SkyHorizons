@@ -3,26 +3,14 @@ package dev.skyhorizons.synth;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 
-import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Pure vertical band planner for 3D noise synthesis: computes tight surface bands using
- * neighbor-confirmed height envelopes (with exact per-chunk ceiling-hit self-expansion as safety net)
- * and decides whether an underground wavefront hint merges into the primary band or runs as a
- * disjoint lower band beneath a 16-block airtight barrier.
+ * Pure vertical surface band planner for fallback 3D noise synthesis: computes tight surface bands
+ * using surface estimates and neighbor height envelopes (with exact per-chunk ceiling-hit expansion).
  */
 final class BandPlanner {
-    record Plan(
-        int bandMinY,
-        int bandHeight,
-        boolean bandLimited,
-        boolean dualBandDisjoint,
-        boolean ugMerged,
-        int ugMinY,
-        int ugMaxY,
-        List<StructureStart> mergedStarts
-    ) {}
+    record Plan(int bandMinY, int bandHeight, boolean bandLimited) {}
 
     private final WorldTopology topology;
     private final int minY;
@@ -40,7 +28,6 @@ final class BandPlanner {
 
     Plan plan(SynthScratch sc) {
         List<StructureStart> affectingStarts = sc.affectingStarts;
-        UndergroundWavefront.Hint ugHint = sc.ugHint;
         int bandMinY = minY;
         int bandHeight = worldHeight;
         boolean bandLimited = false;
@@ -54,8 +41,6 @@ final class BandPlanner {
                 if (bb.maxY() > bMaxEst) bMaxEst = bb.maxY();
             }
 
-            // P0: When >=2 neighbors confirm smooth, consistent terrain, tighten vertical band padding
-            // from +24/-16 to +8/-8 (and seaLevel +1); any sudden cliff is caught by exact top-layer check.
             boolean smoothNeighbors = affectingStarts.isEmpty()
                 && !topology.hasHighAltitudeTerrain()
                 && sc.neighborHeightHits >= 2
@@ -86,43 +71,6 @@ final class BandPlanner {
             bandLimited = true;
         }
 
-        boolean dualBandDisjoint = false;
-        boolean ugMerged = false;
-        int ugMinY = 0;
-        int ugMaxY = 0;
-        List<StructureStart> finalStarts = affectingStarts;
-
-        if (topology.supportsUndergroundHints() && ugHint != null) {
-            ugMinY = Math.max(minY, (ugHint.minY() >> 4) << 4);
-            ugMaxY = Math.min(worldTop, ((ugHint.maxY() + 15) >> 4) << 4);
-            if (ugMaxY - ugMinY < 32) {
-                ugMaxY = Math.min(worldTop, ugMinY + 32);
-                ugMinY = Math.max(minY, ugMaxY - 32);
-            }
-            if (!bandLimited || ugMaxY + 16 >= bandMinY) {
-                int mergedMin = Math.min(bandMinY, ugMinY);
-                int mergedMax = Math.max(bandMinY + bandHeight, ugMaxY);
-                bandMinY = mergedMin;
-                bandHeight = mergedMax - mergedMin;
-                bandLimited = (bandMinY > minY || mergedMax < worldTop);
-                if (!ugHint.starts().isEmpty()) {
-                    if (finalStarts.isEmpty()) {
-                        finalStarts = ugHint.starts();
-                    } else {
-                        ArrayList<StructureStart> combined = new ArrayList<>(finalStarts.size() + ugHint.starts().size());
-                        combined.addAll(finalStarts);
-                        for (StructureStart s : ugHint.starts()) {
-                            if (!combined.contains(s)) combined.add(s);
-                        }
-                        finalStarts = combined;
-                    }
-                }
-                ugMerged = true;
-            } else {
-                dualBandDisjoint = true;
-            }
-        }
-
-        return new Plan(bandMinY, bandHeight, bandLimited, dualBandDisjoint, ugMerged, ugMinY, ugMaxY, finalStarts);
+        return new Plan(bandMinY, bandHeight, bandLimited);
     }
 }

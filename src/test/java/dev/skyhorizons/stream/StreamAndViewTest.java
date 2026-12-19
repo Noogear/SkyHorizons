@@ -96,4 +96,11 @@ final class StreamAndViewTest {
         streamer.onClientBatchDesired(-5.0f);
         assertEquals(expectedBurst, streamer.effectiveRealBudget(cfg));
     }
+
+    @Test
+    void deepUndergroundCapsNewRequestsToTwoRingCurtainWithoutShrinkingSurface() {
+        assertEquals(32, HorizonStreamer.effectiveRequestRadius(32, 10, false));
+        assertEquals(12, HorizonStreamer.effectiveRequestRadius(32, 10, true));
+        assertEquals(11, HorizonStreamer.effectiveRequestRadius(11, 10, true));
+    }
 }

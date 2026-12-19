@@ -2,6 +2,7 @@ package dev.skyhorizons.synth;
 
 import dev.skyhorizons.codec.ChunkFrame;
 import dev.skyhorizons.codec.ChunkFrameEncoder;
+import dev.skyhorizons.nms.FlatSurfaceEngine;
 import dev.skyhorizons.nms.IsolatedGenWorld;
 import dev.skyhorizons.nms.MacroDensitySampler;
 import dev.skyhorizons.nms.NmsBridge;
@@ -31,21 +32,19 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntBinaryOperator;
-import java.util.function.LongConsumer;
 
 /**
- * 3D noise terrain synthesis pipeline orchestrating unified neighbor probing,
- * {@link BandPlanner}, {@link NmsBridge}, {@link StructureIndex}, {@link MacroFeatureDecorator},
- * {@link ChunkFinalizer}, and decoupled stage-2 compaction/encoding on {@code encodeWorkers}.
+ * 3D noise terrain synthesis pipeline:
+ * <ul>
+ *   <li>Primary fast path (MC 26.3+ Overworld & End): 4x4 {@link MacroTileCache} + zero-{@code ProtoChunk}
+ *       {@link FlatChunkCompiler} direct to wire.</li>
+ *   <li>Fallback path (structures, complex {@code MaterialRule} biomes, Nether, MC 26.1): reuses cached
+ *       {@link MacroTileCache} via {@link DensityRasterizer#rasterizeIntoProto} + {@code runSurfaceOnly}
+ *       whenever no {@code Beardifier} is needed, running full noise + surface only when required.</li>
+ * </ul>
  */
 final class Noise3DPipeline {
-    private static final int MAX_POOLED_ENCODE_BUFFERS = 32;
-
     private final ServerLevel level;
     private final ChunkFrameEncoder encoder;
     private final PalettedContainerFactory containerFactory;
@@ -60,20 +59,14 @@ final class Noise3DPipeline {
     private final SynthTemplates templates;
     private final ChunkBorderIndex borderIndex;
     private final IsolatedGenWorld.SpilloverSink spilloverSink;
-    private final UndergroundWavefront wavefront;
     private final StructureIndex structureIndex;
     private final MacroFeatureDecorator decorator;
     private final BandPlanner bandPlanner;
     private final ChunkFinalizer finalizer;
-    private final LongConsumer onWavefrontUpgrade;
     private final IntBinaryOperator surfaceEstimator;
     private final MacroTileCache macroTileCache;
-    private final FlatColumnarCompiler flatCompiler;
-    private final ConcurrentLinkedQueue<SynthScratch.SnapshotBuffers> encodeBufferPool = new ConcurrentLinkedQueue<>();
-    private final AtomicInteger encodeBufferPoolSize = new AtomicInteger();
+    private final FlatChunkCompiler flatCompiler;
     private final int minY;
-    private final int minSectionY;
-    private final int sectionCount;
     private final int seaLevel;
 
     Noise3DPipeline(
@@ -87,10 +80,8 @@ final class Noise3DPipeline {
         SynthTemplates templates,
         SyntheticLighting lighting,
         ChunkBorderIndex borderIndex,
-        UndergroundWavefront wavefront,
         StructureIndex structureIndex,
-        MacroFeatureDecorator decorator,
-        LongConsumer onWavefrontUpgrade
+        MacroFeatureDecorator decorator
     ) {
         this.level = level;
         this.encoder = encoder;
@@ -106,42 +97,27 @@ final class Noise3DPipeline {
         this.templates = templates;
         this.borderIndex = borderIndex;
         this.spilloverSink = borderIndex::recordSpillover;
-        this.wavefront = wavefront;
         this.structureIndex = structureIndex;
         this.decorator = decorator;
         this.bandPlanner = new BandPlanner(topology);
-        this.finalizer = new ChunkFinalizer(level, topology, templates, lighting, borderIndex, wavefront, onWavefrontUpgrade);
-        this.onWavefrontUpgrade = onWavefrontUpgrade;
+        this.finalizer = new ChunkFinalizer(level, topology, templates, lighting, borderIndex);
         this.surfaceEstimator = !topology.hasCeiling() ? NmsBridge.INSTANCE.resolveSurfaceEstimator(randomState) : null;
-        MacroDensitySampler macroSampler = NmsBridge.INSTANCE.createMacroDensitySampler(
-            level, noiseGenerator, randomState, topology.hasCeiling()
-        );
+        MacroDensitySampler macroSampler = !topology.hasCeiling()
+            ? NmsBridge.INSTANCE.createMacroDensitySampler(level, noiseGenerator, randomState, false)
+            : null;
         this.macroTileCache = macroSampler != null ? new MacroTileCache(macroSampler, topology) : null;
-        this.flatCompiler = (macroTileCache != null && topology.supportsSurfaceBand())
-            ? new FlatColumnarCompiler(level, encoder, biomeRegistry, topology, templates, borderIndex, decorator)
+        FlatSurfaceEngine surfaceEngine = macroTileCache != null
+            ? NmsBridge.INSTANCE.createFlatSurfaceEngine(
+                level, noiseGenerator, randomState, topology.minY(), topology.seaLevel(), topology.defaultBlock()
+            )
+            : null;
+        this.flatCompiler = (macroTileCache != null && surfaceEngine != null)
+            ? new FlatChunkCompiler(
+                level, encoder, biomeRegistry, topology, templates, lighting, borderIndex, surfaceEngine, decorator
+            )
             : null;
         this.minY = topology.minY();
-        this.minSectionY = level.getMinSectionY();
-        this.sectionCount = level.getSectionsCount();
         this.seaLevel = topology.seaLevel();
-    }
-
-    private SynthScratch.SnapshotBuffers borrowEncodeBuffers() {
-        SynthScratch.SnapshotBuffers bufs = encodeBufferPool.poll();
-        if (bufs != null) {
-            encodeBufferPoolSize.decrementAndGet();
-            return bufs;
-        }
-        return new SynthScratch.SnapshotBuffers();
-    }
-
-    private void recycleEncodeBuffers(SynthScratch.SnapshotBuffers bufs) {
-        bufs.reset();
-        if (encodeBufferPoolSize.incrementAndGet() <= MAX_POOLED_ENCODE_BUFFERS) {
-            encodeBufferPool.offer(bufs);
-        } else {
-            encodeBufferPoolSize.decrementAndGet();
-        }
     }
 
     ChunkFrame synthesize(int cx, int cz) {
@@ -151,12 +127,11 @@ final class Noise3DPipeline {
             if (fast != null) return fast;
             prepareFallback(cx, cz, sc);
             if (sc.fastVoid) {
-                borderIndex.publishVoid(cx, cz);
+                if (macroTileCache == null) borderIndex.publishVoid(cx, cz);
                 return encoder.emptyFrame;
             }
             ChunkFrameEncoder.Snapshot snap = synthesizeCore(cx, cz, sc);
             if (snap == null) return encoder.emptyFrame;
-            ChunkFinalizer.compactSections(sc.activeBuffers(), minSectionY, sectionCount, templates.solidStoneSection);
             return encoder.packSynthetic(cx, cz, snap);
         } finally {
             sc.clearNeighbors();
@@ -164,75 +139,18 @@ final class Noise3DPipeline {
     }
 
     /**
-     * Two-stage async pipeline: Stage 1 attempts the zero-{@code ProtoChunk} {@link FlatColumnarCompiler}
-     * fast path directly (skipping neighbor shard locks and {@code ProtoChunk} allocation entirely);
-     * fallback chunks run terrain/structures/lighting on {@code SkyHorizons-Synth} and hand off a pooled
-     * {@link SynthScratch.SnapshotBuffers} to {@code encodeWorkers} ({@code SkyHorizons-Encode}).
-     */
-    void synthesizeTo(int cx, int cz, Executor encodeWorkers, CompletableFuture<ChunkFrame> future) {
-        if (encodeWorkers == null) {
-            future.complete(synthesize(cx, cz));
-            return;
-        }
-        SynthScratch sc = SynthScratch.POOL.get();
-        SynthScratch.SnapshotBuffers bufs = null;
-        boolean handedOff = false;
-        try {
-            ChunkFrame fast = tryFlatFastPath(cx, cz, sc);
-            if (fast != null) {
-                future.complete(fast);
-                return;
-            }
-            prepareFallback(cx, cz, sc);
-            if (sc.fastVoid) {
-                borderIndex.publishVoid(cx, cz);
-                future.complete(encoder.emptyFrame);
-                return;
-            }
-            bufs = borrowEncodeBuffers();
-            sc.attachBuffers(bufs);
-            ChunkFrameEncoder.Snapshot snap = synthesizeCore(cx, cz, sc);
-            if (snap == null) {
-                future.complete(encoder.emptyFrame);
-                return;
-            }
-            if (future.isDone()) return;
-            final SynthScratch.SnapshotBuffers detached = bufs;
-            encodeWorkers.execute(() -> {
-                try {
-                    if (future.isDone()) return;
-                    ChunkFinalizer.compactSections(detached, minSectionY, sectionCount, templates.solidStoneSection);
-                    future.complete(encoder.packSynthetic(cx, cz, detached.snap));
-                } catch (Throwable t) {
-                    future.completeExceptionally(t);
-                } finally {
-                    recycleEncodeBuffers(detached);
-                }
-            });
-            handedOff = true;
-        } finally {
-            sc.detachBuffers();
-            sc.clearNeighbors();
-            if (bufs != null && !handedOff) {
-                recycleEncodeBuffers(bufs);
-            }
-        }
-    }
-
-    /**
-     * Shortest-branch primary path for MC 26.3+ surface dimensions: queries structures & underground hints,
-     * fetches the shared 4x4 Macro-Tile, and compiles straight to wire with zero neighbor shard locks
-     * and zero {@code biomes4x4}/{@code ProtoChunk} work.
+     * Shortest-branch primary path for MC 26.3+ non-ceiling dimensions (Overworld & End):
+     * queries structures, fetches the shared 4x4 Macro-Tile, and compiles straight to wire with
+     * zero neighbor shard locks and zero {@code ProtoChunk} allocation.
      */
     private ChunkFrame tryFlatFastPath(int cx, int cz, SynthScratch sc) {
         List<StructureStart> affectingStarts = structureIndex != null ? structureIndex.queryAffecting(cx, cz) : List.of();
         sc.affectingStarts = affectingStarts;
-        sc.ugHint = (!wavefront.isEmpty() && topology.supportsUndergroundHints()) ? wavefront.get(cx, cz) : null;
         sc.macroTile = null;
         sc.fastVoid = false;
         sc.uniqueBiomeCount = 0;
 
-        if (flatCompiler != null && affectingStarts.isEmpty() && sc.ugHint == null) {
+        if (flatCompiler != null && affectingStarts.isEmpty()) {
             MacroDensitySampler.TileData tile = macroTileCache.getOrComputeForChunk(cx, cz);
             sc.macroTile = tile;
             return flatCompiler.tryCompile(cx, cz, tile, sc);
@@ -241,23 +159,12 @@ final class Noise3DPipeline {
     }
 
     private void prepareFallback(int cx, int cz, SynthScratch sc) {
-        borderIndex.probeNeighbors(level, topology, cx, cz, sc);
         List<StructureStart> affectingStarts = sc.affectingStarts;
 
-        boolean coherentVoid = topology.allowVoidFastPath() && affectingStarts.isEmpty() && sc.neighborVoidHits >= 2;
-        if (coherentVoid) {
-            int centerH = noiseGenerator.getBaseHeight((cx << 4) + 8, (cz << 4) + 8, Heightmap.Types.WORLD_SURFACE_WG, level, randomState);
-            if (centerH <= minY) {
-                sc.minEst = minY;
-                sc.maxEst = minY;
-                sc.hasEstimate = true;
-                sc.fastVoid = true;
-                return;
-            }
-        }
-
-        // Reuse already-fetched (or fetch once) 4x4 Macro-Tile for fallback surface estimate & 4x4 biomes
-        if (macroTileCache != null && !topology.hasCeiling()) {
+        // MC 26.3+ non-ceiling dimensions already get exact height bounds, void status, and 4x4 biomes
+        // from the shared 4x4 Macro-Tile: skip heavy 4-shard-lock BorderSummary polling.
+        if (macroTileCache != null) {
+            borderIndex.probeLightNeighborsFast(level, cx, cz, sc);
             MacroDensitySampler.TileData tile = sc.macroTile;
             if (tile == null) {
                 tile = macroTileCache.getOrComputeForChunk(cx, cz);
@@ -281,12 +188,25 @@ final class Noise3DPipeline {
             return;
         }
 
+        borderIndex.probeNeighbors(level, topology, cx, cz, sc);
+
+        boolean coherentVoid = topology.allowVoidFastPath() && affectingStarts.isEmpty() && sc.neighborVoidHits >= 2;
+        if (coherentVoid) {
+            int centerH = noiseGenerator.getBaseHeight((cx << 4) + 8, (cz << 4) + 8, Heightmap.Types.WORLD_SURFACE_WG, level, randomState);
+            if (centerH <= minY) {
+                sc.minEst = minY;
+                sc.maxEst = minY;
+                sc.hasEstimate = true;
+                sc.fastVoid = true;
+                return;
+            }
+        }
+
         int minEst = seaLevel;
         int maxEst = seaLevel;
         boolean hasEstimate = false;
         if (surfaceEstimator != null) {
-            int bx = cx << 4;
-            int bz = cz << 4;
+            int bx = cx << 4, bz = cz << 4;
             int e0 = surfaceEstimator.applyAsInt(bx, bz);
             if (e0 != Integer.MIN_VALUE) {
                 int e1 = surfaceEstimator.applyAsInt(bx + 15, bz);
@@ -305,15 +225,11 @@ final class Noise3DPipeline {
         sc.hasEstimate = hasEstimate;
 
         if (!coherentVoid && topology.allowVoidFastPath() && hasEstimate && maxEst <= minY && affectingStarts.isEmpty()) {
-            int bx = cx << 4;
-            int bz = cz << 4;
-            int hCenter = noiseGenerator.getBaseHeight(bx + 8, bz + 8, Heightmap.Types.WORLD_SURFACE_WG, level, randomState);
-            if (hCenter <= minY) {
-                int hCorner = noiseGenerator.getBaseHeight(bx + 2, bz + 2, Heightmap.Types.WORLD_SURFACE_WG, level, randomState);
-                if (hCorner <= minY) {
-                    sc.fastVoid = true;
-                    return;
-                }
+            int bx = cx << 4, bz = cz << 4;
+            if (noiseGenerator.getBaseHeight(bx + 8, bz + 8, Heightmap.Types.WORLD_SURFACE_WG, level, randomState) <= minY
+                && noiseGenerator.getBaseHeight(bx + 2, bz + 2, Heightmap.Types.WORLD_SURFACE_WG, level, randomState) <= minY) {
+                sc.fastVoid = true;
+                return;
             }
         }
 
@@ -330,12 +246,10 @@ final class Noise3DPipeline {
             sc.uniqueBiomeCount = 1;
             return;
         }
-        int qBaseX = (cx & 3) << 2;
-        int qBaseZ = (cz & 3) << 2;
+        int qBaseX = (cx & 3) << 2, qBaseZ = (cz & 3) << 2;
         int uniqueCount = 0;
         for (int qz = 0; qz < 4; qz++) {
-            int row = qz << 2;
-            int tRow = (qBaseZ + qz) << 4;
+            int row = qz << 2, tRow = (qBaseZ + qz) << 4;
             for (int qx = 0; qx < 4; qx++) {
                 Holder<Biome> h = tile.biomePalette[tile.biomes16x16[tRow | (qBaseX + qx)] & 0xFF];
                 sc.biomes4x4[row | qx] = h;
@@ -351,10 +265,8 @@ final class Noise3DPipeline {
 
     private static boolean isTileChunkAllVoid(int cx, int cz, MacroDensitySampler.TileData tile) {
         int cellsXz = 16 / tile.cellSizeXz;
-        int baseIx = (cx & 3) * cellsXz;
-        int baseIz = (cz & 3) * cellsXz;
-        int sizeX = tile.sizeX;
-        int sizeY = tile.sizeY;
+        int baseIx = (cx & 3) * cellsXz, baseIz = (cz & 3) * cellsXz;
+        int sizeX = tile.sizeX, sizeY = tile.sizeY;
         float[] coarse = tile.coarseDensity;
         for (int iz = baseIz, zEnd = baseIz + cellsXz; iz <= zEnd; iz++) {
             int zRow = iz * sizeX;
@@ -370,8 +282,8 @@ final class Noise3DPipeline {
 
     private ChunkFrameEncoder.Snapshot synthesizeCore(int cx, int cz, SynthScratch sc) {
         BandPlanner.Plan plan = bandPlanner.plan(sc);
-        List<StructureStart> affectingStarts = plan.mergedStarts();
-        int projectedBiomes = plan.ugMerged() ? 0 : sc.uniqueBiomeCount;
+        List<StructureStart> affectingStarts = sc.affectingStarts;
+        int projectedBiomes = sc.uniqueBiomeCount;
         int uniqueCount = projectedBiomes;
 
         StructureManager placeSm = affectingStarts.isEmpty() || structureIndex == null
@@ -386,31 +298,48 @@ final class Noise3DPipeline {
             uniqueCount = sc.collectUniqueBiomes(protoSections);
         }
         Set<Holder<Biome>> possibleBiomes = buildBiomeSet(sc.uniqueBiomes, uniqueCount);
-        if (!NmsBridge.INSTANCE.runNoiseAndSurface(level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, proto, noiseSm, cx, cz, possibleBiomes)) {
-            return null;
+
+        MacroDensitySampler.TileData tile = sc.macroTile;
+        boolean reusedTileDensity = false;
+        if (tile != null && noiseSm == noOpStructures
+            && !tile.hitCeiling(MacroDensitySampler.TileData.chunkLocalIndex(cx, cz))
+            && plan.bandMinY() >= tile.bandMinY
+            && (plan.bandMinY() + plan.bandHeight()) <= tile.bandMaxY) {
+            DensityRasterizer.rasterizeIntoProto(
+                cx, cz, tile, proto, containerFactory, topology.defaultBlock(), topology.defaultFluid(), seaLevel
+            );
+            reusedTileDensity = NmsBridge.INSTANCE.runSurfaceOnly(
+                level, noiseGenerator, randomState, biomeManager, proto, noiseSm, cx, cz, possibleBiomes
+            );
         }
 
-        // Exact per-chunk progressive ceiling-hit expansion: step up by +48 blocks first so gentle crests
-        // don't pay full Y=320 cost, escalating to activeTopY only if terrain still touches the new top.
-        for (int step = 0; step < 2 && plan.bandLimited()
-            && plan.bandMinY() + plan.bandHeight() < topology.activeTopY()
-            && hasNonAirTopLayer(protoSections[protoSections.length - 1]); step++) {
-            int nextTop = step == 0
-                ? Math.min(topology.activeTopY(), plan.bandMinY() + plan.bandHeight() + 48)
-                : topology.activeTopY();
-            plan = new BandPlanner.Plan(
-                plan.bandMinY(), nextTop - plan.bandMinY(),
-                plan.bandMinY() > minY || nextTop < minY + topology.worldHeight(),
-                plan.dualBandDisjoint(), plan.ugMerged(), plan.ugMinY(), plan.ugMaxY(), plan.mergedStarts()
-            );
-            proto = createProtoChunk(chunkPos, plan, noiseSm, projectedBiomes, sc);
-            protoSections = proto.getSections();
-            if (projectedBiomes < 1) {
-                uniqueCount = sc.collectUniqueBiomes(protoSections);
-                possibleBiomes = buildBiomeSet(sc.uniqueBiomes, uniqueCount);
-            }
-            if (!NmsBridge.INSTANCE.runNoiseAndSurface(level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, proto, noiseSm, cx, cz, possibleBiomes)) {
+        if (!reusedTileDensity) {
+            if (!NmsBridge.INSTANCE.runNoiseAndSurface(
+                level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, proto, noiseSm, cx, cz, possibleBiomes
+            )) {
                 return null;
+            }
+            for (int step = 0; step < 2 && plan.bandLimited()
+                && plan.bandMinY() + plan.bandHeight() < topology.activeTopY()
+                && hasNonAirTopLayer(protoSections[protoSections.length - 1]); step++) {
+                int nextTop = step == 0
+                    ? Math.min(topology.activeTopY(), plan.bandMinY() + plan.bandHeight() + 48)
+                    : topology.activeTopY();
+                plan = new BandPlanner.Plan(
+                    plan.bandMinY(), nextTop - plan.bandMinY(),
+                    plan.bandMinY() > minY || nextTop < minY + topology.worldHeight()
+                );
+                proto = createProtoChunk(chunkPos, plan, noiseSm, projectedBiomes, sc);
+                protoSections = proto.getSections();
+                if (projectedBiomes < 1) {
+                    uniqueCount = sc.collectUniqueBiomes(protoSections);
+                    possibleBiomes = buildBiomeSet(sc.uniqueBiomes, uniqueCount);
+                }
+                if (!NmsBridge.INSTANCE.runNoiseAndSurface(
+                    level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, proto, noiseSm, cx, cz, possibleBiomes
+                )) {
+                    return null;
+                }
             }
         }
 
@@ -433,61 +362,7 @@ final class Noise3DPipeline {
         }
 
         return finalizer.finalizeChunk(
-            cx, cz, plan, proto, protoSections, singleLevel, primedHeightmaps, uniqueCount, sc, this::synthesizeUndergroundBand
-        );
-    }
-
-    private void synthesizeUndergroundBand(
-        ChunkFrameEncoder.Snapshot snap,
-        int cx, int cz,
-        int ugMinY, int ugMaxY,
-        int collapseBelowSec,
-        UndergroundWavefront.Hint ugHint,
-        SynthScratch sc
-    ) {
-        int maxUgSecExclusive = Math.min(sectionCount, collapseBelowSec - 1);
-        int ugStartSec = (ugMinY >> 4) - minSectionY;
-        if (ugStartSec >= maxUgSecExclusive) return;
-
-        List<StructureStart> ugStarts = ugHint.starts();
-        StructureManager ugPlaceSm = (!ugStarts.isEmpty() && structureIndex != null)
-            ? structureIndex.managerFor(ugStarts) : noOpStructures;
-        StructureManager ugNoiseSm = (ugPlaceSm == noOpStructures || !StructureIndex.needsBeardifier(ugStarts))
-            ? noOpStructures : ugPlaceSm;
-        LevelHeightAccessor ugAccessor = LevelHeightAccessor.create(ugMinY, ugMaxY - ugMinY);
-        ProtoChunk ugProto = new ProtoChunk(new ChunkPos(cx, cz), UpgradeData.EMPTY, ugAccessor, containerFactory, null);
-        noiseGenerator.createBiomes(randomState, Blender.empty(), ugNoiseSm, ugProto).join();
-        ugProto.setPersistedStatus(ChunkStatus.BIOMES);
-
-        LevelChunkSection[] ugSections = ugProto.getSections();
-        int ugUniqueCount = sc.collectUniqueBiomes(ugSections);
-        Set<Holder<Biome>> ugBiomes = buildBiomeSet(sc.uniqueBiomes, ugUniqueCount);
-        if (!NmsBridge.INSTANCE.runNoiseAndSurface(level, noiseGenerator, genContext, randomState, biomeManager, biomeRegistry, ugProto, ugNoiseSm, cx, cz, ugBiomes)) {
-            return;
-        }
-
-        boolean needUgStruct = !ugStarts.isEmpty() && structureIndex != null;
-        boolean needUgDecor = decorator != null && ugUniqueCount > 0 && decorator.hasFeatures(sc.uniqueBiomes, ugUniqueCount);
-        if (needUgStruct || needUgDecor) {
-            IsolatedGenWorld ugLevel = NmsBridge.INSTANCE.createIsolatedGenWorld(level, ugProto, cx, cz, seaLevel, topology.belowBandFiller(), null);
-            if (needUgStruct) {
-                structureIndex.placeStructures(ugProto, ugLevel, cx, cz, ugStarts, ugPlaceSm);
-            }
-            if (needUgDecor) {
-                decorator.decorate(ugProto, ugLevel, cx, cz, sc, ugUniqueCount, false);
-            }
-        }
-
-        for (int i = 0; i < ugSections.length; i++) {
-            int dst = ugStartSec + i;
-            if (dst < 0 || dst >= maxUgSecExclusive) continue;
-            LevelChunkSection s = ugSections[i];
-            snap.sections[dst] = (s != null && !s.hasOnlyAir()) ? s : null;
-        }
-
-        wavefront.propagateFromSynthetic(
-            cx, cz, ugHint, snap.sections, templates.solidStoneSection,
-            minY, minSectionY, ugStartSec, maxUgSecExclusive, onWavefrontUpgrade
+            cx, cz, plan, proto, protoSections, singleLevel, primedHeightmaps, uniqueCount, macroTileCache == null, sc
         );
     }
 

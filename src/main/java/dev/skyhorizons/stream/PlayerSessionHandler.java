@@ -21,6 +21,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Relative;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.ArrayList;
 import java.util.UUID;
@@ -40,6 +42,9 @@ import java.util.logging.Logger;
 public final class PlayerSessionHandler extends ChannelDuplexHandler {
     public static final String NAME = "skyhorizons";
     private static final String FLUSH_NAME = "skyhorizons_flush";
+    private static final long DEEP_UNDERGROUND_DEBOUNCE_NS = 2_000_000_000L;
+    private static final int UNDERGROUND_ENTER_DEPTH = 16;
+    private static final int UNDERGROUND_EXIT_DEPTH = 12;
 
     // O(1) per-class dispatch tags: 0 = pass-through (~95% of all MC packets exit in 1 branch).
     private static final int IN_PASS = 0, IN_MOVE = 1, IN_PONG = 2, IN_VEHICLE = 3, IN_CLIENT_INFO = 4, IN_OBSERVER = 5, IN_CHUNK_BATCH = 6;
@@ -116,6 +121,8 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
     private double playerX, playerY = 64.0, playerZ, lastTickX, lastTickZ;
     private int playerChunkX, playerChunkY = 4, playerChunkZ;
     private boolean hasLastTickPos;
+    private boolean deepUnderground;
+    private long undergroundSinceNs;
     private WorldChunkService lastTickSource;
     private long tickCounter;
     private ScheduledFuture<?> nettyTickTask;
@@ -197,6 +204,8 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
         this.permittedDistance = permittedDist;
         this.vanillaSendDistance = Math.max(2, vanillaDist);
         setPlayerPosition(x, y, z);
+        this.deepUnderground = false;
+        this.undergroundSinceNs = 0L;
         this.hasLastTickPos = hasLast;
         this.lastTickSource = source;
         streamer.wake();
@@ -280,8 +289,12 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
         int horizonTarget = Math.min(permittedDistance, Math.max(2, client));
         int cx = center != null ? center.getX() : playerChunkX;
         int cz = center != null ? center.getZ() : playerChunkZ;
+        if (undergroundSinceNs != 0L && !deepUnderground) {
+            refreshUndergroundState(lvl, playerX, playerY, playerZ);
+        }
+        boolean underground = deepUnderground;
 
-        if (!streamer.canSkipTick(src, cx, cz, src == null ? 0 : horizonTarget, vanilla)) {
+        if (!streamer.canSkipTick(src, cx, cz, src == null ? 0 : horizonTarget, vanilla, underground)) {
             double moveDx = (!hasLastTickPos || src != lastTickSource) ? 0.0 : (playerX - lastTickX);
             double moveDz = (!hasLastTickPos || src != lastTickSource) ? 0.0 : (playerZ - lastTickZ);
             lastTickX = playerX;
@@ -296,9 +309,7 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
                     ctx.writeAndFlush(new ClientboundSetChunkCacheRadiusPacket(radius));
                     advertised = radius;
                 }
-                streamer.tick(ctx, src, cx, cz,
-                    Mth.floor(playerX), Mth.floor(playerY), Mth.floor(playerZ),
-                    target, nativeRadius, moveDx, moveDz, observer);
+                streamer.tick(ctx, src, cx, cz, target, nativeRadius, underground, moveDx, moveDz, observer);
             }
         }
 
@@ -311,20 +322,61 @@ public final class PlayerSessionHandler extends ChannelDuplexHandler {
 
     private void updatePosition(double nx, double ny, double nz) {
         int ncx = Mth.floor(nx) >> 4, ncy = Mth.floor(ny) >> 4, ncz = Mth.floor(nz) >> 4;
-        if (ncx != playerChunkX || ncz != playerChunkZ) {
-            streamer.wake();
-        } else if (ncy != playerChunkY) {
-            WorldChunkService src = sessionSource;
-            if (src != null && !src.closed) {
-                int vanilla = nativeRadius > 0 ? nativeRadius : vanillaSendDistance;
-                int horizonTarget = Math.min(permittedDistance, Math.max(2, client));
-                if (horizonTarget > vanilla) {
-                    src.enqueueUndergroundScan(Mth.floor(nx), Mth.floor(ny), Mth.floor(nz), vanilla, horizonTarget);
-                }
-            }
-        }
+        boolean movedChunk = ncx != playerChunkX || ncz != playerChunkZ;
+        boolean movedSection = movedChunk || ncy != playerChunkY;
         playerX = nx; playerY = ny; playerZ = nz;
         playerChunkX = ncx; playerChunkY = ncy; playerChunkZ = ncz;
+        if (movedChunk) streamer.wake();
+        if (movedSection) refreshUndergroundState(sessionLevel, nx, ny, nz);
+    }
+
+    /**
+     * Lock-free O(1) deep-underground detection (Overworld-like dimensions only):
+     * enters deep-underground curtain mode after 2s with {@code skyLight == 0} and {@code eyeY < surfaceY - 16},
+     * and wakes immediately with 0 latency as soon as skylight is visible or {@code eyeY >= surfaceY - 12}.
+     */
+    private void refreshUndergroundState(ServerLevel lvl, double x, double y, double z) {
+        if (lvl == null || !lvl.dimensionType().hasSkyLight() || lvl.dimensionType().hasCeiling()) {
+            clearUndergroundState();
+            return;
+        }
+        int bx = Mth.floor(x), bz = Mth.floor(z);
+        int eyeY = Mth.floor(y + 1.62);
+        LevelChunk self = NmsBridge.INSTANCE.getFullChunkIfLoaded(lvl, bx >> 4, bz >> 4);
+        if (self == null) return;
+        int surfaceY = self.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx & 15, bz & 15);
+        int depth = deepUnderground ? UNDERGROUND_EXIT_DEPTH : UNDERGROUND_ENTER_DEPTH;
+        if (eyeY >= surfaceY - depth || sampleEyeSkyLight(self, lvl, bx & 15, eyeY, bz & 15) > 0) {
+            clearUndergroundState();
+            return;
+        }
+        if (!deepUnderground) {
+            long now = System.nanoTime();
+            if (undergroundSinceNs == 0L) {
+                undergroundSinceNs = now;
+            } else if (now - undergroundSinceNs >= DEEP_UNDERGROUND_DEBOUNCE_NS) {
+                deepUnderground = true;
+            }
+        }
+    }
+
+    private static int sampleEyeSkyLight(LevelChunk chunk, ServerLevel lvl, int lx, int eyeY, int lz) {
+        var sky = NmsBridge.INSTANCE.skyNibbles(chunk);
+        if (sky == null) return 0;
+        int si = (eyeY >> 4) - lvl.getMinSectionY() + 1;
+        if (si < 0) return 0;
+        if (si >= sky.length) return 15;
+        var swmr = sky[si];
+        if (swmr == null || swmr.isNullNibbleVisible() || swmr.isHiddenVisible()) return 0;
+        return swmr.getVisible(lx, eyeY & 15, lz);
+    }
+
+    private void clearUndergroundState() {
+        undergroundSinceNs = 0L;
+        if (deepUnderground) {
+            deepUnderground = false;
+            streamer.wake();
+        }
     }
 
     @Override

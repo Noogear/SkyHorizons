@@ -31,6 +31,7 @@ public final class HorizonStreamer {
     static final int GLOBAL_CLAIM_BATCH = 32 * 1024;
     static final long SYNTHETIC_LOW_HEADROOM_BYTES = 16 * 1024L;
     static final int MAX_COALESCE_BYTES = 64 * 1024;
+    static final int UNDERGROUND_CURTAIN_RINGS = 2;
     private static final int MAX_INCREMENTAL_STEP = 4;
     private static final int MAX_ADAPTIVE_REAL_PER_TICK = 32;
 
@@ -58,6 +59,7 @@ public final class HorizonStreamer {
     private final LongArrayList unloadScratch = new LongArrayList(128);
     private volatile long sleepUntil;
     private volatile int lastX, lastZ, lastDistance, lastVanilla;
+    private volatile boolean lastUnderground;
     private volatile int statSent, statQueue, statRefresh;
 
     public HorizonStreamer(SharedDeps deps) {
@@ -133,10 +135,15 @@ public final class HorizonStreamer {
         return flushed;
     }
 
-    boolean canSkipTick(WorldChunkService world, int x, int z, int distance, int vanilla) {
+    static int effectiveRequestRadius(int distance, int vanilla, boolean deepUnderground) {
+        return deepUnderground ? Math.min(distance, vanilla + UNDERGROUND_CURTAIN_RINGS) : distance;
+    }
+
+    boolean canSkipTick(WorldChunkService world, int x, int z, int distance, int vanilla, boolean deepUnderground) {
         long until = sleepUntil;
         if (until == 0 || view.woken) return false;
-        if (world != source || x != lastX || z != lastZ || distance != lastDistance || vanilla != lastVanilla) return false;
+        if (world != source || x != lastX || z != lastZ || distance != lastDistance || vanilla != lastVanilla
+            || deepUnderground != lastUnderground) return false;
         return until == Long.MAX_VALUE || System.nanoTime() - until < 0;
     }
 
@@ -187,6 +194,7 @@ public final class HorizonStreamer {
         source = null;
         order = null;
         originX = originZ = cursor = pullCounter = statSent = statQueue = statRefresh = 0;
+        lastUnderground = false;
         pending.clear();
         clearUnloadScratch();
         sleepUntil = 0;
@@ -213,9 +221,9 @@ public final class HorizonStreamer {
     }
 
     void tick(ChannelHandlerContext ctx, WorldChunkService world, int x, int z,
-              int playerBlockX, int playerBlockY, int playerBlockZ,
-              int distance, int vanilla, double moveDx, double moveDz, PacketObserver observer) {
-        lastX = x; lastZ = z; lastDistance = distance; lastVanilla = vanilla;
+              int distance, int vanilla, boolean deepUnderground, double moveDx, double moveDz, PacketObserver observer) {
+        boolean resurfaced = lastUnderground && !deepUnderground;
+        lastX = x; lastZ = z; lastDistance = distance; lastVanilla = vanilla; lastUnderground = deepUnderground;
         if (world == null || world.closed || distance <= vanilla) {
             if (source != null) { reset(ctx, false); ctx.flush(); }
             sleepUntil = Long.MAX_VALUE;
@@ -234,7 +242,6 @@ public final class HorizonStreamer {
             view.move(x, z, distance, vanilla);
             if (source == null) world.watch(view);
             source = world;
-            world.enqueueUndergroundScan(playerBlockX, playerBlockY, playerBlockZ, vanilla, distance);
 
             int retainRadius = distance + ChunkSpiral.UNLOAD_MARGIN;
             if (incremental) {
@@ -252,6 +259,10 @@ public final class HorizonStreamer {
                 needsFlush = true;
                 if (observer != null) observer.onChunksUnloaded(ctx, chunkLoaded);
             }
+        } else if (resurfaced && order != null) {
+            // Player exited deep underground: sweep outward from vanilla border to fill any skipped outer rings.
+            originX = x; originZ = z;
+            cursor = ChunkSpiral.startCursor(order, vanilla);
         }
 
         if (!ctx.channel().isWritable()) { ctx.flush(); sleepUntil = 0; return; }
@@ -275,15 +286,19 @@ public final class HorizonStreamer {
             refresh.removeFirstLong();
         }
 
-        boolean orderAtOrigin = originX == x && originZ == z;
+        int reqRadius = effectiveRequestRadius(distance, vanilla, deepUnderground);
+        int originShift = Math.max(Math.abs(originX - x), Math.abs(originZ - z));
+        int maxOrderRing = deepUnderground ? (reqRadius + originShift) : Integer.MAX_VALUE;
+        boolean orderAtOrigin = originShift == 0;
+        boolean orderPaused = false;
         for (int i = 0; i < 256 && queue.size() < limit; i++) {
             if (i >= 32 && (i & 31) == 31 && System.nanoTime() - deadline >= 0) break;
-            boolean hasPending = !pending.isEmpty(), hasOrder = cursor < end;
+            boolean hasPending = !pending.isEmpty(), hasOrder = !orderPaused && cursor < end;
             if (!hasPending && !hasOrder) break;
             if (hasPending && (!hasOrder || (pullCounter++ & 3) != 3)) {
                 long pos = pending.firstLong();
                 int dx = ChunkKeys.x(pos) - x, dz = ChunkKeys.z(pos) - z;
-                if (ChunkSpiral.within(dx, dz, distance) && !ChunkSpiral.inNativeRange(dx, dz, vanilla) && view.missing(pos)) {
+                if (ChunkSpiral.within(dx, dz, reqRadius) && !ChunkSpiral.inNativeRange(dx, dz, vanilla) && view.missing(pos)) {
                     var result = source.request(pos, now);
                     if (result == null) break;
                     queue.put(pos, result);
@@ -291,9 +306,15 @@ public final class HorizonStreamer {
                 pending.removeFirstLong();
             } else {
                 long offset = order[cursor];
-                int px = originX + ChunkKeys.x(offset), pz = originZ + ChunkKeys.z(offset);
+                int ox = ChunkKeys.x(offset), oz = ChunkKeys.z(offset);
+                if (deepUnderground && Math.max(Math.abs(ox), Math.abs(oz)) > maxOrderRing) {
+                    orderPaused = true;
+                    continue;
+                }
+                int px = originX + ox, pz = originZ + oz;
                 int dx = px - x, dz = pz - z;
-                if ((orderAtOrigin || ChunkSpiral.within(dx, dz, distance)) && !ChunkSpiral.inNativeRange(dx, dz, vanilla)) {
+                if ((orderAtOrigin && !deepUnderground || ChunkSpiral.within(dx, dz, reqRadius))
+                    && !ChunkSpiral.inNativeRange(dx, dz, vanilla)) {
                     long pos = ChunkKeys.pack(px, pz);
                     if (view.missing(pos)) {
                         var result = source.request(pos, now);
@@ -315,7 +336,8 @@ public final class HorizonStreamer {
         if (curSent != statSent) statSent = curSent;
         if (curQueue != statQueue) statQueue = curQueue;
         if (curRefresh != statRefresh) statRefresh = curRefresh;
-        boolean idle = queue.isEmpty() && refresh.isEmpty() && pending.isEmpty() && cursor >= end
+        boolean orderDone = cursor >= end || orderPaused;
+        boolean idle = queue.isEmpty() && refresh.isEmpty() && pending.isEmpty() && orderDone
             && link.outstanding() == 0 && !view.hasPendingEvents();
         sleepUntil = idle ? view.nextDueNanos() : 0;
     }

@@ -143,7 +143,7 @@ final class ChunkPipeline {
                     return;
                 }
                 try {
-                    synthesizer.synthesizeTo(x, z, workers, future);
+                    future.complete(synthesizer.synthesize(x, z));
                 } catch (Throwable t) {
                     future.completeExceptionally(t);
                 }
